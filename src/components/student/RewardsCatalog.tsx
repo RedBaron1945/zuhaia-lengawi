@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { Reward, Student, RedemptionRequest } from '../../types';
 import { repository } from '../../services/storageService';
 import { ConfirmationModal } from '../common/ConfirmationModal';
@@ -17,6 +17,10 @@ export const RewardsCatalog: React.FC<RewardsCatalogProps> = ({ student, onRedee
   const [showAllRedemptions, setShowAllRedemptions] = useState(false);
   const [deleteConfirmReq, setDeleteConfirmReq] = useState<RedemptionRequest | null>(null);
   const { showToast } = useToast();
+
+  useEffect(() => {
+    void repository.refreshRewards(true);
+  }, []);
 
   // Read live values on render (parent StudentView subscribes to repository updates)
   const rewards = repository.getRewards();

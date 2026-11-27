@@ -15,11 +15,13 @@ export const RewardsManagement: React.FC<RewardsManagementProps> = ({ adminUser,
   const [editingReward, setEditingReward] = useState<Reward | null>(null);
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
   const [deleteCandidate, setDeleteCandidate] = useState<Reward | null>(null);
+  const [isSaving, setIsSaving] = useState(false);
 
   useEffect(() => {
     const unsub = subscribeToDataChanges(() => {
       setRewards(repository.getRewards());
     });
+    void repository.refreshRewards(true);
     return unsub;
   }, []);
 
@@ -43,51 +45,77 @@ export const RewardsManagement: React.FC<RewardsManagementProps> = ({ adminUser,
 
   const handleOpenEdit = (r: Reward) => {
     setEditingReward(r);
-    setTitle(r.title);
-    setDescription(r.description);
-    setCostPoints(r.costPoints);
-    setEmoji(r.emoji);
-    setTotalQuantity(r.totalQuantity);
+    setTitle(r.title || '');
+    setDescription(r.description || '');
+    setCostPoints(Number.isFinite(Number(r.costPoints)) ? Number(r.costPoints) : 0);
+    setEmoji(r.emoji || '🎁');
+    const safeTotal = Number.isFinite(Number(r.totalQuantity))
+      ? Number(r.totalQuantity)
+      : Number.isFinite(Number(r.remainingQuantity))
+      ? Number(r.remainingQuantity)
+      : 1;
+    setTotalQuantity(safeTotal);
   };
 
-  const handleSaveReward = (e: React.FormEvent) => {
+  const handleSaveReward = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSaving) return;
     if (!title.trim()) {
       showToast('الرجاء إدخال اسم المكافأة', 'error');
       return;
     }
 
-    if (editingReward) {
-      const updated: Reward = {
-        ...editingReward,
-        title: title.trim(),
-        description: description.trim(),
-        costPoints,
-        emoji,
-        totalQuantity,
-        remainingQuantity: Math.min(editingReward.remainingQuantity, totalQuantity),
-      };
-      repository.saveReward(updated, adminUser);
-      showToast('تم تحديث المكافأة بنجاح', 'success');
-      setEditingReward(null);
-    } else {
-      const newReward: Reward = {
-        id: `reward_${Date.now().toString(36)}`,
-        title: title.trim(),
-        description: description.trim(),
-        costPoints,
-        emoji,
-        totalQuantity,
-        remainingQuantity: totalQuantity,
-        available: true,
-      };
-      repository.saveReward(newReward, adminUser);
-      showToast('تمت إضافة المكافأة الجديدة بنجاح', 'success');
-      setIsAddModalOpen(false);
-    }
+    const safeTotal = Math.max(1, Number.isFinite(totalQuantity) ? totalQuantity : 1);
+    const safeCost = Math.max(0, Number.isFinite(costPoints) ? costPoints : 0);
 
-    setRewards(repository.getRewards());
-    onUpdate();
+    setIsSaving(true);
+    try {
+      if (editingReward) {
+        const existingRemaining = Number.isFinite(Number(editingReward.remainingQuantity))
+          ? Number(editingReward.remainingQuantity)
+          : safeTotal;
+        const updated: Reward = {
+          ...editingReward,
+          title: title.trim(),
+          description: description.trim(),
+          costPoints: safeCost,
+          emoji: emoji.trim() || '🎁',
+          totalQuantity: safeTotal,
+          remainingQuantity: Math.min(existingRemaining, safeTotal),
+        };
+        const res = await repository.saveRewardAsync(updated, adminUser);
+        if (res.success) {
+          showToast(res.message, 'success');
+          setEditingReward(null);
+          setRewards(repository.getRewards());
+          onUpdate();
+        } else {
+          showToast(res.message, 'error');
+        }
+      } else {
+        const newReward: Reward = {
+          id: `reward_${Date.now().toString(36)}`,
+          title: title.trim(),
+          description: description.trim(),
+          costPoints: safeCost,
+          emoji: emoji.trim() || '🎁',
+          totalQuantity: safeTotal,
+          remainingQuantity: safeTotal,
+          available: true,
+        };
+        const res = await repository.saveRewardAsync(newReward, adminUser);
+        if (res.success) {
+          showToast(res.message, 'success');
+          setIsAddModalOpen(false);
+          setRewards(repository.getRewards());
+          onUpdate();
+        } else {
+          showToast(res.message, 'error');
+        }
+      }
+    } finally {
+      setIsSaving(false);
+    }
   };
 
   const handleToggleAvailable = (r: Reward) => {
@@ -284,7 +312,8 @@ export const RewardsManagement: React.FC<RewardsManagementProps> = ({ adminUser,
               <div>
                 <label className="block text-xs font-bold text-slate-700 mb-1">وصف المكافأة والشروط</label>
                 <textarea
-                  rows={2}
+                  rows={3}
+                  maxLength={3000}
                   value={description}
                   onChange={(e) => setDescription(e.target.value)}
                   placeholder="وصف موجز للمكافأة ومكان استبدالها..."
@@ -295,9 +324,14 @@ export const RewardsManagement: React.FC<RewardsManagementProps> = ({ adminUser,
               <div className="pt-2">
                 <button
                   type="submit"
-                  className="w-full min-h-[44px] rounded-xl bg-indigo-900 hover:bg-indigo-950 text-white font-bold text-xs shadow-md"
+                  disabled={isSaving}
+                  className="w-full min-h-[44px] rounded-xl bg-indigo-900 hover:bg-indigo-950 disabled:opacity-60 text-white font-bold text-xs shadow-md cursor-pointer"
                 >
-                  {editingReward ? 'حفظ تعديلات المكافأة' : 'إضافة المكافأة'}
+                  {isSaving
+                    ? 'جاري الحفظ...'
+                    : editingReward
+                    ? 'حفظ تعديلات المكافأة'
+                    : 'إضافة المكافأة'}
                 </button>
               </div>
             </form>

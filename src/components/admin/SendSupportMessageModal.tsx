@@ -245,7 +245,7 @@ export const SendSupportMessageModal: React.FC<SendSupportMessageModalProps> = (
     body.trim().length > 0 &&
     (audienceType !== 'custom' || selectedUserIds.size > 0);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!canSubmit) return;
 
@@ -256,7 +256,7 @@ export const SendSupportMessageModal: React.FC<SendSupportMessageModalProps> = (
       const recipientNames =
         audienceType === 'custom' ? selectedUsersList.map((u) => u.name) : undefined;
 
-      const res = repository.sendSupportMessage({
+      const res = await repository.sendSupportMessageAsync({
         title: title.trim() || undefined,
         body: body.trim(),
         audienceType,

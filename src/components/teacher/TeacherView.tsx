@@ -158,13 +158,36 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
   const activeCircleKey = activeCircleIds.join(',');
   const activeCircleIdsSet = useMemo(() => new Set(activeCircleIds), [activeCircleIds]);
 
+  const compareArabicNames = (nameA: string, nameB: string): number => {
+    const normalize = (val: string) =>
+      val
+        .trim()
+        .replace(/[\u064B-\u065F\u0670]/g, '')
+        .replace(/[أإآ]/g, 'ا')
+        .replace(/ى/g, 'ي')
+        .replace(/\s+/g, ' ');
+    return normalize(nameA).localeCompare(normalize(nameB), 'ar');
+  };
+
   const allCircleStudents: Student[] = useMemo(() => {
     const orderMap = new Map(activeCircleIds.map((id, index) => [id, index]));
     return repository
       .getStudents()
       .filter((s: Student) => activeCircleIdsSet.has(s.circleId) && s.active !== false)
-      .sort((a, b) => (orderMap.get(a.circleId) ?? 99) - (orderMap.get(b.circleId) ?? 99));
+      .sort((a, b) => {
+        const circleDiff = (orderMap.get(a.circleId) ?? 99) - (orderMap.get(b.circleId) ?? 99);
+        if (circleDiff !== 0) return circleDiff;
+        return compareArabicNames(a.name, b.name);
+      });
   }, [activeCircleIds, activeCircleIdsSet, tick]);
+
+  const studentsSortedByPoints: Student[] = useMemo(() => {
+    return [...allCircleStudents].sort((a, b) => {
+      const pointsDiff = (b.currentPoints || 0) - (a.currentPoints || 0);
+      if (pointsDiff !== 0) return pointsDiff;
+      return compareArabicNames(a.name, b.name);
+    });
+  }, [allCircleStudents]);
 
   // Auto-open target open date on load (never selects a locked past or future date)
   const getInitialDate = (days: WeekDayInfo[]) => {
@@ -1367,12 +1390,12 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
           {activeTeacherCircles.length > 1 ? (
             <div className="space-y-4">
               <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-100">
-                <h3 className="text-sm font-extrabold text-slate-900 tabular-nums">
-                  جميع طلاب المعلم ({allCircleStudents.length} {formatArabicStudentsCount(allCircleStudents.length)})
+                <h3 className="text-sm font-extrabold text-slate-900">
+                  ترتيب طلاب المعلم نقطيًا
                 </h3>
               </div>
               {activeTeacherCircles.map((circle, cIdx) => {
-                const groupStudents = allCircleStudents.filter((s) => s.circleId === circle.id);
+                const groupStudents = studentsSortedByPoints.filter((s) => s.circleId === circle.id);
                 const isFirst = cIdx === 0;
                 return (
                   <div
@@ -1392,11 +1415,10 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
                             isFirst ? 'text-teal-700' : 'text-indigo-700'
                           }`}
                         />
-                        <span className="font-black text-xs sm:text-sm truncate">{circle.name}</span>
+                        <span className="font-black text-xs sm:text-sm truncate">
+                          ترتيب طلاب {circle.name} نقطيًا
+                        </span>
                       </div>
-                      <span className="text-[11px] font-extrabold tabular-nums shrink-0">
-                        {groupStudents.length} {formatArabicStudentsCount(groupStudents.length)}
-                      </span>
                     </div>
                     <div className="space-y-2">
                       {groupStudents.map((s: Student, idx: number) => (
@@ -1424,11 +1446,11 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
             </div>
           ) : (
             <>
-              <h3 className="text-sm font-extrabold text-slate-900 tabular-nums">
-                طلاب {selectedCircle.name} ({allCircleStudents.length} {formatArabicStudentsCount(allCircleStudents.length)})
+              <h3 className="text-sm font-extrabold text-slate-900">
+                ترتيب طلاب {selectedCircle.name} نقطيًا
               </h3>
               <div className="space-y-2">
-                {allCircleStudents.map((s: Student, idx: number) => (
+                {studentsSortedByPoints.map((s: Student, idx: number) => (
                   <div
                     key={s.id}
                     className="flex items-center justify-between p-2.5 rounded-xl bg-slate-50 border border-slate-200 text-xs"

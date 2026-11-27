@@ -157,7 +157,7 @@
       "properties": {
         "id": { "type": "string", "minLength": 1, "maxLength": 128 },
         "title": { "type": "string", "minLength": 1, "maxLength": 200 },
-        "description": { "type": "string", "maxLength": 1000 },
+        "description": { "type": "string", "maxLength": 3000 },
         "costPoints": { "type": "number" },
         "emoji": { "type": "string", "maxLength": 32 },
         "imageUrl": { "type": "string", "maxLength": 1000 },

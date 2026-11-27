@@ -244,7 +244,7 @@ service cloud.firestore {
         data.costPoints is number && data.costPoints >= 0 && data.costPoints <= 1000000 &&
         data.remainingQuantity is number && data.remainingQuantity >= 0 && data.remainingQuantity <= 1000000 &&
         data.available is bool &&
-        (!('description' in data) || (data.description is string && data.description.size() <= 1000)) &&
+        (!('description' in data) || (data.description is string && data.description.size() <= 3000)) &&
         (!('emoji' in data) || (data.emoji is string && data.emoji.size() <= 32)) &&
         (!('imageUrl' in data) || data.imageUrl == null || (data.imageUrl is string && data.imageUrl.size() <= 1000));
     }
@@ -346,17 +346,29 @@ service cloud.firestore {
         data.createdAt is string && data.createdAt.size() >= 1 && data.createdAt.size() <= 64;
     }
 
-    function canAccessSupportMessage(data) {
-      return isAdmin() || (
-        isAuthenticated() && data.targetKeys is list && (
-          'all' in data.targetKeys ||
-          ('user:' + request.auth.uid) in data.targetKeys ||
-          (isSupervisor() && 'role:supervisor' in data.targetKeys) ||
-          (isTeacher() && 'role:teacher' in data.targetKeys) ||
-          (isStudent() && 'role:student' in data.targetKeys) ||
-          (userExists() && userData().role == 'student' && userData().studentId is string &&
-            ('user:' + userData().studentId) in data.targetKeys)
-        )
+    function canGetSupportMessage(data) {
+      return isAuthenticated() && data.targetKeys is list && (
+        'all' in data.targetKeys ||
+        ('user:' + request.auth.uid) in data.targetKeys ||
+        isAdmin() ||
+        ('role:supervisor' in data.targetKeys && isSupervisor()) ||
+        ('role:teacher' in data.targetKeys && isTeacher()) ||
+        ('role:student' in data.targetKeys && isStudent()) ||
+        (userExists() && userData().role == 'student' && userData().studentId is string &&
+          ('user:' + userData().studentId) in data.targetKeys)
+      );
+    }
+
+    function canListSupportMessage(data) {
+      return isAuthenticated() && (
+        'all' in data.targetKeys ||
+        ('user:' + request.auth.uid) in data.targetKeys ||
+        isAdmin() ||
+        ('role:supervisor' in data.targetKeys && isSupervisor()) ||
+        ('role:teacher' in data.targetKeys && isTeacher()) ||
+        ('role:student' in data.targetKeys && isStudent()) ||
+        (userExists() && userData().role == 'student' && userData().studentId is string &&
+          ('user:' + userData().studentId) in data.targetKeys)
       );
     }
 
@@ -372,7 +384,7 @@ service cloud.firestore {
     }
 
     function isOwnMessageRead(data) {
-      return isAuthenticated() && data.userId is string && (
+      return isAuthenticated() && (
         data.userId == request.auth.uid ||
         (userExists() && userData().role == 'student' && userData().studentId is string &&
           data.userId == userData().studentId)
@@ -640,8 +652,8 @@ service cloud.firestore {
     }
 
     match /support_messages/{messageId} {
-      allow get: if isValidId(messageId) && canAccessSupportMessage(existing());
-      allow list: if canAccessSupportMessage(existing());
+      allow get: if isValidId(messageId) && canGetSupportMessage(existing());
+      allow list: if canListSupportMessage(existing());
       allow create: if isValidId(messageId) && isAuthenticated() && isValidSupportMessage(incoming()) && isAdmin();
       allow update: if isValidId(messageId) && isAuthenticated() && isValidSupportMessage(incoming()) && isAdmin();
       allow delete: if isValidId(messageId) && isAdmin();

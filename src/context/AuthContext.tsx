@@ -1,9 +1,9 @@
 import React, { createContext, useContext, useState, useEffect } from 'react';
-import { User, Role } from '../types';
+import { User, Role, Student, Teacher } from '../types';
 import { INITIAL_USERS, SUPERVISOR_UID, TECH_SUPPORT_UID } from '../data/mockData';
 import { repository } from '../services/storageService';
 import { auth, db } from '../lib/firebase';
-import { signInWithEmailAndPassword, signOut, onAuthStateChanged } from 'firebase/auth';
+import { signInWithEmailAndPassword, signOut, onAuthStateChanged, User as FirebaseAuthUser } from 'firebase/auth';
 import { doc, getDoc, setDoc } from 'firebase/firestore';
 
 interface AuthContextType {
@@ -35,6 +35,165 @@ const createTechSupportUser = (email?: string, id?: string): User => ({
   createdAt: '2026-10-28T00:00:00Z',
 });
 
+const normalizeLoadedUser = (raw: User, uid: string, fallbackEmail?: string): User => {
+  const email = fallbackEmail || raw.email || '';
+  if (raw.role === 'student') {
+    const resolvedStudentId = raw.studentId || raw.id || uid;
+    return {
+      ...raw,
+      id: raw.id || uid,
+      studentId: resolvedStudentId,
+      email,
+    };
+  }
+  return {
+    ...raw,
+    id: raw.id || uid,
+    email,
+  };
+};
+
+async function resolveFirebaseUserProfile(
+  firebaseUser: FirebaseAuthUser,
+  options?: { syncUserDoc?: boolean; fallbackEmail?: string }
+): Promise<User | null> {
+  const uid = firebaseUser.uid;
+  const effectiveEmail = firebaseUser.email || options?.fallbackEmail || '';
+  const shouldSyncDoc = Boolean(options?.syncUserDoc);
+
+  if (uid === SUPERVISOR_UID) {
+    const supervisor = createSupervisorUser(effectiveEmail || undefined, uid);
+    if (shouldSyncDoc) {
+      try {
+        await setDoc(doc(db, 'users', SUPERVISOR_UID), { ...supervisor, uid: SUPERVISOR_UID }, { merge: true });
+      } catch {
+        // Ignore
+      }
+    }
+    return supervisor;
+  }
+
+  if (uid === TECH_SUPPORT_UID) {
+    const techSupport = createTechSupportUser(effectiveEmail || undefined, uid);
+    if (shouldSyncDoc) {
+      try {
+        await setDoc(doc(db, 'users', TECH_SUPPORT_UID), { ...techSupport, uid: TECH_SUPPORT_UID }, { merge: true });
+      } catch {
+        // Ignore
+      }
+    }
+    return techSupport;
+  }
+
+  const matchedTeacherUser = INITIAL_USERS.find((u) => u.id === uid && u.role === 'teacher');
+  if (matchedTeacherUser) {
+    const teacherUser: User = {
+      ...matchedTeacherUser,
+      email: effectiveEmail || matchedTeacherUser.email,
+    };
+    if (shouldSyncDoc) {
+      try {
+        await setDoc(doc(db, 'users', uid), { ...teacherUser, uid }, { merge: true });
+      } catch {
+        // Ignore
+      }
+    }
+    return teacherUser;
+  }
+
+  const matchedStudentUser = INITIAL_USERS.find((u) => u.id === uid && u.role === 'student');
+  if (matchedStudentUser) {
+    const studentUser: User = {
+      ...matchedStudentUser,
+      studentId: matchedStudentUser.studentId || uid,
+      email: effectiveEmail || matchedStudentUser.email,
+    };
+    if (shouldSyncDoc) {
+      try {
+        await setDoc(doc(db, 'users', uid), { ...studentUser, uid }, { merge: true });
+      } catch {
+        // Ignore
+      }
+    }
+    return studentUser;
+  }
+
+  // 1. Check users/{uid}
+  try {
+    const userDoc = await getDoc(doc(db, 'users', uid));
+    if (userDoc.exists()) {
+      return normalizeLoadedUser(userDoc.data() as User, uid, effectiveEmail);
+    }
+  } catch (e: any) {
+    if (e?.code !== 'permission-denied') {
+      console.warn('Firestore user fetch notice:', e);
+    }
+  }
+
+  // 2. Fallback: Check students/{uid} directly (permitted for own UID) and self-heal users/{uid}
+  try {
+    const studentDoc = await getDoc(doc(db, 'students', uid));
+    if (studentDoc.exists()) {
+      const s = studentDoc.data() as Student;
+      const studentUser: User = {
+        id: uid,
+        email: effectiveEmail || s.email || '',
+        name: s.name || 'طالب',
+        role: 'student',
+        studentId: s.id || uid,
+        circleId: s.circleId,
+        createdAt: new Date().toISOString(),
+      };
+      try {
+        await setDoc(
+          doc(db, 'users', uid),
+          {
+            id: uid,
+            uid,
+            name: studentUser.name,
+            ...(studentUser.email ? { email: studentUser.email } : {}),
+            role: 'student',
+            studentId: studentUser.studentId,
+            ...(studentUser.circleId ? { circleId: studentUser.circleId } : {}),
+            createdAt: studentUser.createdAt,
+          },
+          { merge: true }
+        );
+      } catch {
+        // Ignore if rules/offline prevent immediate self-heal write
+      }
+      return studentUser;
+    }
+  } catch (e: any) {
+    if (e?.code !== 'permission-denied') {
+      console.warn('Firestore student fallback fetch notice:', e);
+    }
+  }
+
+  // 3. Fallback: Check teachers/{uid} directly (permitted for own UID)
+  try {
+    const teacherDoc = await getDoc(doc(db, 'teachers', uid));
+    if (teacherDoc.exists()) {
+      const t = teacherDoc.data() as Teacher;
+      const teacherUser: User = {
+        id: uid,
+        email: effectiveEmail || t.email || '',
+        name: t.name || 'معلم',
+        role: 'teacher',
+        circleId: t.circleIds?.[0] || 'circle_othman',
+        createdAt: new Date().toISOString(),
+      };
+      return teacherUser;
+    }
+  } catch (e: any) {
+    if (e?.code !== 'permission-denied') {
+      console.warn('Firestore teacher fallback fetch notice:', e);
+    }
+  }
+
+  return null;
+}
+
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [currentUser, setCurrentUser] = useState<User | null>(() => {
     try {
@@ -44,6 +203,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         if (parsed.role === 'supervisor') {
           parsed.name = 'مدير المجمع';
         }
+        if (parsed.role === 'student' && !parsed.studentId && parsed.id) {
+          parsed.studentId = parsed.id;
+        }
         return parsed;
       }
     } catch (e) {
@@ -52,63 +214,17 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return null;
   });
 
-  // Listen to Firebase Auth state & ensure supervisor and tech support UIDs are mapped
+  // Listen to Firebase Auth state & ensure supervisor, tech support, teacher, and student UIDs are mapped
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (firebaseUser) => {
       if (firebaseUser) {
-        if (firebaseUser.uid === SUPERVISOR_UID) {
-          const supervisor = createSupervisorUser(firebaseUser.email || undefined, firebaseUser.uid);
-          setCurrentUser(supervisor);
-          return;
-        }
-
-        if (firebaseUser.uid === TECH_SUPPORT_UID) {
-          const techSupport = createTechSupportUser(firebaseUser.email || undefined, firebaseUser.uid);
-          setCurrentUser(techSupport);
-          return;
-        }
-
-        // Check if teacher UID matches any official teacher
-        const matchedTeacherUser = INITIAL_USERS.find(
-          (u) => u.id === firebaseUser.uid && u.role === 'teacher'
-        );
-        if (matchedTeacherUser) {
-          const teacherUser: User = {
-            ...matchedTeacherUser,
-            email: firebaseUser.email || matchedTeacherUser.email,
-          };
-          setCurrentUser(teacherUser);
-          return;
-        }
-
-        // Check if student UID matches any official student
-        const matchedStudentUser = INITIAL_USERS.find(
-          (u) => u.id === firebaseUser.uid && u.role === 'student'
-        );
-        if (matchedStudentUser) {
-          const studentUser: User = {
-            ...matchedStudentUser,
-            email: firebaseUser.email || matchedStudentUser.email,
-          };
-          setCurrentUser(studentUser);
-          return;
-        }
-
-        // Check if user has registered role in Firestore (Skip for anonymous auth sessions to save reads)
         if (firebaseUser.isAnonymous) {
           return;
         }
-
-        try {
-          const userDoc = await getDoc(doc(db, 'users', firebaseUser.uid));
-          if (userDoc.exists()) {
-            const data = userDoc.data() as User;
-            setCurrentUser(data);
-          }
-        } catch (e: any) {
-          if (e?.code !== 'permission-denied') {
-            console.warn('Firestore user fetch notice:', e);
-          }
+        const resolved = await resolveFirebaseUserProfile(firebaseUser, { syncUserDoc: false });
+        if (resolved) {
+          setCurrentUser(resolved);
+          repository.setSessionUser(resolved);
         }
       }
     });
@@ -135,83 +251,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (pass) {
       try {
         const cred = await signInWithEmailAndPassword(auth, cleanEmail, pass);
-        // If the authenticated user in Firebase has the supervisor UID, grant supervisor role
-        if (cred.user.uid === SUPERVISOR_UID) {
-          const supervisor = createSupervisorUser(cred.user.email || cleanEmail, cred.user.uid);
-          setCurrentUser(supervisor);
-          try {
-            await setDoc(doc(db, 'users', SUPERVISOR_UID), {
-              ...supervisor,
-              uid: SUPERVISOR_UID,
-            }, { merge: true });
-          } catch {
-            // Ignore
-          }
-          return { success: true };
-        }
-
-        // If the authenticated user in Firebase has the Tech Support UID, grant admin role
-        if (cred.user.uid === TECH_SUPPORT_UID) {
-          const techSupport = createTechSupportUser(cred.user.email || cleanEmail, cred.user.uid);
-          setCurrentUser(techSupport);
-          try {
-            await setDoc(doc(db, 'users', TECH_SUPPORT_UID), {
-              ...techSupport,
-              uid: TECH_SUPPORT_UID,
-            }, { merge: true });
-          } catch {
-            // Ignore
-          }
-          return { success: true };
-        }
-
-        // Check if the authenticated Firebase UID belongs to an official teacher
-        const matchedTeacherUser = INITIAL_USERS.find(
-          (u) => u.id === cred.user.uid && u.role === 'teacher'
-        );
-        if (matchedTeacherUser) {
-          const teacherUser: User = {
-            ...matchedTeacherUser,
-            email: cred.user.email || cleanEmail,
-          };
-          setCurrentUser(teacherUser);
-          try {
-            await setDoc(doc(db, 'users', cred.user.uid), {
-              ...teacherUser,
-              uid: cred.user.uid,
-            }, { merge: true });
-          } catch {
-            // Ignore
-          }
-          return { success: true };
-        }
-
-        // Check if the authenticated Firebase UID belongs to an official student
-        const matchedStudentUser = INITIAL_USERS.find(
-          (u) => u.id === cred.user.uid && u.role === 'student'
-        );
-        if (matchedStudentUser) {
-          const studentUser: User = {
-            ...matchedStudentUser,
-            email: cred.user.email || cleanEmail,
-          };
-          setCurrentUser(studentUser);
-          try {
-            await setDoc(doc(db, 'users', cred.user.uid), {
-              ...studentUser,
-              uid: cred.user.uid,
-            }, { merge: true });
-          } catch {
-            // Ignore
-          }
-          return { success: true };
-        }
-
-        // Check Firestore user doc for role
-        const userDoc = await getDoc(doc(db, 'users', cred.user.uid));
-        if (userDoc.exists()) {
-          const data = userDoc.data() as User;
-          setCurrentUser(data);
+        const resolved = await resolveFirebaseUserProfile(cred.user, {
+          syncUserDoc: true,
+          fallbackEmail: cleanEmail,
+        });
+        if (resolved) {
+          setCurrentUser(resolved);
           return { success: true };
         }
       } catch (err: any) {

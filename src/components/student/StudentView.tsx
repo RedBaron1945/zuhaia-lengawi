@@ -35,9 +35,9 @@ export const StudentView: React.FC<StudentViewProps> = ({ currentUser }) => {
     return unsubscribe;
   }, []);
 
-  // Fetch current student profile from repository
-  const studentId = currentUser.studentId || '';
-  const student = (studentId ? repository.getStudentById(studentId) : undefined) || repository.getStudents()[0];
+  // Fetch current student profile from repository without falling back to another student
+  const studentId = currentUser.studentId || currentUser.id || '';
+  const student = studentId ? repository.getStudentById(studentId) : repository.getStudents()[0];
   const circle = student?.circleId ? repository.getCircleById(student.circleId) : null;
   const allTransactions = student ? repository.getTransactions({ studentId: student.id }) : [];
   const allEvaluations = student ? repository.getEvaluationsHistory(student.id) : [];
@@ -51,9 +51,11 @@ export const StudentView: React.FC<StudentViewProps> = ({ currentUser }) => {
           <div className="w-16 h-16 rounded-full bg-teal-50 text-teal-800 flex items-center justify-center text-3xl mx-auto mb-4 border border-teal-100">
             📖
           </div>
-          <h2 className="text-lg font-black text-slate-800 mb-2">بوابة الطلاب</h2>
+          <h2 className="text-lg font-black text-slate-800 mb-2">
+            {currentUser.name ? `أهلاً ${currentUser.name}` : 'بوابة الطلاب'}
+          </h2>
           <p className="text-xs sm:text-sm text-slate-500 font-medium max-w-md mx-auto leading-relaxed">
-            لم يتم تسجيل بيانات الطلاب حتى الآن. سيتم تسجيل وإضافة البيانات الفعلية قريباً بإذن الله.
+            جارٍ تحميل بيانات ملفك وحلقتك من النظام... إذا استمرت هذه الرسالة يرجى التواصل مع الدعم الفني.
           </p>
         </div>
       </div>

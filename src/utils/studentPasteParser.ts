@@ -90,13 +90,17 @@ function stripMatchedNormalizedSpan(original: string, normalizedTarget: string):
   }
 }
 
+export function stripInvisibleDirectionChars(text: string): string {
+  return text.replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '');
+}
+
 export function parseSingleStudentLine(
   rawLine: string,
   circles: Circle[],
   defaultCircleId: string,
   lineNumber = 1
 ): ParsedStudentEntry {
-  const raw = rawLine.trim();
+  const raw = stripInvisibleDirectionChars(rawLine).trim();
   let working = raw;
   let uid = '';
   let circleId = defaultCircleId;
@@ -152,7 +156,7 @@ export function parseSingleStudentLine(
     }
   }
 
-  // 4. Strip "المعلم: <teacherName>" or "المعلم <teacherName>" and infer circle if unique
+  // 4. Strip "المعلم: <teacherName>" or "المعلم <teacherName>" (and bare teacher name when separated or trailing)
   const workingNormAfterCircle = normalizeArabicLoose(working);
   for (const teacher of TEACHER_LIST_SORTED) {
     const hasTeacherLabel =
@@ -167,6 +171,21 @@ export function parseSingleStudentLine(
         'gi'
       );
       working = working.replace(teacherRegex, ' ');
+      if (!detectedCircle && teacher.circleIds.length === 1) {
+        circleId = teacher.circleIds[0];
+        detectedCircle = true;
+      }
+      break;
+    }
+
+    // Fallback: bare teacher full name (e.g., "كامل سعيد" or "سيد نقيب الله") as tab/delimiter segment or trailing text
+    const teacherPattern = buildNormalizedArabicPattern(teacher.norm);
+    const bareTeacherRegex = new RegExp(
+      `(?:^|[\\t|,;،\\s])${teacherPattern}(?=$|[\\t|,;،\\s])`,
+      'i'
+    );
+    if (bareTeacherRegex.test(working)) {
+      working = working.replace(new RegExp(teacherPattern, 'gi'), ' ');
       if (!detectedCircle && teacher.circleIds.length === 1) {
         circleId = teacher.circleIds[0];
         detectedCircle = true;

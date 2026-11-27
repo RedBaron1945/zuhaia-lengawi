@@ -537,6 +537,11 @@ export interface IRepository {
   getStudents(): Student[];
   getStudentById(id: string): Student | undefined;
   saveStudent(student: Student, actor: { id: string; name: string; role: Role }): { success: boolean; message: string };
+  saveStudentAsync(
+    student: Student,
+    actor: { id: string; name: string; role: Role },
+    previousId?: string
+  ): Promise<{ success: boolean; message: string; firestoreSynced: boolean }>;
   deleteStudent(id: string, actor: { id: string; name: string; role: Role }): { success: boolean; message: string };
   toggleStudentActive(id: string, actor: { id: string; name: string; role: Role }): { success: boolean; active: boolean };
 
@@ -623,7 +628,12 @@ export interface IRepository {
   // Rewards & Redemptions
   getRewards(): Reward[];
   getRewardById(id: string): Reward | undefined;
+  refreshRewards(force?: boolean): Promise<void>;
   saveReward(reward: Reward, actor: { id: string; name: string; role: Role }): void;
+  saveRewardAsync(
+    reward: Reward,
+    actor: { id: string; name: string; role: Role }
+  ): Promise<{ success: boolean; message: string; reward?: Reward }>;
   deleteReward(id: string, actor: { id: string; name: string; role: Role }): void;
   toggleRewardAvailable(id: string, actor: { id: string; name: string; role: Role }): void;
 
@@ -709,6 +719,16 @@ export interface IRepository {
     senderId: string;
     senderName: string;
   }): { success: boolean; message: string; supportMessage?: SupportMessage };
+  sendSupportMessageAsync(params: {
+    title?: string;
+    body: string;
+    audienceType: SupportMessageAudience;
+    targetUserIds?: string[];
+    recipientNames?: string[];
+    recipientCount: number;
+    senderId: string;
+    senderName: string;
+  }): Promise<{ success: boolean; message: string; supportMessage?: SupportMessage }>;
   markSupportMessageAsRead(messageId: string, user: User): { success: boolean };
   deleteSupportMessage(messageId: string): Promise<{ success: boolean; message: string }>;
 
@@ -724,6 +744,7 @@ export interface IRepository {
 class FirestoreConnectedRepository implements IRepository {
   private unsubscribers: (() => void)[] = [];
   private activeSessionKey: string | null = null;
+  private activeAuthUid: string | null = null;
   private activeUser: User | null = null;
   private ledgerScope: 'none' | 'student' | 'all' = 'none';
   private hasEvaluationsScope = false;
@@ -731,6 +752,7 @@ class FirestoreConnectedRepository implements IRepository {
   private scopedCircleId: string | null = null;
   private scopedCircleIds: Set<string> = new Set();
   private staticInFlight = new Map<string, Promise<void>>();
+  private staticWriteSeq = new Map<string, number>();
   private purgedPreStartDocKeys = new Set<string>();
   private preStartPurgeRunning = false;
   private preStartPurgeDoneForSession: string | null = null;
@@ -790,6 +812,12 @@ class FirestoreConnectedRepository implements IRepository {
     saveItem(STORAGE_KEYS.STATIC_CACHE_META, meta);
   }
 
+  private bumpStaticWriteSeq(colName: 'circles' | 'teachers' | 'rewards'): number {
+    const next = (this.staticWriteSeq.get(colName) || 0) + 1;
+    this.staticWriteSeq.set(colName, next);
+    return next;
+  }
+
   private async fetchStaticCollectionCached<T extends { id: string }>(options: {
     colName: 'circles' | 'teachers' | 'rewards';
     storageKey: string;
@@ -813,15 +841,24 @@ class FirestoreConnectedRepository implements IRepository {
         return existingPromise;
       }
 
-      const fetchPromise = (async () => {
+      const seqAtStart = this.staticWriteSeq.get(colName) || 0;
+
+      let fetchPromise: Promise<void> | undefined;
+      fetchPromise = (async () => {
         try {
           const snapshot = await getDocs(collection(db, colName));
+          // Never allow an older in-flight fetch to overwrite a newer local write
+          if ((this.staticWriteSeq.get(colName) || 0) !== seqAtStart) {
+            return;
+          }
           if (!snapshot.empty) {
             const list: T[] = [];
             snapshot.forEach((d) => {
-              const item = d.data() as T;
-              if (item && item.id && !deletedDocIds.has(item.id)) {
-                list.push(item);
+              const raw = d.data() as T;
+              if (!raw) return;
+              const resolvedId = colName === 'rewards' ? d.id : raw.id || d.id;
+              if (resolvedId && !deletedDocIds.has(resolvedId)) {
+                list.push({ ...raw, id: resolvedId });
               }
             });
             saveItem(storageKey, list);
@@ -834,7 +871,9 @@ class FirestoreConnectedRepository implements IRepository {
         } catch (err: any) {
           console.warn(`Static cached fetch notice (${colName}):`, err?.message || err);
         } finally {
-          this.staticInFlight.delete(colName);
+          if (this.staticInFlight.get(colName) === fetchPromise) {
+            this.staticInFlight.delete(colName);
+          }
         }
       })();
 
@@ -1310,6 +1349,194 @@ class FirestoreConnectedRepository implements IRepository {
       debouncedNotifySubscribers();
     } catch (err: any) {
       console.warn('Linked Zubair new student sync notice:', err?.message || err);
+    }
+  }
+
+  private async ensureLinkedOthmanMasoodNewStudentsInFirestore(): Promise<void> {
+    try {
+      const user = this.activeUser;
+      if (!user) return;
+
+      const meta = this.getStaticCacheMeta();
+      if (meta.linked_othman_masood_new_students_v1) return;
+
+      const LINKED_TARGETS: Array<{ id: string; circleId: string; name: string }> = [
+        {
+          id: 'SO2UilUVtJhUo5ZbBPyPJIYHMkF3',
+          circleId: 'circle_othman',
+          name: 'عبده عمران عبده فليفل',
+        },
+        {
+          id: 'fDa16FJLcJTa4z7i2DjLS02Yus92',
+          circleId: 'circle_masood',
+          name: 'محمد اكرامي أحمد السمان',
+        },
+        {
+          id: 'Yvedsm4IcMW4V3wsLch3EaO8W6d2',
+          circleId: 'circle_masood',
+          name: 'أحمد اكرامي أحمد السمان',
+        },
+        {
+          id: 'FIQ7BfvG2Yfdp9LIcRHrw199XWv1',
+          circleId: 'circle_masood',
+          name: 'فيصل عسيري',
+        },
+      ];
+
+      const activeStudentId = user.studentId || user.id;
+      const teacherCircleIds = user.role === 'teacher' ? this.getTeacherCircleIds(user) : [];
+
+      const relevantTargets =
+        user.role === 'admin' || user.role === 'supervisor'
+          ? LINKED_TARGETS
+          : user.role === 'teacher'
+          ? LINKED_TARGETS.filter((t) => teacherCircleIds.includes(t.circleId))
+          : user.role === 'student'
+          ? LINKED_TARGETS.filter((t) => t.id === activeStudentId)
+          : [];
+
+      if (relevantTargets.length === 0) return;
+
+      const normalizeLoose = (txt: string) =>
+        txt
+          .trim()
+          .replace(/[\u064B-\u065F\u0670]/g, '')
+          .replace(/[أإآ]/g, 'ا')
+          .replace(/ة/g, 'ه')
+          .replace(/ى/g, 'ي')
+          .replace(/\s+/g, ' ')
+          .toLowerCase();
+
+      const deletedIds = getPersistedDeletedStudentIds();
+      let deletedChanged = false;
+      relevantTargets.forEach(({ id: sid }) => {
+        deletedDocIds.delete(sid);
+        if (deletedIds.has(sid)) {
+          deletedIds.delete(sid);
+          deletedChanged = true;
+        }
+      });
+      if (deletedChanged) {
+        savePersistedDeletedStudentIds(deletedIds);
+        void syncDeletedStudentsTombstonesToFirestore(deletedIds);
+      }
+
+      const canWriteStudentDoc =
+        user.role === 'admin' || user.role === 'supervisor' || user.role === 'teacher';
+      const canWriteUserDoc =
+        user.role === 'admin' || user.role === 'supervisor' || user.role === 'student';
+
+      const localStudents = loadItem<Student[]>(STORAGE_KEYS.STUDENTS, INITIAL_STUDENTS);
+      const orphanIdsToDelete: string[] = [];
+
+      await Promise.all(
+        relevantTargets.map(async ({ id: sid, circleId, name }) => {
+          const seed = INITIAL_STUDENTS.find((s) => s.id === sid);
+          if (!seed) return;
+
+          const targetNorm = normalizeLoose(name);
+          const orphanLocal = localStudents.find(
+            (s) =>
+              s.id !== sid &&
+              s.id.startsWith('student_') &&
+              normalizeLoose(s.name) === targetNorm
+          );
+
+          if (canWriteStudentDoc) {
+            const studentRef = doc(db, 'students', sid);
+            const snap = await getDoc(studentRef);
+            if (!snap.exists()) {
+              const payload: Student = {
+                ...seed,
+                ...(orphanLocal
+                  ? {
+                      email: orphanLocal.email || seed.email,
+                      phone: orphanLocal.phone,
+                      parentPhone: orphanLocal.parentPhone,
+                      fullNameQuad: orphanLocal.fullNameQuad,
+                      idType: orphanLocal.idType,
+                      nationalId: orphanLocal.nationalId,
+                      nationality: orphanLocal.nationality,
+                      birthDate: orphanLocal.birthDate,
+                      birthPlace: orphanLocal.birthPlace,
+                      age: orphanLocal.age,
+                      schoolName: orphanLocal.schoolName,
+                      educationalLevel: orphanLocal.educationalLevel,
+                      address: orphanLocal.address,
+                      guardianName: orphanLocal.guardianName,
+                      guardianPhone: orphanLocal.guardianPhone,
+                      guardianRelation: orphanLocal.guardianRelation,
+                      profileCompleted: orphanLocal.profileCompleted,
+                    }
+                  : {}),
+                id: sid,
+                name: seed.name,
+                circleId,
+              };
+              await setDoc(studentRef, sanitizeForFirestore(payload));
+            } else {
+              const data = snap.data() as Partial<Student> | undefined;
+              if (
+                normalizeCircleId(data?.circleId) !== circleId ||
+                data?.name !== seed.name ||
+                data?.id !== sid
+              ) {
+                await setDoc(
+                  studentRef,
+                  {
+                    id: sid,
+                    circleId,
+                    name: seed.name,
+                  },
+                  { merge: true }
+                );
+              }
+            }
+
+            if (orphanLocal && (user.role === 'admin' || user.role === 'supervisor')) {
+              orphanIdsToDelete.push(orphanLocal.id);
+              const orphanRef = doc(db, 'students', orphanLocal.id);
+              const orphanSnap = await getDoc(orphanRef);
+              if (orphanSnap.exists()) {
+                await deleteDoc(orphanRef);
+              }
+            }
+          }
+
+          if (canWriteUserDoc) {
+            await setDoc(
+              doc(db, 'users', sid),
+              {
+                id: sid,
+                uid: sid,
+                name: seed.name,
+                role: 'student',
+                studentId: sid,
+                circleId,
+                createdAt: '2026-10-28T00:00:00Z',
+              },
+              { merge: true }
+            );
+          }
+        })
+      );
+
+      if (orphanIdsToDelete.length > 0) {
+        const orphanSet = new Set(orphanIdsToDelete);
+        const nextLocal = localStudents.filter((s) => !orphanSet.has(s.id));
+        saveItem(STORAGE_KEYS.STUDENTS, nextLocal);
+        orphanIdsToDelete.forEach((oid) => deletedIds.add(oid));
+        savePersistedDeletedStudentIds(deletedIds);
+        void syncDeletedStudentsTombstonesToFirestore(deletedIds);
+      }
+
+      const nextMeta = this.getStaticCacheMeta();
+      nextMeta.linked_othman_masood_new_students_v1 = Date.now();
+      saveItem(STORAGE_KEYS.STATIC_CACHE_META, nextMeta);
+      this.recalculateCircleStudentCounts();
+      debouncedNotifySubscribers();
+    } catch (err: any) {
+      console.warn('Linked Othman/Masood new students sync notice:', err?.message || err);
     }
   }
 
@@ -1837,6 +2064,7 @@ class FirestoreConnectedRepository implements IRepository {
         await this.ensureLinkedAbbasStudentsInFirestore();
         await this.ensureLinkedAliNewStudentInFirestore();
         await this.ensureLinkedZubairNewStudentInFirestore();
+        await this.ensureLinkedOthmanMasoodNewStudentsInFirestore();
         await this.ensureOmarAbdulazizCircleAndStudentsInFirestore();
       }),
     ];
@@ -2024,12 +2252,15 @@ class FirestoreConnectedRepository implements IRepository {
 
   public setSessionUser(user: User | null): void {
     const nextKey = this.getSessionKeyForUser(user);
-    if (nextKey === this.activeSessionKey) {
+    const currentAuthUid =
+      auth.currentUser && !auth.currentUser.isAnonymous ? auth.currentUser.uid : null;
+    if (nextKey === this.activeSessionKey && currentAuthUid === this.activeAuthUid) {
       return;
     }
 
     this.teardownListeners();
     this.activeSessionKey = nextKey;
+    this.activeAuthUid = user ? currentAuthUid : null;
     this.activeUser = user;
 
     if (!user || !nextKey) {
@@ -2091,15 +2322,19 @@ class FirestoreConnectedRepository implements IRepository {
     this.reconcileStudentAttendance();
     this.recalculateCircleStudentCounts();
 
-    // Load static collections via TTL-cached getDocs
-    void this.refreshStaticCaches(false);
+    // Wait until Firebase Auth has restored a real session before attaching Firestore listeners,
+    // preventing premature permission-denied errors from killing onSnapshot listeners on page reload.
+    if (currentAuthUid) {
+      // Load static collections via TTL-cached getDocs
+      void this.refreshStaticCaches(false);
 
-    // Start role-scoped real-time Firestore listeners
-    this.initScopedFirestoreListeners(user);
+      // Start role-scoped real-time Firestore listeners
+      this.initScopedFirestoreListeners(user);
 
-    // Permanently purge pre-Nov-15 records in Firestore and reconcile student points strictly from Nov 15 onward
-    if (user.role === 'admin' || user.role === 'supervisor') {
-      void this.purgePreStartRecordsFromFirestore(user);
+      // Permanently purge pre-Nov-15 records in Firestore and reconcile student points strictly from Nov 15 onward
+      if (user.role === 'admin' || user.role === 'supervisor') {
+        void this.purgePreStartRecordsFromFirestore(user);
+      }
     }
 
     debouncedNotifySubscribers();
@@ -2645,6 +2880,54 @@ class FirestoreConnectedRepository implements IRepository {
         this.unsubscribers.push(unsub);
       };
 
+      // Subscribe using independent array-contains listeners per target key so every query
+      // maps cleanly to a single Firestore security-rule branch and one denied branch never
+      // blocks delivery of 'all' or direct 'user:<uid>' messages.
+      const subscribeSupportMessagesForKeys = (keys: string[]) => {
+        const uniqueKeys = Array.from(new Set(keys.filter(Boolean)));
+        if (uniqueKeys.length === 0) return;
+        const messagesByKey = new Map<string, SupportMessage[]>();
+
+        const flushMergedMessages = () => {
+          const mergedById = new Map<string, SupportMessage>();
+          messagesByKey.forEach((bucket) => {
+            bucket.forEach((msg) => {
+              if (msg && msg.id && !deletedDocIds.has(msg.id)) {
+                mergedById.set(msg.id, msg);
+              }
+            });
+          });
+          saveItem(STORAGE_KEYS.SUPPORT_MESSAGES, Array.from(mergedById.values()));
+          debouncedNotifySubscribers();
+        };
+
+        uniqueKeys.forEach((targetKey) => {
+          const unsub = onSnapshot(
+            query(collection(db, 'support_messages'), where('targetKeys', 'array-contains', targetKey)),
+            { includeMetadataChanges: false },
+            (snapshot) => {
+              if (snapshot.metadata.hasPendingWrites) return;
+              recordSnapshotReceived(snapshot.metadata.fromCache);
+              const bucket: SupportMessage[] = [];
+              if (!snapshot.empty) {
+                snapshot.forEach((d) => {
+                  const msg = d.data() as SupportMessage;
+                  if (msg && msg.id && !deletedDocIds.has(msg.id)) {
+                    bucket.push(msg);
+                  }
+                });
+              }
+              messagesByKey.set(targetKey, bucket);
+              flushMergedMessages();
+            },
+            (error: any) => {
+              console.warn(`Firestore onSnapshot (support_messages:${targetKey}):`, error?.message || error);
+            }
+          );
+          this.unsubscribers.push(unsub);
+        });
+      };
+
       const subscribeSupportMessageReads = (q: ReturnType<typeof query> | ReturnType<typeof collection>) => {
         const unsub = onSnapshot(
           q as any,
@@ -2669,6 +2952,51 @@ class FirestoreConnectedRepository implements IRepository {
         this.unsubscribers.push(unsub);
       };
 
+      const subscribeSupportMessageReadsForUserIds = (userIds: string[]) => {
+        const uniqueIds = Array.from(new Set(userIds.filter(Boolean)));
+        if (uniqueIds.length === 0) return;
+        const readsByUserId = new Map<string, SupportMessageRead[]>();
+
+        const flushMergedReads = () => {
+          const mergedById = new Map<string, SupportMessageRead>();
+          readsByUserId.forEach((bucket) => {
+            bucket.forEach((rec) => {
+              if (rec && rec.id && !deletedDocIds.has(rec.id)) {
+                mergedById.set(rec.id, rec);
+              }
+            });
+          });
+          saveItem(STORAGE_KEYS.SUPPORT_MESSAGE_READS, Array.from(mergedById.values()));
+          debouncedNotifySubscribers();
+        };
+
+        uniqueIds.forEach((uidKey) => {
+          const unsub = onSnapshot(
+            query(collection(db, 'support_message_reads'), where('userId', '==', uidKey)),
+            { includeMetadataChanges: false },
+            (snapshot) => {
+              if (snapshot.metadata.hasPendingWrites) return;
+              recordSnapshotReceived(snapshot.metadata.fromCache);
+              const bucket: SupportMessageRead[] = [];
+              if (!snapshot.empty) {
+                snapshot.forEach((d) => {
+                  const rec = d.data() as SupportMessageRead;
+                  if (rec && rec.id && !deletedDocIds.has(rec.id)) {
+                    bucket.push(rec);
+                  }
+                });
+              }
+              readsByUserId.set(uidKey, bucket);
+              flushMergedReads();
+            },
+            (error: any) => {
+              console.warn(`Firestore onSnapshot (support_message_reads:${uidKey}):`, error?.message || error);
+            }
+          );
+          this.unsubscribers.push(unsub);
+        });
+      };
+
       const getCanonicalMessageUserId = (u: User): string => {
         if (u.role === 'student') {
           return u.studentId || u.id.replace(/^user_/, '');
@@ -2676,11 +3004,22 @@ class FirestoreConnectedRepository implements IRepository {
         return u.id;
       };
 
+      const buildMessageReadUserIds = (u: User): string[] => {
+        const ids = new Set<string>();
+        const fbUid = auth.currentUser && !auth.currentUser.isAnonymous ? auth.currentUser.uid : null;
+        if (fbUid) ids.add(fbUid);
+        const canonicalId = getCanonicalMessageUserId(u);
+        if (canonicalId) ids.add(canonicalId);
+        return Array.from(ids);
+      };
+
       const buildMessageTargetKeys = (u: User): string[] => {
         const keys = new Set<string>(['all']);
         if (u.role === 'student') keys.add('role:student');
         else if (u.role === 'teacher') keys.add('role:teacher');
         else if (u.role === 'supervisor') keys.add('role:supervisor');
+        const fbUid = auth.currentUser && !auth.currentUser.isAnonymous ? auth.currentUser.uid : null;
+        if (fbUid) keys.add(`user:${fbUid}`);
         const canonicalId = getCanonicalMessageUserId(u);
         if (canonicalId) keys.add(`user:${canonicalId}`);
         return Array.from(keys).slice(0, 10);
@@ -2808,12 +3147,8 @@ class FirestoreConnectedRepository implements IRepository {
 
         // 6. Support messages addressed to this student / all students / all users
         const studentMsgKeys = buildMessageTargetKeys(user);
-        subscribeSupportMessages(
-          query(collection(db, 'support_messages'), where('targetKeys', 'array-contains-any', studentMsgKeys))
-        );
-        subscribeSupportMessageReads(
-          query(collection(db, 'support_message_reads'), where('userId', '==', getCanonicalMessageUserId(user)))
-        );
+        subscribeSupportMessagesForKeys(studentMsgKeys);
+        subscribeSupportMessageReadsForUserIds(buildMessageReadUserIds(user));
         return;
       }
 
@@ -2944,12 +3279,8 @@ class FirestoreConnectedRepository implements IRepository {
 
         // 4. Support messages addressed to this teacher / all teachers / all users
         const teacherMsgKeys = buildMessageTargetKeys(user);
-        subscribeSupportMessages(
-          query(collection(db, 'support_messages'), where('targetKeys', 'array-contains-any', teacherMsgKeys))
-        );
-        subscribeSupportMessageReads(
-          query(collection(db, 'support_message_reads'), where('userId', '==', getCanonicalMessageUserId(user)))
-        );
+        subscribeSupportMessagesForKeys(teacherMsgKeys);
+        subscribeSupportMessageReadsForUserIds(buildMessageReadUserIds(user));
         return;
       }
 
@@ -3093,12 +3424,8 @@ class FirestoreConnectedRepository implements IRepository {
 
         // 7. Support messages addressed to supervisor / all users
         const supervisorMsgKeys = buildMessageTargetKeys(user);
-        subscribeSupportMessages(
-          query(collection(db, 'support_messages'), where('targetKeys', 'array-contains-any', supervisorMsgKeys))
-        );
-        subscribeSupportMessageReads(
-          query(collection(db, 'support_message_reads'), where('userId', '==', getCanonicalMessageUserId(user)))
-        );
+        subscribeSupportMessagesForKeys(supervisorMsgKeys);
+        subscribeSupportMessageReadsForUserIds(buildMessageReadUserIds(user));
         return;
       }
 
@@ -3315,6 +3642,173 @@ class FirestoreConnectedRepository implements IRepository {
 
     notifySubscribers();
     return { success: true, message: isNew ? 'تمت إضافة الطالب وربط حسابه بنجاح' : 'تم تحديث بيانات الطالب' };
+  }
+
+  async saveStudentAsync(
+    student: Student,
+    actor: { id: string; name: string; role: Role },
+    previousId?: string
+  ): Promise<{ success: boolean; message: string; firestoreSynced: boolean }> {
+    student.circleId = normalizeCircleId(student.circleId);
+    const isRelink = Boolean(previousId && previousId !== student.id);
+    const students = this.getStudents();
+    const existingIndex = students.findIndex((s) => s.id === (isRelink ? previousId : student.id));
+    const isNew = existingIndex === -1 && !isRelink;
+
+    // Clear deleted tombstone for target UID
+    deletedDocIds.delete(student.id);
+    const deletedIds = getPersistedDeletedStudentIds();
+    let deletedChanged = false;
+    if (deletedIds.has(student.id)) {
+      deletedIds.delete(student.id);
+      deletedChanged = true;
+    }
+
+    if (isRelink && previousId) {
+      const cleaned = students.filter((s) => s.id !== previousId && s.id !== student.id);
+      cleaned.push(student);
+      saveItem(STORAGE_KEYS.STUDENTS, cleaned);
+
+      // Migrate local child records from previousId -> student.id
+      const migrateLocalStudentId = <T extends { studentId?: string }>(key: string) => {
+        const items = loadItem<T[]>(key, []);
+        let changed = false;
+        const updated = items.map((item) => {
+          if (item.studentId === previousId) {
+            changed = true;
+            return { ...item, studentId: student.id };
+          }
+          return item;
+        });
+        if (changed) {
+          saveItem(key, updated);
+        }
+      };
+      migrateLocalStudentId<EvaluationRecord>(STORAGE_KEYS.EVALUATIONS);
+      migrateLocalStudentId<PointTransaction>(STORAGE_KEYS.TRANSACTIONS);
+      migrateLocalStudentId<AttendanceRecord>(STORAGE_KEYS.ATTENDANCE);
+      migrateLocalStudentId<RedemptionRequest>(STORAGE_KEYS.REDEMPTIONS);
+      migrateLocalStudentId<ExamNomination>(STORAGE_KEYS.EXAM_NOMINATIONS);
+
+      deletedIds.add(previousId);
+      deletedDocIds.add(previousId);
+      deletedChanged = true;
+    } else if (existingIndex >= 0) {
+      students[existingIndex] = student;
+      saveItem(STORAGE_KEYS.STUDENTS, students);
+    } else {
+      students.push(student);
+      saveItem(STORAGE_KEYS.STUDENTS, students);
+    }
+
+    if (deletedChanged) {
+      savePersistedDeletedStudentIds(deletedIds);
+    }
+
+    const isUidLinked = !student.id.startsWith('student_') && /^[a-zA-Z0-9_-]{1,128}$/.test(student.id);
+    let firestoreSynced = false;
+
+    try {
+      if (!auth.currentUser) {
+        throw new Error('NO_FIREBASE_AUTH_SESSION');
+      }
+
+      const sanitizedStudent = sanitizeForFirestore(student);
+      await setDoc(doc(db, 'students', student.id), sanitizedStudent);
+      syncedHashes.set(`students_${student.id}`, JSON.stringify(sanitizedStudent));
+
+      if (isUidLinked && (actor.role === 'admin' || actor.role === 'supervisor')) {
+        const cleanEmail = (student.email || '').trim().slice(0, 200);
+        const userDocPayload = sanitizeForFirestore({
+          id: student.id,
+          uid: student.id,
+          name: student.name.slice(0, 200),
+          ...(cleanEmail ? { email: cleanEmail } : {}),
+          role: 'student' as const,
+          studentId: student.id,
+          circleId: student.circleId,
+          createdAt: new Date().toISOString(),
+        });
+        await setDoc(doc(db, 'users', student.id), userDocPayload, { merge: true });
+      }
+
+      if (isRelink && previousId && (actor.role === 'admin' || actor.role === 'supervisor')) {
+        const childCollections = [
+          'evaluations',
+          'transactions',
+          'attendance',
+          'redemptions',
+          'exam_nominations',
+        ];
+        await Promise.all(
+          childCollections.map(async (colName) => {
+            const snap = await getDocs(
+              query(collection(db, colName), where('studentId', '==', previousId))
+            );
+            if (!snap.empty) {
+              await Promise.all(
+                snap.docs.map((d) =>
+                  setDoc(doc(db, colName, d.id), { studentId: student.id }, { merge: true })
+                )
+              );
+            }
+          })
+        );
+
+        await deleteDoc(doc(db, 'students', previousId)).catch(() => {});
+        await deleteDoc(doc(db, 'users', previousId)).catch(() => {});
+      }
+
+      if (deletedChanged) {
+        await syncDeletedStudentsTombstonesToFirestore(deletedIds);
+      }
+
+      firestoreSynced = true;
+      updateSyncState({
+        status: 'connected',
+        lastUpdated: new Date(),
+        errorMessage: undefined,
+      });
+    } catch (err: any) {
+      console.warn('Firestore student save/link notice:', err?.message || err);
+      firestoreSynced = false;
+    }
+
+    this.recalculateCircleStudentCounts();
+
+    this.addAuditLog({
+      actorId: actor.id,
+      actorName: actor.name,
+      actorRole: actor.role,
+      action: isRelink ? 'ربط معرّف طالب' : isNew ? 'إضافة طالب جديد' : 'تحديث بيانات طالب',
+      details: `${isRelink ? 'تم ربط المعرّف لـ' : isNew ? 'تمت إضافة' : 'تم تعديل'} الطالب ${student.name} في ${this.getCircleById(student.circleId)?.name || 'الحلقة'}${isUidLinked ? ` (UID: ${student.id})` : ''}${firestoreSynced ? '' : ' [لم يكتمل الحفظ السحابي]'}`,
+      targetType: 'student',
+      targetId: student.id,
+    });
+
+    notifySubscribers();
+
+    if (!firestoreSynced) {
+      return {
+        success: false,
+        firestoreSynced: false,
+        message: 'تم الحفظ محلياً فقط، لكن تعذر ربط الحساب في قاعدة البيانات السحابية. تأكد من تسجيل الدخول بحساب الدعم الفني وتوفر الاتصال بالإنترنت.',
+      };
+    }
+
+    return {
+      success: true,
+      firestoreSynced: true,
+      message: isRelink
+        ? 'تم ربط معرّف الطالب وحسابه في النظام بنجاح'
+        : isNew
+        ? isUidLinked
+          ? 'تمت إضافة الطالب وربط حسابه في النظام بنجاح'
+          : 'تمت إضافة الطالب في السجل بنجاح (بدون UID للدخول)'
+        : isUidLinked
+        ? 'تم تحديث بيانات الطالب وتأكيد ربط حسابه في النظام'
+        : 'تم تحديث بيانات الطالب بنجاح',
+    };
   }
 
   deleteStudent(id: string, actor: { id: string; name: string; role: Role }): { success: boolean; message: string } {
@@ -4398,6 +4892,51 @@ class FirestoreConnectedRepository implements IRepository {
   }
 
   // Rewards & Redemptions
+  private normalizeRewardForFirestore(reward: Reward): Reward {
+    const cleanId = String(reward.id || `reward_${Date.now().toString(36)}`)
+      .replace(/[^a-zA-Z0-9_\-]/g, '_')
+      .slice(0, 128);
+    const safeCost = Number.isFinite(Number(reward.costPoints))
+      ? Math.max(0, Math.min(1000000, Math.round(Number(reward.costPoints))))
+      : 0;
+    const rawTotal = Number(reward.totalQuantity);
+    const rawRemaining = Number(reward.remainingQuantity);
+    const safeTotal = Number.isFinite(rawTotal)
+      ? Math.max(0, Math.min(1000000, Math.round(rawTotal)))
+      : Number.isFinite(rawRemaining)
+      ? Math.max(0, Math.min(1000000, Math.round(rawRemaining)))
+      : 0;
+    const safeRemaining = Number.isFinite(rawRemaining)
+      ? Math.max(0, Math.min(1000000, Math.round(rawRemaining)))
+      : safeTotal;
+
+    const normalized: Reward = {
+      id: cleanId,
+      title: String(reward.title || 'مكافأة').trim().slice(0, 200) || 'مكافأة',
+      description: String(reward.description ?? '').trim().slice(0, 3000),
+      costPoints: safeCost,
+      emoji: String(reward.emoji || '🎁').trim().slice(0, 32) || '🎁',
+      totalQuantity: safeTotal,
+      remainingQuantity: safeRemaining,
+      available: Boolean(reward.available),
+    };
+
+    if (typeof reward.imageUrl === 'string' && reward.imageUrl.trim()) {
+      normalized.imageUrl = reward.imageUrl.trim().slice(0, 1000);
+    }
+    if (typeof reward.category === 'string' && reward.category.trim()) {
+      normalized.category = reward.category.trim().slice(0, 100);
+    }
+    if (typeof reward.originalValueSar === 'number' && Number.isFinite(reward.originalValueSar)) {
+      normalized.originalValueSar = reward.originalValueSar;
+    }
+    if (typeof reward.expiresAt === 'string' && reward.expiresAt.trim()) {
+      normalized.expiresAt = reward.expiresAt.trim().slice(0, 64);
+    }
+
+    return normalized;
+  }
+
   getRewards(): Reward[] {
     return loadItem<Reward[]>(STORAGE_KEYS.REWARDS, INITIAL_REWARDS);
   }
@@ -4406,30 +4945,121 @@ class FirestoreConnectedRepository implements IRepository {
     return this.getRewards().find((r) => r.id === id);
   }
 
+  async refreshRewards(force = true): Promise<void> {
+    if (!auth.currentUser || auth.currentUser.isAnonymous) return;
+    await this.fetchStaticCollectionCached<Reward>({
+      colName: 'rewards',
+      storageKey: STORAGE_KEYS.REWARDS,
+      ttlMs: REWARDS_CACHE_TTL_MS,
+      force,
+    });
+  }
+
   saveReward(reward: Reward, actor: { id: string; name: string; role: Role }): void {
+    const cleanReward = this.normalizeRewardForFirestore(reward);
     const rewards = this.getRewards();
-    const idx = rewards.findIndex((r) => r.id === reward.id);
+    const idx = rewards.findIndex((r) => r.id === cleanReward.id);
     const isNew = idx === -1;
     if (isNew) {
-      rewards.push(reward);
+      rewards.push(cleanReward);
     } else {
-      rewards[idx] = reward;
+      rewards[idx] = cleanReward;
     }
+    this.bumpStaticWriteSeq('rewards');
     saveItem(STORAGE_KEYS.REWARDS, rewards);
     this.markStaticCacheFresh('rewards');
-    syncToFirestore('rewards', reward);
+    void syncToFirestore('rewards', cleanReward);
 
     this.addAuditLog({
       actorId: actor.id,
       actorName: actor.name,
       actorRole: actor.role,
       action: isNew ? 'إضافة مكافأة جديدة' : 'تحديث مكافأة',
-      details: `${reward.title} (${reward.costPoints} نقطة - متبقي ${reward.remainingQuantity})`,
+      details: `${cleanReward.title} (${cleanReward.costPoints} نقطة - متبقي ${cleanReward.remainingQuantity})`,
       targetType: 'reward',
-      targetId: reward.id,
+      targetId: cleanReward.id,
     });
 
     notifySubscribers();
+  }
+
+  async saveRewardAsync(
+    reward: Reward,
+    actor: { id: string; name: string; role: Role }
+  ): Promise<{ success: boolean; message: string; reward?: Reward }> {
+    const cleanReward = this.normalizeRewardForFirestore(reward);
+
+    if (!auth.currentUser || auth.currentUser.isAnonymous) {
+      return {
+        success: false,
+        message: 'جلسة المصادقة غير نشطة. يرجى إعادة تسجيل الدخول ثم المحاولة مرة أخرى.',
+      };
+    }
+
+    const sanitized = sanitizeForFirestore(cleanReward);
+    const docKey = `rewards_${cleanReward.id}`;
+
+    updateSyncState({
+      status: 'syncing',
+      pendingWritesCount: currentSyncStatus.pendingWritesCount + 1,
+    });
+
+    try {
+      await setDoc(doc(db, 'rewards', cleanReward.id), sanitized);
+      syncedHashes.set(docKey, JSON.stringify(sanitized));
+      deletedDocIds.delete(cleanReward.id);
+
+      const rewards = this.getRewards();
+      const idx = rewards.findIndex((r) => r.id === cleanReward.id);
+      const isNew = idx === -1;
+      if (isNew) {
+        rewards.push(cleanReward);
+      } else {
+        rewards[idx] = cleanReward;
+      }
+
+      this.bumpStaticWriteSeq('rewards');
+      saveItem(STORAGE_KEYS.REWARDS, rewards);
+      this.markStaticCacheFresh('rewards');
+
+      this.addAuditLog({
+        actorId: actor.id,
+        actorName: actor.name,
+        actorRole: actor.role,
+        action: isNew ? 'إضافة مكافأة جديدة' : 'تحديث مكافأة',
+        details: `${cleanReward.title} (${cleanReward.costPoints} نقطة - متبقي ${cleanReward.remainingQuantity})`,
+        targetType: 'reward',
+        targetId: cleanReward.id,
+      });
+
+      updateSyncState({
+        status: 'connected',
+        lastUpdated: new Date(),
+        pendingWritesCount: Math.max(0, currentSyncStatus.pendingWritesCount - 1),
+        errorMessage: undefined,
+      });
+
+      notifySubscribers();
+      return {
+        success: true,
+        message: isNew ? 'تمت إضافة المكافأة الجديدة بنجاح' : 'تم حفظ تعديلات المكافأة بنجاح',
+        reward: cleanReward,
+      };
+    } catch (err: any) {
+      console.error('Failed to save reward to Firestore:', err);
+      updateSyncState({
+        status: typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'error',
+        errorMessage: err?.message || 'تعذر حفظ المكافأة في الخادم',
+        pendingWritesCount: Math.max(0, currentSyncStatus.pendingWritesCount - 1),
+      });
+      const isDenied = err?.code === 'permission-denied';
+      return {
+        success: false,
+        message: isDenied
+          ? 'رفض الخادم حفظ التعديل (تحقق من صلاحية الحساب أو طول النص المدخل).'
+          : 'تعذر حفظ تعديلات المكافأة على الخادم. تحقق من الاتصال وحاول مرة أخرى.',
+      };
+    }
   }
 
   deleteReward(id: string, actor: { id: string; name: string; role: Role }): void {
@@ -4437,9 +5067,10 @@ class FirestoreConnectedRepository implements IRepository {
     const reward = rewards.find((r) => r.id === id);
     deletedDocIds.add(id);
     const filtered = rewards.filter((r) => r.id !== id);
+    this.bumpStaticWriteSeq('rewards');
     saveItem(STORAGE_KEYS.REWARDS, filtered);
     this.markStaticCacheFresh('rewards');
-    deleteFromFirestore('rewards', id);
+    void deleteFromFirestore('rewards', id);
 
     this.addAuditLog({
       actorId: actor.id,
@@ -4456,20 +5087,25 @@ class FirestoreConnectedRepository implements IRepository {
 
   toggleRewardAvailable(id: string, actor: { id: string; name: string; role: Role }): void {
     const rewards = this.getRewards();
-    const reward = rewards.find((r) => r.id === id);
-    if (!reward) return;
+    const idx = rewards.findIndex((r) => r.id === id);
+    if (idx === -1) return;
 
-    reward.available = !reward.available;
+    const updated = this.normalizeRewardForFirestore({
+      ...rewards[idx],
+      available: !rewards[idx].available,
+    });
+    rewards[idx] = updated;
+    this.bumpStaticWriteSeq('rewards');
     saveItem(STORAGE_KEYS.REWARDS, rewards);
     this.markStaticCacheFresh('rewards');
-    syncToFirestore('rewards', reward);
+    void syncToFirestore('rewards', updated);
 
     this.addAuditLog({
       actorId: actor.id,
       actorName: actor.name,
       actorRole: actor.role,
-      action: reward.available ? 'تفعيل استرداد مكافأة' : 'تعطيل استرداد مكافأة',
-      details: `${reward.title}`,
+      action: updated.available ? 'تفعيل استرداد مكافأة' : 'تعطيل استرداد مكافأة',
+      details: `${updated.title}`,
       targetType: 'reward',
       targetId: id,
     });
@@ -5294,8 +5930,14 @@ class FirestoreConnectedRepository implements IRepository {
   isSupportMessageReadByUser(messageId: string, user: User): boolean {
     if (user.role === 'admin') return true;
     const canonicalId = this.getCanonicalUserIdForSupportMessages(user);
+    const fbUid = auth.currentUser && !auth.currentUser.isAnonymous ? auth.currentUser.uid : null;
     const reads = this.getSupportMessageReads(messageId);
-    return reads.some((r) => r.userId === canonicalId || r.userId === user.id);
+    return reads.some(
+      (r) =>
+        r.userId === canonicalId ||
+        r.userId === user.id ||
+        (fbUid !== null && r.userId === fbUid)
+    );
   }
 
   getSupportMessagesForUser(user: User): SupportMessage[] {
@@ -5304,13 +5946,19 @@ class FirestoreConnectedRepository implements IRepository {
     }
     const all = this.getSupportMessages();
     const canonicalId = this.getCanonicalUserIdForSupportMessages(user);
+    const fbUid = auth.currentUser && !auth.currentUser.isAnonymous ? auth.currentUser.uid : null;
     const matchingKeys = new Set<string>(['all', `role:${user.role}`]);
     if (canonicalId) matchingKeys.add(`user:${canonicalId}`);
     if (user.id) matchingKeys.add(`user:${user.id}`);
+    if (fbUid) matchingKeys.add(`user:${fbUid}`);
 
     const readSet = new Set<string>();
     this.getSupportMessageReads().forEach((r) => {
-      if (r.userId === canonicalId || r.userId === user.id) {
+      if (
+        r.userId === canonicalId ||
+        r.userId === user.id ||
+        (fbUid !== null && r.userId === fbUid)
+      ) {
         readSet.add(r.messageId);
       }
     });
@@ -5327,7 +5975,7 @@ class FirestoreConnectedRepository implements IRepository {
       });
   }
 
-  sendSupportMessage(params: {
+  private buildSupportMessagePayload(params: {
     title?: string;
     body: string;
     audienceType: SupportMessageAudience;
@@ -5336,7 +5984,7 @@ class FirestoreConnectedRepository implements IRepository {
     recipientCount: number;
     senderId: string;
     senderName: string;
-  }): { success: boolean; message: string; supportMessage?: SupportMessage } {
+  }): { success: boolean; message?: string; supportMessage?: SupportMessage } {
     const cleanBody = params.body.trim().slice(0, 3000);
     if (!cleanBody) {
       return { success: false, message: 'الرجاء كتابة نص الرسالة أولاً' };
@@ -5390,10 +6038,13 @@ class FirestoreConnectedRepository implements IRepository {
       createdAt: new Date().toISOString(),
     };
 
-    const list = this.getSupportMessages();
+    return { success: true, supportMessage: newMsg };
+  }
+
+  private finalizeLocalSupportMessage(newMsg: SupportMessage): void {
+    const list = this.getSupportMessages().filter((m) => m.id !== newMsg.id);
     list.unshift(newMsg);
     saveItem(STORAGE_KEYS.SUPPORT_MESSAGES, list);
-    syncToFirestore('support_messages', newMsg);
 
     const audienceArabic: Record<SupportMessageAudience, string> = {
       all: 'جميع المستخدمين',
@@ -5408,17 +6059,98 @@ class FirestoreConnectedRepository implements IRepository {
       actorName: newMsg.senderName,
       actorRole: 'admin',
       action: 'إرسال رسالة من الدعم الفني',
-      details: `إلى ${audienceArabic[params.audienceType]}: ${(cleanTitle || cleanBody).slice(0, 70)}`,
+      details: `إلى ${audienceArabic[newMsg.audienceType]}: ${(newMsg.title || newMsg.body).slice(0, 70)}`,
       targetType: 'settings',
       targetId: newMsg.id,
     });
 
     notifySubscribers();
+  }
+
+  sendSupportMessage(params: {
+    title?: string;
+    body: string;
+    audienceType: SupportMessageAudience;
+    targetUserIds?: string[];
+    recipientNames?: string[];
+    recipientCount: number;
+    senderId: string;
+    senderName: string;
+  }): { success: boolean; message: string; supportMessage?: SupportMessage } {
+    const built = this.buildSupportMessagePayload(params);
+    if (!built.success || !built.supportMessage) {
+      return { success: false, message: built.message || 'تعذر تجهيز الرسالة' };
+    }
+    const newMsg = built.supportMessage;
+    this.finalizeLocalSupportMessage(newMsg);
+    void syncToFirestore('support_messages', newMsg);
     return {
       success: true,
       message: 'تم إرسال الرسالة إلى صندوق الوارد بنجاح',
       supportMessage: newMsg,
     };
+  }
+
+  async sendSupportMessageAsync(params: {
+    title?: string;
+    body: string;
+    audienceType: SupportMessageAudience;
+    targetUserIds?: string[];
+    recipientNames?: string[];
+    recipientCount: number;
+    senderId: string;
+    senderName: string;
+  }): Promise<{ success: boolean; message: string; supportMessage?: SupportMessage }> {
+    const built = this.buildSupportMessagePayload(params);
+    if (!built.success || !built.supportMessage) {
+      return { success: false, message: built.message || 'تعذر تجهيز الرسالة' };
+    }
+
+    if (!auth.currentUser || auth.currentUser.isAnonymous) {
+      return {
+        success: false,
+        message: 'جلسة المصادقة غير نشطة. يرجى تسجيل الخروج ثم إعادة الدخول بحساب الدعم الفني لإرسال الرسالة.',
+      };
+    }
+
+    const newMsg = built.supportMessage;
+    const sanitized = sanitizeForFirestore(newMsg);
+
+    updateSyncState({
+      status: 'syncing',
+      pendingWritesCount: currentSyncStatus.pendingWritesCount + 1,
+    });
+
+    try {
+      await setDoc(doc(db, 'support_messages', newMsg.id), sanitized);
+      syncedHashes.set(`support_messages_${newMsg.id}`, JSON.stringify(sanitized));
+      this.finalizeLocalSupportMessage(newMsg);
+      updateSyncState({
+        status: 'connected',
+        lastUpdated: new Date(),
+        pendingWritesCount: Math.max(0, currentSyncStatus.pendingWritesCount - 1),
+        errorMessage: undefined,
+      });
+      return {
+        success: true,
+        message: 'تم إرسال الرسالة ووصولها إلى الخادم بنجاح',
+        supportMessage: newMsg,
+      };
+    } catch (err: any) {
+      console.error('Failed to send support message to Firestore:', err);
+      updateSyncState({
+        status: typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'error',
+        errorMessage: err?.message || 'تعذر إرسال الرسالة إلى الخادم',
+        pendingWritesCount: Math.max(0, currentSyncStatus.pendingWritesCount - 1),
+      });
+      const isDenied = err?.code === 'permission-denied';
+      return {
+        success: false,
+        message: isDenied
+          ? 'رفض الخادم حفظ الرسالة (صلاحيات غير كافية). تأكد من تسجيل الدخول بحساب الدعم الفني الرسمي.'
+          : 'تعذر إرسال الرسالة إلى الخادم. تحقق من اتصال الإنترنت وحاول مرة أخرى.',
+      };
+    }
   }
 
   markSupportMessageAsRead(messageId: string, user: User): { success: boolean } {
@@ -5427,13 +6159,14 @@ class FirestoreConnectedRepository implements IRepository {
       return { success: true };
     }
 
-    const canonicalId = this.getCanonicalUserIdForSupportMessages(user);
-    const readId = `${messageId}__${canonicalId}`.replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 128);
+    const fbUid = auth.currentUser && !auth.currentUser.isAnonymous ? auth.currentUser.uid : null;
+    const effectiveUserId = fbUid || this.getCanonicalUserIdForSupportMessages(user);
+    const readId = `${messageId}__${effectiveUserId}`.replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 128);
 
     const receipt: SupportMessageRead = {
       id: readId,
       messageId,
-      userId: canonicalId.slice(0, 128),
+      userId: effectiveUserId.slice(0, 128),
       userName: (user.name || 'مستخدم').slice(0, 200),
       userRole: user.role,
       readAt: new Date().toISOString(),
@@ -5447,7 +6180,7 @@ class FirestoreConnectedRepository implements IRepository {
       list.unshift(receipt);
     }
     saveItem(STORAGE_KEYS.SUPPORT_MESSAGE_READS, list);
-    syncToFirestore('support_message_reads', receipt);
+    void syncToFirestore('support_message_reads', receipt);
     notifySubscribers();
     return { success: true };
   }
