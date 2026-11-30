@@ -119,6 +119,7 @@ export const StudentsManagement: React.FC<StudentsManagementProps> = ({
   const [pointsLogStudent, setPointsLogStudent] = useState<Student | null>(null);
   const [deleteCandidate, setDeleteCandidate] = useState<Student | null>(null);
   const [deleteConfirmInput, setDeleteConfirmInput] = useState('');
+  const [isDeletingStudent, setIsDeletingStudent] = useState(false);
 
   // Add/Edit Student Form State
   const [showOptionalDetails, setShowOptionalDetails] = useState(false);
@@ -500,27 +501,35 @@ export const StudentsManagement: React.FC<StudentsManagementProps> = ({
 
   const openDeleteDialog = (student: Student) => {
     setDeleteConfirmInput('');
+    setIsDeletingStudent(false);
     setDeleteCandidate(student);
   };
 
-  const handleConfirmDelete = (e: React.FormEvent) => {
+  const handleConfirmDelete = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!deleteCandidate) return;
+    if (!deleteCandidate || isDeletingStudent) return;
     if (deleteConfirmInput.trim() !== deleteCandidate.name.trim()) {
       showToast('يجب كتابة اسم الطالب مطابقاً لتأكيد الحذف النهائي.', 'error');
       return;
     }
 
-    const res = repository.deleteStudent(deleteCandidate.id, adminUser);
-    showToast(res.message, 'info');
-    setDeleteCandidate(null);
-    setDeleteConfirmInput('');
-    setStudents(repository.getStudents());
-    onUpdate();
+    setIsDeletingStudent(true);
+    try {
+      const res = await repository.deleteStudentAsync(deleteCandidate.id, adminUser);
+      showToast(res.message, res.firestoreSynced ? 'success' : 'error');
+      if (res.firestoreSynced) {
+        setDeleteCandidate(null);
+        setDeleteConfirmInput('');
+        setStudents(repository.getStudents());
+        onUpdate();
 
-    if (activeTicketId) {
-      onTicketActionComplete?.(activeTicketId);
-      setActiveTicketId(null);
+        if (activeTicketId) {
+          onTicketActionComplete?.(activeTicketId);
+          setActiveTicketId(null);
+        }
+      }
+    } finally {
+      setIsDeletingStudent(false);
     }
   };
 
@@ -595,6 +604,19 @@ export const StudentsManagement: React.FC<StudentsManagementProps> = ({
       return sortDir === 'asc' ? cmp : -cmp;
     });
   }, [students, statusFilter, circleFilter, selectedFilterCircleIds, dataFilter, search, sortKey, sortDir, circleInfoMap]);
+
+  const duplicateNameKeys = useMemo(() => {
+    const counts = new Map<string, number>();
+    students.forEach((s) => {
+      const key = normalizeArabicText(s.name);
+      if (key) counts.set(key, (counts.get(key) || 0) + 1);
+    });
+    const dups = new Set<string>();
+    counts.forEach((count, key) => {
+      if (count > 1) dups.add(key);
+    });
+    return dups;
+  }, [students]);
 
   const totalCount = filteredAndSortedStudents.length;
   const totalPages = Math.max(1, Math.ceil(totalCount / PAGE_SIZE));
@@ -781,6 +803,7 @@ export const StudentsManagement: React.FC<StudentsManagementProps> = ({
                   const circleInfo = circleInfoMap.get(student.circleId);
                   const incomplete = hasMissingStudentData(student);
                   const isZero = student.currentPoints === 0;
+                  const isDuplicateName = duplicateNameKeys.has(normalizeArabicText(student.name));
 
                   return (
                     <tr
@@ -800,6 +823,15 @@ export const StudentsManagement: React.FC<StudentsManagementProps> = ({
                             <span className="font-extrabold text-slate-900 truncate">
                               {student.name}
                             </span>
+                            {isDuplicateName && (
+                              <span
+                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-rose-50 border border-rose-200 text-[10px] font-mono font-bold text-rose-700 shrink-0"
+                                title={`مكرر — UID: ${student.id}`}
+                                dir="ltr"
+                              >
+                                {student.id.slice(0, 8)}…
+                              </span>
+                            )}
                             {incomplete && (
                               <span
                                 className="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-700 shrink-0"
@@ -886,6 +918,7 @@ export const StudentsManagement: React.FC<StudentsManagementProps> = ({
               const guardianPhone = (student.guardianPhone || student.parentPhone || '').trim();
               const incomplete = hasMissingStudentData(student);
               const isZero = student.currentPoints === 0;
+              const isDuplicateName = duplicateNameKeys.has(normalizeArabicText(student.name));
 
               return (
                 <div
@@ -901,6 +934,15 @@ export const StudentsManagement: React.FC<StudentsManagementProps> = ({
                       <span className="text-sm font-extrabold text-slate-900 truncate">
                         {student.name}
                       </span>
+                      {isDuplicateName && (
+                        <span
+                          className="inline-flex items-center px-1.5 py-0.5 rounded-md bg-rose-50 border border-rose-200 text-[10px] font-mono font-bold text-rose-700 shrink-0"
+                          title={`مكرر — UID: ${student.id}`}
+                          dir="ltr"
+                        >
+                          {student.id.slice(0, 8)}…
+                        </span>
+                      )}
                       {incomplete && (
                         <span
                           className="inline-flex items-center gap-0.5 text-[11px] font-semibold text-amber-700 shrink-0"
@@ -1894,9 +1936,12 @@ export const StudentsManagement: React.FC<StudentsManagementProps> = ({
                 </div>
               </div>
 
-              <div className="p-3 rounded-xl bg-rose-50/70 border border-rose-200 text-xs text-rose-950 space-y-1">
+              <div className="p-3 rounded-xl bg-rose-50/70 border border-rose-200 text-xs text-rose-950 space-y-1.5">
                 <p className="font-bold">للمتابعة، اكتب اسم الطالب التالي كما هو تماماً:</p>
                 <p className="font-black text-sm select-all text-rose-700">{deleteCandidate.name}</p>
+                <p className="text-[11px] text-slate-600 font-mono select-all" dir="ltr">
+                  UID: {deleteCandidate.id}
+                </p>
               </div>
 
               <div>
@@ -1907,26 +1952,28 @@ export const StudentsManagement: React.FC<StudentsManagementProps> = ({
                   type="text"
                   value={deleteConfirmInput}
                   onChange={(e) => setDeleteConfirmInput(e.target.value)}
+                  disabled={isDeletingStudent}
                   placeholder={deleteCandidate.name}
-                  className="w-full px-3 py-2.5 text-xs font-bold rounded-xl border border-slate-300 focus:outline-hidden focus:border-rose-600 bg-white"
+                  className="w-full px-3 py-2.5 text-xs font-bold rounded-xl border border-slate-300 focus:outline-hidden focus:border-rose-600 bg-white disabled:opacity-60"
                 />
               </div>
 
               <div className="flex flex-col gap-2 pt-1">
                 <button
                   type="submit"
-                  disabled={deleteConfirmInput.trim() !== deleteCandidate.name.trim()}
+                  disabled={isDeletingStudent || deleteConfirmInput.trim() !== deleteCandidate.name.trim()}
                   className="w-full min-h-[44px] rounded-xl bg-rose-600 hover:bg-rose-700 disabled:bg-slate-200 disabled:text-slate-400 text-white font-bold text-xs transition-colors cursor-pointer disabled:cursor-not-allowed"
                 >
-                  حذف الطالب نهائياً
+                  {isDeletingStudent ? 'جارٍ الحذف النهائي من قاعدة البيانات...' : 'حذف الطالب نهائياً'}
                 </button>
                 <button
                   type="button"
+                  disabled={isDeletingStudent}
                   onClick={() => {
                     setDeleteCandidate(null);
                     setDeleteConfirmInput('');
                   }}
-                  className="w-full min-h-[42px] rounded-xl font-bold text-xs text-slate-600 hover:bg-slate-100 border border-slate-200 cursor-pointer"
+                  className="w-full min-h-[42px] rounded-xl font-bold text-xs text-slate-600 hover:bg-slate-100 border border-slate-200 cursor-pointer disabled:opacity-50"
                 >
                   إلغاء
                 </button>

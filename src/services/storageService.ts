@@ -332,6 +332,10 @@ const HARD_DELETED_SEED_STUDENT_IDS = [
   'f3VdNZuRLjgtJ6OXtskUvAtiHuy2',
   'acsSfLFIU6bK2gwALaan91P0Ks12',
   'gSEAzNpm5FNjwNDGGANZbSqaGV22',
+  'SO2UilUVtJhUo5ZbBPyPJIYHMkF3',
+  'fDa16FJLcJTa4z7i2DjLS02Yus92',
+  'Yvedsm4IcMW4V3wsLch3EaO8W6d2',
+  'FIQ7BfvG2Yfdp9LIcRHrw199XWv1',
 ];
 const deletedDocIds = new Set<string>([
   ...HARD_DELETED_SEED_STUDENT_IDS,
@@ -357,11 +361,33 @@ function savePersistedDeletedStudentIds(ids: Set<string>): void {
   }
 }
 
-async function syncDeletedStudentsTombstonesToFirestore(ids: Set<string>): Promise<void> {
+async function syncDeletedStudentsTombstonesToFirestore(
+  ids: Set<string>,
+  options?: { removeIds?: string[] }
+): Promise<void> {
   try {
+    const merged = new Set<string>(ids);
+    const snap = await getDoc(doc(db, 'rules', 'deleted_students')).catch(() => null);
+    if (snap && snap.exists()) {
+      const remoteIds = snap.data()?.ids;
+      if (Array.isArray(remoteIds)) {
+        remoteIds.forEach((id) => {
+          if (typeof id === 'string' && id.trim()) {
+            merged.add(id.trim());
+          }
+        });
+      }
+    }
+    if (options?.removeIds) {
+      options.removeIds.forEach((rid) => {
+        merged.delete(rid);
+        deletedDocIds.delete(rid);
+      });
+    }
+    savePersistedDeletedStudentIds(merged);
     await setDoc(doc(db, 'rules', 'deleted_students'), {
       id: 'deleted_students',
-      ids: Array.from(ids),
+      ids: Array.from(merged),
       updatedAt: new Date().toISOString(),
     });
   } catch (err: any) {
@@ -543,6 +569,10 @@ export interface IRepository {
     previousId?: string
   ): Promise<{ success: boolean; message: string; firestoreSynced: boolean }>;
   deleteStudent(id: string, actor: { id: string; name: string; role: Role }): { success: boolean; message: string };
+  deleteStudentAsync(
+    id: string,
+    actor: { id: string; name: string; role: Role }
+  ): Promise<{ success: boolean; message: string; firestoreSynced: boolean }>;
   toggleStudentActive(id: string, actor: { id: string; name: string; role: Role }): { success: boolean; active: boolean };
 
   // Circles & Teachers
@@ -884,14 +914,8 @@ class FirestoreConnectedRepository implements IRepository {
     }
   }
 
-  private async syncDeletedStudentsFromFirestore(force = false): Promise<void> {
+  private async syncDeletedStudentsFromFirestore(_force = false): Promise<void> {
     try {
-      const meta = this.getStaticCacheMeta();
-      const lastFetchedAt = meta.deleted_students || 0;
-      if (!force && Date.now() - lastFetchedAt < CIRCLES_CACHE_TTL_MS) {
-        return;
-      }
-
       const snap = await getDoc(doc(db, 'rules', 'deleted_students'));
       const merged = getPersistedDeletedStudentIds();
       if (snap.exists()) {
@@ -918,15 +942,21 @@ class FirestoreConnectedRepository implements IRepository {
       nextMeta.deleted_students = Date.now();
 
       // One-time admin cleanup to guarantee previously deleted seed students have zero orphan records in Firestore
-      if (this.activeUser?.role === 'admin' && !nextMeta.hard_deleted_purge_v1) {
-        nextMeta.hard_deleted_purge_v1 = Date.now();
+      if (
+        this.activeUser?.role === 'admin' &&
+        auth.currentUser &&
+        !auth.currentUser.isAnonymous &&
+        !nextMeta.hard_deleted_purge_v2
+      ) {
         await Promise.all(
           HARD_DELETED_SEED_STUDENT_IDS.map(async (sid) => {
-            deleteFromFirestore('students', sid);
+            await deleteFromFirestore('students', sid);
+            await deleteFromFirestore('users', sid);
             await cascadeDeleteStudentInFirestore(sid);
           })
         );
         await syncDeletedStudentsTombstonesToFirestore(merged);
+        nextMeta.hard_deleted_purge_v2 = Date.now();
       }
 
       saveItem(STORAGE_KEYS.STATIC_CACHE_META, nextMeta);
@@ -1352,32 +1382,247 @@ class FirestoreConnectedRepository implements IRepository {
     }
   }
 
+  private async migrateOthmanMasoodUidsV2InFirestore(user: User): Promise<void> {
+    const MIGRATIONS: Array<{ oldUid: string; newUid: string; circleId: string; name: string }> = [
+      {
+        oldUid: 'SO2UilUVtJhUo5ZbBPyPJIYHMkF3',
+        newUid: 'owCiOzJ51xftgLDWpSGyc33FC2i2',
+        circleId: 'circle_othman',
+        name: 'عبده عمران عبده فليفل',
+      },
+      {
+        oldUid: 'fDa16FJLcJTa4z7i2DjLS02Yus92',
+        newUid: 'P50MSgkSmNWoOAW9BIS5NP08gjd2',
+        circleId: 'circle_masood',
+        name: 'محمد اكرامي أحمد السمان',
+      },
+      {
+        oldUid: 'Yvedsm4IcMW4V3wsLch3EaO8W6d2',
+        newUid: '2nujTadCqzSxIxdeJtcuHvtuwzw1',
+        circleId: 'circle_masood',
+        name: 'أحمد اكرامي أحمد السمان',
+      },
+      {
+        oldUid: 'FIQ7BfvG2Yfdp9LIcRHrw199XWv1',
+        newUid: '9riNZZmnGBWANdDB4LAeTRwyA5g1',
+        circleId: 'circle_masood',
+        name: 'فيصل عسيري',
+      },
+    ];
+
+    try {
+      const meta = this.getStaticCacheMeta();
+      if (meta.migrated_othman_masood_uids_v2) return;
+
+      const activeStudentId = user.studentId || user.id;
+      const teacherCircleIds = user.role === 'teacher' ? this.getTeacherCircleIds(user) : [];
+      const isStaff = user.role === 'admin' || user.role === 'supervisor';
+
+      const relevantMigrations = isStaff
+        ? MIGRATIONS
+        : user.role === 'teacher'
+        ? MIGRATIONS.filter((m) => teacherCircleIds.includes(m.circleId))
+        : user.role === 'student'
+        ? MIGRATIONS.filter((m) => m.newUid === activeStudentId || m.oldUid === activeStudentId)
+        : [];
+
+      if (relevantMigrations.length === 0) return;
+
+      const migrationByOld = new Map(relevantMigrations.map((m) => [m.oldUid, m.newUid]));
+      const deletedIds = getPersistedDeletedStudentIds();
+      const canWriteStudentDoc = isStaff || user.role === 'teacher';
+      const canWriteUserDoc = isStaff || user.role === 'student';
+
+      await Promise.all(
+        relevantMigrations.map(async ({ oldUid, newUid, circleId }) => {
+          const seed = INITIAL_STUDENTS.find((s) => s.id === newUid);
+          if (!seed) return;
+
+          const oldStudentRef = doc(db, 'students', oldUid);
+          const newStudentRef = doc(db, 'students', newUid);
+          const [oldSnap, newSnap] = await Promise.all([
+            getDoc(oldStudentRef).catch(() => null),
+            getDoc(newStudentRef).catch(() => null),
+          ]);
+
+          if (!deletedIds.has(newUid)) {
+            if (canWriteStudentDoc && newSnap) {
+              if (!newSnap.exists()) {
+                const legacyData = oldSnap && oldSnap.exists() ? (oldSnap.data() as Partial<Student>) : {};
+                await setDoc(
+                  newStudentRef,
+                  sanitizeForFirestore({
+                    ...seed,
+                    ...legacyData,
+                    id: newUid,
+                    name: seed.name,
+                    circleId,
+                  })
+                );
+              } else {
+                const existingData = newSnap.data() as Partial<Student> | undefined;
+                if (normalizeCircleId(existingData?.circleId) !== circleId || !existingData?.name) {
+                  await setDoc(
+                    newStudentRef,
+                    {
+                      id: newUid,
+                      circleId,
+                      ...(existingData?.name ? {} : { name: seed.name }),
+                    },
+                    { merge: true }
+                  );
+                }
+              }
+            }
+
+            if (canWriteUserDoc) {
+              await setDoc(
+                doc(db, 'users', newUid),
+                {
+                  id: newUid,
+                  uid: newUid,
+                  name: seed.name,
+                  role: 'student',
+                  studentId: newUid,
+                  circleId,
+                  createdAt: '2026-10-28T00:00:00Z',
+                },
+                { merge: true }
+              );
+            }
+          }
+
+          if (isStaff) {
+            if (!deletedIds.has(newUid)) {
+              const childCollections = [
+                'evaluations',
+                'transactions',
+                'attendance',
+                'redemptions',
+                'exam_nominations',
+              ];
+              await Promise.all(
+                childCollections.map(async (colName) => {
+                  try {
+                    const snap = await getDocs(
+                      query(collection(db, colName), where('studentId', '==', oldUid))
+                    );
+                    if (!snap.empty) {
+                      await Promise.all(
+                        snap.docs.map((d) =>
+                          setDoc(doc(db, colName, d.id), { studentId: newUid }, { merge: true })
+                        )
+                      );
+                    }
+                  } catch (err: any) {
+                    console.warn(`Othman/Masood UID child migration notice (${colName}):`, err?.message || err);
+                  }
+                })
+              );
+            }
+
+            if (oldSnap && oldSnap.exists()) {
+              await deleteDoc(oldStudentRef).catch(() => {});
+            }
+            if (user.role === 'admin') {
+              await deleteDoc(doc(db, 'users', oldUid)).catch(() => {});
+            }
+          }
+
+          deletedIds.add(oldUid);
+          deletedDocIds.add(oldUid);
+        })
+      );
+
+      savePersistedDeletedStudentIds(deletedIds);
+      if (isStaff) {
+        await syncDeletedStudentsTombstonesToFirestore(deletedIds);
+      }
+
+      // Clean old UIDs out of localStorage immediately
+      const localStudents = loadItem<Student[]>(STORAGE_KEYS.STUDENTS, []);
+      const legacyByOld = new Map<string, Student>();
+      localStudents.forEach((s) => {
+        if (migrationByOld.has(s.id)) {
+          legacyByOld.set(s.id, s);
+        }
+      });
+      const cleanedStudents = localStudents.filter((s) => !migrationByOld.has(s.id));
+      const existingStudentIds = new Set(cleanedStudents.map((s) => s.id));
+      relevantMigrations.forEach(({ oldUid, newUid, circleId }) => {
+        if (!deletedIds.has(newUid) && !existingStudentIds.has(newUid)) {
+          const seed = INITIAL_STUDENTS.find((s) => s.id === newUid);
+          if (seed) {
+            const legacyLocal = legacyByOld.get(oldUid);
+            cleanedStudents.push({
+              ...seed,
+              ...(legacyLocal || {}),
+              id: newUid,
+              name: seed.name,
+              circleId,
+            });
+            existingStudentIds.add(newUid);
+          }
+        }
+      });
+      saveItem(STORAGE_KEYS.STUDENTS, cleanedStudents);
+
+      const migrateLocalStudentIds = <T extends { studentId?: string }>(key: string) => {
+        const items = loadItem<T[]>(key, []);
+        let changed = false;
+        const updated = items.map((item) => {
+          if (item.studentId && migrationByOld.has(item.studentId)) {
+            changed = true;
+            return { ...item, studentId: migrationByOld.get(item.studentId)! };
+          }
+          return item;
+        });
+        if (changed) {
+          saveItem(key, updated);
+        }
+      };
+      migrateLocalStudentIds<EvaluationRecord>(STORAGE_KEYS.EVALUATIONS);
+      migrateLocalStudentIds<PointTransaction>(STORAGE_KEYS.TRANSACTIONS);
+      migrateLocalStudentIds<AttendanceRecord>(STORAGE_KEYS.ATTENDANCE);
+      migrateLocalStudentIds<RedemptionRequest>(STORAGE_KEYS.REDEMPTIONS);
+      migrateLocalStudentIds<ExamNomination>(STORAGE_KEYS.EXAM_NOMINATIONS);
+
+      const nextMeta = this.getStaticCacheMeta();
+      nextMeta.migrated_othman_masood_uids_v2 = Date.now();
+      saveItem(STORAGE_KEYS.STATIC_CACHE_META, nextMeta);
+      this.recalculateCircleStudentCounts();
+      debouncedNotifySubscribers();
+    } catch (err: any) {
+      console.warn('Othman/Masood UID migration notice:', err?.message || err);
+    }
+  }
+
   private async ensureLinkedOthmanMasoodNewStudentsInFirestore(): Promise<void> {
     try {
       const user = this.activeUser;
       if (!user) return;
 
       const meta = this.getStaticCacheMeta();
-      if (meta.linked_othman_masood_new_students_v1) return;
+      if (meta.linked_othman_masood_new_students_v2) return;
 
       const LINKED_TARGETS: Array<{ id: string; circleId: string; name: string }> = [
         {
-          id: 'SO2UilUVtJhUo5ZbBPyPJIYHMkF3',
+          id: 'owCiOzJ51xftgLDWpSGyc33FC2i2',
           circleId: 'circle_othman',
           name: 'عبده عمران عبده فليفل',
         },
         {
-          id: 'fDa16FJLcJTa4z7i2DjLS02Yus92',
+          id: 'P50MSgkSmNWoOAW9BIS5NP08gjd2',
           circleId: 'circle_masood',
           name: 'محمد اكرامي أحمد السمان',
         },
         {
-          id: 'Yvedsm4IcMW4V3wsLch3EaO8W6d2',
+          id: '2nujTadCqzSxIxdeJtcuHvtuwzw1',
           circleId: 'circle_masood',
           name: 'أحمد اكرامي أحمد السمان',
         },
         {
-          id: 'FIQ7BfvG2Yfdp9LIcRHrw199XWv1',
+          id: '9riNZZmnGBWANdDB4LAeTRwyA5g1',
           circleId: 'circle_masood',
           name: 'فيصل عسيري',
         },
@@ -1408,19 +1653,6 @@ class FirestoreConnectedRepository implements IRepository {
           .toLowerCase();
 
       const deletedIds = getPersistedDeletedStudentIds();
-      let deletedChanged = false;
-      relevantTargets.forEach(({ id: sid }) => {
-        deletedDocIds.delete(sid);
-        if (deletedIds.has(sid)) {
-          deletedIds.delete(sid);
-          deletedChanged = true;
-        }
-      });
-      if (deletedChanged) {
-        savePersistedDeletedStudentIds(deletedIds);
-        void syncDeletedStudentsTombstonesToFirestore(deletedIds);
-      }
-
       const canWriteStudentDoc =
         user.role === 'admin' || user.role === 'supervisor' || user.role === 'teacher';
       const canWriteUserDoc =
@@ -1431,6 +1663,7 @@ class FirestoreConnectedRepository implements IRepository {
 
       await Promise.all(
         relevantTargets.map(async ({ id: sid, circleId, name }) => {
+          if (deletedIds.has(sid) || deletedDocIds.has(sid)) return;
           const seed = INITIAL_STUDENTS.find((s) => s.id === sid);
           if (!seed) return;
 
@@ -1531,7 +1764,7 @@ class FirestoreConnectedRepository implements IRepository {
       }
 
       const nextMeta = this.getStaticCacheMeta();
-      nextMeta.linked_othman_masood_new_students_v1 = Date.now();
+      nextMeta.linked_othman_masood_new_students_v2 = Date.now();
       saveItem(STORAGE_KEYS.STATIC_CACHE_META, nextMeta);
       this.recalculateCircleStudentCounts();
       debouncedNotifySubscribers();
@@ -2059,6 +2292,9 @@ class FirestoreConnectedRepository implements IRepository {
         force,
       }),
       this.syncDeletedStudentsFromFirestore(force).then(async () => {
+        if (this.activeUser) {
+          await this.migrateOthmanMasoodUidsV2InFirestore(this.activeUser);
+        }
         await this.ensureLinkedSaeedStudentsInFirestore();
         await this.ensureLinkedOmarAliStudentsInFirestore();
         await this.ensureLinkedAbbasStudentsInFirestore();
@@ -2832,6 +3068,39 @@ class FirestoreConnectedRepository implements IRepository {
         });
       };
 
+      // Real-time tombstone sync so student deletions propagate across Preview & Production immediately
+      const unsubDeletedTombstones = onSnapshot(
+        doc(db, 'rules', 'deleted_students'),
+        { includeMetadataChanges: false },
+        (snap) => {
+          if (snap.metadata.hasPendingWrites || !snap.exists()) return;
+          const remoteIds = snap.data()?.ids;
+          if (!Array.isArray(remoteIds)) return;
+          const merged = getPersistedDeletedStudentIds();
+          let changed = false;
+          remoteIds.forEach((id) => {
+            if (typeof id === 'string' && id.trim() && !merged.has(id.trim())) {
+              merged.add(id.trim());
+              changed = true;
+            }
+          });
+          if (changed) {
+            savePersistedDeletedStudentIds(merged);
+          }
+          const students = loadItem<Student[]>(STORAGE_KEYS.STUDENTS, INITIAL_STUDENTS);
+          const cleaned = students.filter((s) => !merged.has(s.id));
+          if (cleaned.length !== students.length) {
+            saveItem(STORAGE_KEYS.STUDENTS, cleaned);
+            this.recalculateCircleStudentCounts();
+            debouncedNotifySubscribers();
+          }
+        },
+        (err) => {
+          console.warn('Firestore onSnapshot (rules/deleted_students):', err?.message || err);
+        }
+      );
+      this.unsubscribers.push(unsubDeletedTombstones);
+
       const subscribeSupportTickets = (q: ReturnType<typeof query> | ReturnType<typeof collection>) => {
         const unsub = onSnapshot(
           q as any,
@@ -3174,18 +3443,24 @@ class FirestoreConnectedRepository implements IRepository {
             if (snapshot.metadata.hasPendingWrites) return;
             recordSnapshotReceived(snapshot.metadata.fromCache);
             if (!snapshot.empty) {
+              const deletedIds = getPersistedDeletedStudentIds();
               const remoteCircleStudents: Student[] = [];
               const remoteIds = new Set<string>();
               snapshot.forEach((d) => {
-                const s = d.data() as Student;
-                if (s && s.id && !deletedDocIds.has(s.id)) {
-                  remoteCircleStudents.push(s);
-                  remoteIds.add(s.id);
+                const raw = d.data() as Student;
+                const resolvedId = d.id || raw?.id;
+                if (raw && resolvedId && !deletedDocIds.has(resolvedId) && !deletedIds.has(resolvedId)) {
+                  remoteCircleStudents.push({ ...raw, id: resolvedId });
+                  remoteIds.add(resolvedId);
                 }
               });
               const existing = loadItem<Student[]>(STORAGE_KEYS.STUDENTS, INITIAL_STUDENTS);
               const otherCircleStudents = existing.filter(
-                (s) => !teacherCircleSet.has(normalizeCircleId(s.circleId)) && !remoteIds.has(s.id)
+                (s) =>
+                  !deletedIds.has(s.id) &&
+                  !deletedDocIds.has(s.id) &&
+                  !teacherCircleSet.has(normalizeCircleId(s.circleId)) &&
+                  !remoteIds.has(s.id)
               );
               saveItem(STORAGE_KEYS.STUDENTS, [...otherCircleStudents, ...remoteCircleStudents]);
               this.reconcileStudentAttendance();
@@ -3293,11 +3568,13 @@ class FirestoreConnectedRepository implements IRepository {
             if (snapshot.metadata.hasPendingWrites) return;
             recordSnapshotReceived(snapshot.metadata.fromCache);
             if (!snapshot.empty) {
+              const deletedIds = getPersistedDeletedStudentIds();
               const list: Student[] = [];
               snapshot.forEach((d) => {
-                const s = d.data() as Student;
-                if (s && s.id && !deletedDocIds.has(s.id)) {
-                  list.push(s);
+                const raw = d.data() as Student;
+                const resolvedId = d.id || raw?.id;
+                if (raw && resolvedId && !deletedDocIds.has(resolvedId) && !deletedIds.has(resolvedId)) {
+                  list.push({ ...raw, id: resolvedId });
                 }
               });
               saveItem(STORAGE_KEYS.STUDENTS, list);
@@ -3437,11 +3714,13 @@ class FirestoreConnectedRepository implements IRepository {
           if (snapshot.metadata.hasPendingWrites) return;
           recordSnapshotReceived(snapshot.metadata.fromCache);
           if (!snapshot.empty) {
+            const deletedIds = getPersistedDeletedStudentIds();
             const list: Student[] = [];
             snapshot.forEach((d) => {
-              const s = d.data() as Student;
-              if (s && s.id && !deletedDocIds.has(s.id)) {
-                list.push(s);
+              const raw = d.data() as Student;
+              const resolvedId = d.id || raw?.id;
+              if (raw && resolvedId && !deletedDocIds.has(resolvedId) && !deletedIds.has(resolvedId)) {
+                list.push({ ...raw, id: resolvedId });
               }
             });
             saveItem(STORAGE_KEYS.STUDENTS, list);
@@ -3592,7 +3871,7 @@ class FirestoreConnectedRepository implements IRepository {
     if (deletedIds.has(student.id)) {
       deletedIds.delete(student.id);
       savePersistedDeletedStudentIds(deletedIds);
-      void syncDeletedStudentsTombstonesToFirestore(deletedIds);
+      void syncDeletedStudentsTombstonesToFirestore(deletedIds, { removeIds: [student.id] });
     }
 
     if (isNew) {
@@ -3760,7 +4039,7 @@ class FirestoreConnectedRepository implements IRepository {
       }
 
       if (deletedChanged) {
-        await syncDeletedStudentsTombstonesToFirestore(deletedIds);
+        await syncDeletedStudentsTombstonesToFirestore(deletedIds, { removeIds: [student.id] });
       }
 
       firestoreSynced = true;
@@ -3824,6 +4103,9 @@ class FirestoreConnectedRepository implements IRepository {
     const filtered = students.filter((s) => s.id !== id);
     saveItem(STORAGE_KEYS.STUDENTS, filtered);
     deleteFromFirestore('students', id);
+    if (actor.role === 'admin') {
+      deleteFromFirestore('users', id);
+    }
 
     // Purge student's related records locally and in Firestore
     const filterByStudent = <T extends { id: string; studentId?: string }>(key: string) => {
@@ -3860,6 +4142,119 @@ class FirestoreConnectedRepository implements IRepository {
 
     notifySubscribers();
     return { success: true, message: 'تم حذف الطالب وسجلاته نهائياً بنجاح' };
+  }
+
+  async deleteStudentAsync(
+    id: string,
+    actor: { id: string; name: string; role: Role }
+  ): Promise<{ success: boolean; message: string; firestoreSynced: boolean }> {
+    const students = this.getStudents();
+    const student = students.find((s) => s.id === id);
+    if (!student) {
+      return { success: false, firestoreSynced: false, message: 'الطالب غير موجود' };
+    }
+
+    if (!auth.currentUser || auth.currentUser.isAnonymous) {
+      return {
+        success: false,
+        firestoreSynced: false,
+        message: 'جلسة المصادقة السحابية غير نشطة. يرجى تسجيل الخروج ثم إعادة الدخول بحساب الدعم الفني لإتمام الحذف في قاعدة البيانات.',
+      };
+    }
+
+    try {
+      updateSyncState({
+        status: 'syncing',
+        pendingWritesCount: currentSyncStatus.pendingWritesCount + 1,
+      });
+
+      const deletedIds = getPersistedDeletedStudentIds();
+      deletedIds.add(id);
+      deletedDocIds.add(id);
+      syncedHashes.delete(`students_${id}`);
+
+      // Delete primary student document, any legacy mismatched-ID docs, and tombstone in Firestore first
+      await deleteDoc(doc(db, 'students', id));
+      try {
+        const legacyDocs = await getDocs(query(collection(db, 'students'), where('id', '==', id)));
+        if (!legacyDocs.empty) {
+          await Promise.all(legacyDocs.docs.map((d) => deleteDoc(doc(db, 'students', d.id))));
+        }
+      } catch {
+        // Ignore query cleanup notice
+      }
+      if (actor.role === 'admin') {
+        await deleteDoc(doc(db, 'users', id)).catch(() => {});
+      }
+      await syncDeletedStudentsTombstonesToFirestore(deletedIds);
+      await cascadeDeleteStudentInFirestore(id);
+
+      savePersistedDeletedStudentIds(deletedIds);
+
+      const filtered = students.filter((s) => s.id !== id);
+      saveItem(STORAGE_KEYS.STUDENTS, filtered);
+
+      const filterByStudent = <T extends { id: string; studentId?: string }>(key: string) => {
+        const items = loadItem<T[]>(key, []);
+        const kept = items.filter((item) => {
+          if (item.studentId === id) {
+            deletedDocIds.add(item.id);
+            return false;
+          }
+          return true;
+        });
+        if (kept.length !== items.length) {
+          saveItem(key, kept);
+        }
+      };
+      filterByStudent<PointTransaction>(STORAGE_KEYS.TRANSACTIONS);
+      filterByStudent<EvaluationRecord>(STORAGE_KEYS.EVALUATIONS);
+      filterByStudent<AttendanceRecord>(STORAGE_KEYS.ATTENDANCE);
+      filterByStudent<RedemptionRequest>(STORAGE_KEYS.REDEMPTIONS);
+      filterByStudent<ExamNomination>(STORAGE_KEYS.EXAM_NOMINATIONS);
+
+      this.recalculateCircleStudentCounts();
+
+      this.addAuditLog({
+        actorId: actor.id,
+        actorName: actor.name,
+        actorRole: actor.role,
+        action: 'حذف طالب',
+        details: `تم حذف الطالب ${student.name} (${id}) وجميع سجلاته المرتبطة نهائياً من قاعدة البيانات`,
+        targetType: 'student',
+        targetId: id,
+      });
+
+      updateSyncState({
+        status: 'connected',
+        lastUpdated: new Date(),
+        pendingWritesCount: Math.max(0, currentSyncStatus.pendingWritesCount - 1),
+        errorMessage: undefined,
+      });
+
+      notifySubscribers();
+      return {
+        success: true,
+        firestoreSynced: true,
+        message: 'تم حذف الطالب وسجلاته نهائياً من قاعدة البيانات بنجاح',
+      };
+    } catch (err: any) {
+      deletedDocIds.delete(id);
+      console.error('Firestore student delete failed:', err);
+      updateSyncState({
+        status: typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'error',
+        errorMessage: err?.message || 'تعذر حذف الطالب من قاعدة البيانات',
+        pendingWritesCount: Math.max(0, currentSyncStatus.pendingWritesCount - 1),
+      });
+      const isPerm = err?.code === 'permission-denied';
+      return {
+        success: false,
+        firestoreSynced: false,
+        message: isPerm
+          ? 'رفض الخادم حذف الطالب (صلاحيات غير كافية). تأكد من تسجيل الدخول بحساب الدعم الفني الرسمي.'
+          : 'تعذر حذف الطالب من قاعدة البيانات السحابية. تحقق من الاتصال بالإنترنت وحاول مرة أخرى.',
+      };
+    }
   }
 
   toggleStudentActive(id: string, actor: { id: string; name: string; role: Role }): { success: boolean; active: boolean } {

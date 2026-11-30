@@ -653,7 +653,7 @@ export const INITIAL_STUDENTS: Student[] = [
     daysWithoutLog: 0,
   },
   {
-    id: 'SO2UilUVtJhUo5ZbBPyPJIYHMkF3',
+    id: 'owCiOzJ51xftgLDWpSGyc33FC2i2',
     name: 'عبده عمران عبده فليفل',
     email: '',
     circleId: 'circle_othman',
@@ -2761,7 +2761,7 @@ export const INITIAL_STUDENTS: Student[] = [
     daysWithoutLog: 0,
   },
   {
-    id: 'fDa16FJLcJTa4z7i2DjLS02Yus92',
+    id: 'P50MSgkSmNWoOAW9BIS5NP08gjd2',
     name: 'محمد اكرامي أحمد السمان',
     email: '',
     circleId: 'circle_masood',
@@ -2775,7 +2775,7 @@ export const INITIAL_STUDENTS: Student[] = [
     daysWithoutLog: 0,
   },
   {
-    id: 'Yvedsm4IcMW4V3wsLch3EaO8W6d2',
+    id: '2nujTadCqzSxIxdeJtcuHvtuwzw1',
     name: 'أحمد اكرامي أحمد السمان',
     email: '',
     circleId: 'circle_masood',
@@ -2789,7 +2789,7 @@ export const INITIAL_STUDENTS: Student[] = [
     daysWithoutLog: 0,
   },
   {
-    id: 'FIQ7BfvG2Yfdp9LIcRHrw199XWv1',
+    id: '9riNZZmnGBWANdDB4LAeTRwyA5g1',
     name: 'فيصل عسيري',
     email: '',
     circleId: 'circle_masood',
