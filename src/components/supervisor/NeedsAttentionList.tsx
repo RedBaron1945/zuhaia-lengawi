@@ -17,6 +17,7 @@ import {
   Trophy,
   ChevronDown,
   AlertTriangle,
+  AlertCircle,
   RotateCcw,
   ArrowUpDown,
   ArrowUp,
@@ -25,6 +26,7 @@ import {
 } from 'lucide-react';
 import { StudentPointsLogModal } from '../common/StudentPointsLogModal';
 import { calculateAge } from '../../utils/dateUtils';
+import { hasMissingStudentData } from '../../utils/studentDataUtils';
 import {
   ATTENDANCE_THRESHOLDS,
   getAttendanceStatusMeta,
@@ -34,26 +36,41 @@ interface NeedsAttentionListProps {
   students: Student[];
 }
 
-type SortBy = 'points' | 'attendance' | 'absences';
+type SortBy = 'points' | 'attendance' | 'absences' | 'name' | 'circle';
 type SortDir = 'desc' | 'asc';
 
 const PAGE_SIZE = 25;
 
-const VALID_SORTS: SortBy[] = ['points', 'attendance', 'absences'];
+const VALID_SORTS: SortBy[] = ['points', 'attendance', 'absences', 'name', 'circle'];
+const isAlphaSort = (field: SortBy) => field === 'name' || field === 'circle';
 
 export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({ students }) => {
   const circles = repository.getCircles();
   const teachers = repository.getTeachers();
   const validCircleIds = useMemo(() => new Set(repository.getCircles().map((c) => c.id)), []);
 
-  const getCircleTeacherName = (circle?: Circle): string => {
-    if (!circle) return '';
-    if (circle.teacherName?.trim()) return circle.teacherName.trim();
-    const matchedTeacher = teachers.find(
-      (t) => t.id === circle.teacherId || (Array.isArray(t.circleIds) && t.circleIds.includes(circle.id))
-    );
-    return matchedTeacher?.name?.trim() || '';
-  };
+  const getCircleTeacherName = useCallback(
+    (circle?: Circle): string => {
+      if (!circle) return '';
+      if (circle.teacherName?.trim()) return circle.teacherName.trim();
+      const matchedTeacher = teachers.find(
+        (t) => t.id === circle.teacherId || (Array.isArray(t.circleIds) && t.circleIds.includes(circle.id))
+      );
+      return matchedTeacher?.name?.trim() || '';
+    },
+    [teachers]
+  );
+
+  const circleInfoMap = useMemo(() => {
+    const map = new Map<string, { name: string; teacherName: string }>();
+    circles.forEach((c) => {
+      map.set(c.id, {
+        name: c.name || '',
+        teacherName: getCircleTeacherName(c),
+      });
+    });
+    return map;
+  }, [circles, getCircleTeacherName]);
 
   // Read initial filters/sort from URL query string
   const readInitialState = () => {
@@ -61,6 +78,7 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({ students
       return {
         search: '',
         circleFilter: 'all',
+        dataFilter: 'all' as 'all' | 'incomplete' | 'complete',
         sortBy: 'points' as SortBy,
         sortDir: 'desc' as SortDir,
       };
@@ -69,14 +87,19 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({ students
     const q = params.get('q') || '';
     const rawCircle = params.get('circle') || 'all';
     const circleFilter = rawCircle !== 'all' && validCircleIds.has(rawCircle) ? rawCircle : 'all';
+    const rawData = params.get('data');
+    const dataFilter: 'all' | 'incomplete' | 'complete' =
+      rawData === 'incomplete' || rawData === 'complete' ? rawData : 'all';
     const rawSort = params.get('sort') as SortBy | null;
     const sortBy: SortBy = rawSort && VALID_SORTS.includes(rawSort) ? rawSort : 'points';
     const rawDir = params.get('dir');
-    const sortDir: SortDir = rawDir === 'asc' ? 'asc' : 'desc';
+    const defaultDir: SortDir = isAlphaSort(sortBy) ? 'asc' : 'desc';
+    const sortDir: SortDir = rawDir === 'asc' || rawDir === 'desc' ? rawDir : defaultDir;
 
     return {
       search: q,
       circleFilter,
+      dataFilter,
       sortBy,
       sortDir,
     };
@@ -86,6 +109,7 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({ students
 
   const [search, setSearch] = useState<string>(initial.search);
   const [circleFilter, setCircleFilter] = useState<string>(initial.circleFilter);
+  const [dataFilter, setDataFilter] = useState<'all' | 'incomplete' | 'complete'>(initial.dataFilter);
   const [sortBy, setSortBy] = useState<SortBy>(initial.sortBy);
   const [sortDir, setSortDir] = useState<SortDir>(initial.sortDir);
   const [visibleCount, setVisibleCount] = useState<number>(PAGE_SIZE);
@@ -110,10 +134,14 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({ students
     if (circleFilter !== 'all') params.set('circle', circleFilter);
     else params.delete('circle');
 
+    if (dataFilter !== 'all') params.set('data', dataFilter);
+    else params.delete('data');
+
     if (sortBy !== 'points') params.set('sort', sortBy);
     else params.delete('sort');
 
-    if (sortDir !== 'desc') params.set('dir', sortDir);
+    const defaultDir: SortDir = isAlphaSort(sortBy) ? 'asc' : 'desc';
+    if (sortDir !== defaultDir) params.set('dir', sortDir);
     else params.delete('dir');
 
     // Clean up obsolete filter params if present in older links
@@ -128,12 +156,12 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({ students
     if (nextUrl !== currentUrl) {
       window.history.replaceState(null, '', nextUrl);
     }
-  }, [search, circleFilter, sortBy, sortDir]);
+  }, [search, circleFilter, dataFilter, sortBy, sortDir]);
 
   // Reset pagination whenever filters/sort change
   useEffect(() => {
     setVisibleCount(PAGE_SIZE);
-  }, [search, circleFilter, sortBy, sortDir]);
+  }, [search, circleFilter, dataFilter, sortBy, sortDir]);
 
   // Pre-calculate attendance stats for each active student
   const studentStatsMap = useMemo(() => {
@@ -196,6 +224,8 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({ students
     const q = search.trim();
     const filtered = activeStudents.filter((s) => {
       if (circleFilter !== 'all' && s.circleId !== circleFilter) return false;
+      if (dataFilter === 'incomplete' && !hasMissingStudentData(s)) return false;
+      if (dataFilter === 'complete' && hasMissingStudentData(s)) return false;
       if (q && !s.name.includes(q)) return false;
       return true;
     });
@@ -203,6 +233,25 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({ students
     const dirFactor = sortDir === 'desc' ? 1 : -1;
 
     return [...filtered].sort((a, b) => {
+      if (sortBy === 'name') {
+        const cmp = a.name.localeCompare(b.name, 'ar');
+        return sortDir === 'asc' ? cmp : -cmp;
+      }
+
+      if (sortBy === 'circle') {
+        const infoA = circleInfoMap.get(a.circleId);
+        const infoB = circleInfoMap.get(b.circleId);
+        const primaryA = infoA?.teacherName || infoA?.name || '';
+        const primaryB = infoB?.teacherName || infoB?.name || '';
+        if (!primaryA && primaryB) return 1;
+        if (primaryA && !primaryB) return -1;
+        const cmp =
+          primaryA.localeCompare(primaryB, 'ar') ||
+          (infoA?.name || '').localeCompare(infoB?.name || '', 'ar');
+        const primaryCmp = sortDir === 'asc' ? cmp : -cmp;
+        return primaryCmp !== 0 ? primaryCmp : a.name.localeCompare(b.name, 'ar');
+      }
+
       const statsA = studentStatsMap.get(a.id);
       const statsB = studentStatsMap.get(b.id);
       const presentA = statsA?.presentDays || 0;
@@ -238,13 +287,13 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({ students
       if (a.currentPoints !== b.currentPoints) return a.currentPoints - b.currentPoints;
       return a.name.localeCompare(b.name, 'ar');
     });
-  }, [activeStudents, circleFilter, search, sortBy, sortDir, studentStatsMap]);
+  }, [activeStudents, circleFilter, dataFilter, search, sortBy, sortDir, studentStatsMap, circleInfoMap]);
 
   // Podium Logic:
-  // Shown only for descending merit sorts (points / attendance) when not searching and data is strong & non-tied.
+  // Shown only for descending merit sorts (points / attendance) when not searching/filtering data and data is strong & non-tied.
   const podiumAnalysis = useMemo(() => {
     const isMeritSort = sortDir === 'desc' && (sortBy === 'points' || sortBy === 'attendance');
-    if (search.trim() || !isMeritSort || rankedStudents.length < 3) {
+    if (search.trim() || dataFilter !== 'all' || !isMeritSort || rankedStudents.length < 3) {
       return { showPodium: false, entries: [] as { student: Student; isTied: boolean }[] };
     }
 
@@ -293,7 +342,7 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({ students
     });
 
     return { showPodium: true, entries };
-  }, [search, sortBy, sortDir, rankedStudents, studentStatsMap]);
+  }, [search, dataFilter, sortBy, sortDir, rankedStudents, studentStatsMap]);
 
   const showPodium = podiumAnalysis.showPodium;
   const listStudents = showPodium ? rankedStudents.slice(3) : rankedStudents;
@@ -308,11 +357,12 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({ students
     return `${s.currentPoints} نقطة · حضور ${stats.presentDays}`;
   };
 
-  const hasAnyActiveFilter = search.trim().length > 0 || circleFilter !== 'all';
+  const hasAnyActiveFilter = search.trim().length > 0 || circleFilter !== 'all' || dataFilter !== 'all';
 
   const clearAllFilters = () => {
     setSearch('');
     setCircleFilter('all');
+    setDataFilter('all');
   };
 
   const handleSortColumn = (field: SortBy) => {
@@ -320,7 +370,7 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({ students
       setSortDir((prev) => (prev === 'desc' ? 'asc' : 'desc'));
     } else {
       setSortBy(field);
-      setSortDir('desc');
+      setSortDir(isAlphaSort(field) ? 'asc' : 'desc');
     }
   };
 
@@ -447,7 +497,7 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({ students
             value={circleFilter}
             onChange={(e) => setCircleFilter(e.target.value)}
             aria-label="تصفية حسب المعلم والحلقة"
-            className="sm:w-80 md:w-[340px] px-3 py-2 text-xs sm:text-[13px] rounded-xl bg-slate-50 border border-slate-200 text-slate-800 font-bold min-h-[40px] cursor-pointer focus:bg-white focus:outline-hidden focus:border-teal-600 shrink-0"
+            className="sm:w-56 md:w-64 px-3 py-2 text-xs sm:text-[13px] rounded-xl bg-slate-50 border border-slate-200 text-slate-800 font-bold min-h-[40px] cursor-pointer focus:bg-white focus:outline-hidden focus:border-teal-600 shrink-0"
           >
             <option value="all">جميع الحلقات</option>
             {circles.map((c) => {
@@ -459,9 +509,20 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({ students
               );
             })}
           </select>
+
+          <select
+            value={dataFilter}
+            onChange={(e) => setDataFilter(e.target.value as 'all' | 'incomplete' | 'complete')}
+            aria-label="تصفية حسب اكتمال البيانات"
+            className="sm:w-44 px-3 py-2 text-xs sm:text-[13px] rounded-xl bg-slate-50 border border-slate-200 text-slate-800 font-bold min-h-[40px] cursor-pointer focus:bg-white focus:outline-hidden focus:border-teal-600 shrink-0"
+          >
+            <option value="all">البيانات: الكل</option>
+            <option value="incomplete">بيانات ناقصة فقط</option>
+            <option value="complete">بيانات مكتملة فقط</option>
+          </select>
         </div>
 
-        {/* Active Filter Summary when searching or selecting a circle */}
+        {/* Active Filter Summary when searching or selecting a filter */}
         {hasAnyActiveFilter && (
           <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-1.5">
@@ -483,6 +544,21 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({ students
                   className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-teal-50 text-teal-900 border border-teal-200 text-[11px] font-bold hover:bg-teal-100 cursor-pointer"
                 >
                   <span>{selectedCircleLabel}</span>
+                  <X className="w-3 h-3" />
+                </button>
+              )}
+
+              {dataFilter !== 'all' && (
+                <button
+                  type="button"
+                  onClick={() => setDataFilter('all')}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-[11px] font-bold cursor-pointer ${
+                    dataFilter === 'incomplete'
+                      ? 'bg-amber-50 text-amber-900 border-amber-200 hover:bg-amber-100'
+                      : 'bg-emerald-50 text-emerald-900 border-emerald-200 hover:bg-emerald-100'
+                  }`}
+                >
+                  <span>{dataFilter === 'incomplete' ? 'بيانات ناقصة فقط' : 'بيانات مكتملة فقط'}</span>
                   <X className="w-3 h-3" />
                 </button>
               )}
@@ -554,6 +630,16 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({ students
                     {student.name}
                   </span>
 
+                  {hasMissingStudentData(student) && (
+                    <span
+                      className="inline-flex items-center justify-center gap-0.5 text-[10px] font-semibold text-amber-700 mt-0.5"
+                      title="بيانات الطالب ناقصة"
+                    >
+                      <AlertCircle className="w-3 h-3 text-amber-600 shrink-0" />
+                      <span>بيانات ناقصة</span>
+                    </span>
+                  )}
+
                   {teacherName && (
                     <span className="text-[11px] text-slate-700 font-bold truncate w-full mt-0.5">
                       {teacherName}
@@ -618,10 +704,12 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({ students
             )}
 
             {/* Mobile Quick Sort Bar (mirrors desktop clickable table column arrows) */}
-            {listStudents.length > 0 && (
-              <div className="flex md:hidden items-center gap-1.5">
+            {rankedStudents.length > 0 && (
+              <div className="flex md:hidden flex-wrap items-center gap-1.5">
                 {(
                   [
+                    { field: 'name' as SortBy, label: 'اسم الطالب' },
+                    { field: 'circle' as SortBy, label: 'المعلم والحلقة' },
                     { field: 'attendance' as SortBy, label: 'حضور' },
                     { field: 'absences' as SortBy, label: 'غياب' },
                     { field: 'points' as SortBy, label: 'نقاط' },
@@ -650,14 +738,42 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({ students
 
           {listStudents.length > 0 && (
             <>
-              {/* Desktop Data Table with Clickable Sort Arrows on حضور، غياب، نقاط */}
+              {/* Desktop Data Table with Clickable Sort Arrows */}
               <div className="hidden md:block bg-white rounded-2xl border border-slate-200/90 shadow-2xs overflow-hidden">
                 <table className="w-full text-right border-collapse">
                   <thead>
                     <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-black text-slate-600">
                       <th className="py-2.5 px-3 w-16 text-center">الترتيب</th>
-                      <th className="py-2.5 px-3">الطالب</th>
-                      <th className="py-2.5 px-3">المعلم والحلقة</th>
+                      <th className="py-2 px-3">
+                        <button
+                          type="button"
+                          onClick={() => handleSortColumn('name')}
+                          className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg transition-colors cursor-pointer ${
+                            sortBy === 'name'
+                              ? 'text-teal-800 bg-teal-50/90'
+                              : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
+                          }`}
+                          title="ترتيب حسب اسم الطالب"
+                        >
+                          <span>اسم الطالب</span>
+                          {renderSortIcon('name')}
+                        </button>
+                      </th>
+                      <th className="py-2 px-3">
+                        <button
+                          type="button"
+                          onClick={() => handleSortColumn('circle')}
+                          className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg transition-colors cursor-pointer ${
+                            sortBy === 'circle'
+                              ? 'text-teal-800 bg-teal-50/90'
+                              : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
+                          }`}
+                          title="ترتيب حسب المعلم والحلقة"
+                        >
+                          <span>المعلم والحلقة</span>
+                          {renderSortIcon('circle')}
+                        </button>
+                      </th>
                       <th className="py-2 px-3 w-24 text-center">
                         <button
                           type="button"
@@ -711,6 +827,7 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({ students
                       const circle = circles.find((c) => c.id === student.circleId);
                       const teacherName = getCircleTeacherName(circle);
                       const flag = getStudentFlag(student);
+                      const incomplete = hasMissingStudentData(student);
                       const stats =
                         studentStatsMap.get(student.id) ||
                         repository.getStudentAttendanceStats(student.id);
@@ -741,6 +858,15 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({ students
                           <td className="py-2.5 px-3">
                             <div className="flex items-center gap-2 flex-wrap">
                               <span className="font-bold text-slate-900">{student.name}</span>
+                              {incomplete && (
+                                <span
+                                  className="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-700 shrink-0"
+                                  title="بيانات الطالب ناقصة"
+                                >
+                                  <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                                  <span>بيانات ناقصة</span>
+                                </span>
+                              )}
                               {flag.isFlagged && (
                                 <span
                                   className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-amber-50 border border-amber-200 text-amber-800 text-[10px] font-bold"
@@ -801,6 +927,7 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({ students
                   const circle = circles.find((c) => c.id === student.circleId);
                   const teacherName = getCircleTeacherName(circle);
                   const flag = getStudentFlag(student);
+                  const incomplete = hasMissingStudentData(student);
                   const stats =
                     studentStatsMap.get(student.id) ||
                     repository.getStudentAttendanceStats(student.id);
@@ -825,15 +952,24 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({ students
                           : 'border-slate-200/90 hover:border-teal-300'
                       }`}
                     >
-                      {/* Line 1: Rank + Student Name + Optional Alert Pill */}
+                      {/* Line 1: Rank + Student Name + Missing Data / Optional Alert Pill */}
                       <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2 min-w-0">
+                        <div className="flex items-center gap-1.5 min-w-0">
                           <span className="text-[11px] font-black text-slate-500 tabular-nums shrink-0">
                             #{currentRank}
                           </span>
                           <h4 className="text-xs sm:text-[13px] font-bold text-slate-900 truncate">
                             {student.name}
                           </h4>
+                          {incomplete && (
+                            <span
+                              className="inline-flex items-center gap-0.5 text-[10px] font-semibold text-amber-700 shrink-0"
+                              title="بيانات ناقصة"
+                            >
+                              <AlertCircle className="w-3 h-3 text-amber-600 shrink-0" />
+                              <span>بيانات ناقصة</span>
+                            </span>
+                          )}
                         </div>
                         {flag.isFlagged && (
                           <span className="inline-flex items-center gap-1 text-[10px] font-bold text-amber-800 bg-amber-50 border border-amber-200/80 px-1.5 py-0.5 rounded-md shrink-0">
@@ -1015,14 +1151,15 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({ students
                   <CreditCard className="w-4 h-4 text-teal-700" />
                   <span>البيانات الشخصية ومعلومات الاتصال</span>
                 </h4>
-                {selectedStudent.profileCompleted ? (
+                {!hasMissingStudentData(selectedStudent) ? (
                   <span className="text-[10px] font-black text-emerald-800 bg-emerald-100/90 border border-emerald-200 px-2 py-0.5 rounded-md flex items-center gap-1">
                     <Check className="w-3 h-3 text-emerald-700" />
                     <span>مكتملة البيانات</span>
                   </span>
                 ) : (
-                  <span className="text-[10px] font-bold text-slate-400 bg-slate-100 border border-slate-200 px-2 py-0.5 rounded-md">
-                    فارغة
+                  <span className="text-[10px] font-bold text-amber-800 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-md flex items-center gap-1">
+                    <AlertCircle className="w-3 h-3 text-amber-600" />
+                    <span>بيانات ناقصة</span>
                   </span>
                 )}
               </div>

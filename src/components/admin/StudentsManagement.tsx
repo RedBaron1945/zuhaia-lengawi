@@ -39,6 +39,8 @@ import {
   stripInvisibleDirectionChars,
 } from '../../utils/studentPasteParser';
 
+import { hasMissingStudentData } from '../../utils/studentDataUtils';
+
 export interface PendingTicketStudentAction {
   ticketId: string;
   type: 'add' | 'delete';
@@ -58,12 +60,6 @@ type SortKey = 'name' | 'circle' | 'points' | 'status';
 type SortDir = 'asc' | 'desc';
 
 const PAGE_SIZE = 25;
-
-const hasMissingStudentData = (s: Student): boolean => {
-  const hasGuardianPhone = Boolean((s.guardianPhone || s.parentPhone || '').trim());
-  const hasNationalId = Boolean((s.nationalId || '').trim());
-  return !s.profileCompleted || !hasGuardianPhone || !hasNationalId;
-};
 
 const normalizeArabicText = (text: string): string =>
   text
@@ -593,6 +589,8 @@ export const StudentsManagement: React.FC<StudentsManagementProps> = ({
         const infoB = circleInfoMap.get(b.circleId);
         const primaryA = infoA?.teacherName || infoA?.name || '';
         const primaryB = infoB?.teacherName || infoB?.name || '';
+        if (!primaryA && primaryB) return 1;
+        if (primaryA && !primaryB) return -1;
         cmp =
           primaryA.localeCompare(primaryB, 'ar') ||
           (infoA?.name || '').localeCompare(infoB?.name || '', 'ar');
@@ -601,7 +599,9 @@ export const StudentsManagement: React.FC<StudentsManagementProps> = ({
       } else if (sortKey === 'status') {
         cmp = Number(b.active) - Number(a.active);
       }
-      return sortDir === 'asc' ? cmp : -cmp;
+      const primaryCmp = sortDir === 'asc' ? cmp : -cmp;
+      if (primaryCmp !== 0) return primaryCmp;
+      return a.name.localeCompare(b.name, 'ar');
     });
   }, [students, statusFilter, circleFilter, selectedFilterCircleIds, dataFilter, search, sortKey, sortDir, circleInfoMap]);
 
@@ -909,6 +909,35 @@ export const StudentsManagement: React.FC<StudentsManagementProps> = ({
                 })}
               </tbody>
             </table>
+          </div>
+
+          {/* Mobile Quick Sort Bar (mirrors desktop sortable columns) */}
+          <div className="flex md:hidden flex-wrap items-center gap-1.5 px-0.5">
+            {(
+              [
+                { key: 'name' as SortKey, label: 'اسم الطالب' },
+                { key: 'circle' as SortKey, label: 'المعلم والحلقة' },
+                { key: 'points' as SortKey, label: 'النقاط' },
+                { key: 'status' as SortKey, label: 'الحالة' },
+              ] as const
+            ).map(({ key, label }) => {
+              const active = sortKey === key;
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => handleSort(key)}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-[11px] font-bold transition-colors cursor-pointer ${
+                    active
+                      ? 'bg-indigo-50 text-indigo-900 border-indigo-300'
+                      : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                  }`}
+                >
+                  <span>{label}</span>
+                  {renderSortIcon(key)}
+                </button>
+              );
+            })}
           </div>
 
           {/* Mobile 2-Line Compact Cards */}
