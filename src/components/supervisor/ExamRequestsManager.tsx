@@ -27,6 +27,9 @@ import {
   Check,
   Pencil,
   BookOpen,
+  Award,
+  Calendar,
+  Clock,
 } from 'lucide-react';
 
 interface ExamRequestsManagerProps {
@@ -34,7 +37,7 @@ interface ExamRequestsManagerProps {
   onUpdate?: () => void;
 }
 
-type SupervisorExamFilter = 'all' | 'pending' | 'completed' | 'cancelled';
+type SupervisorExamFilter = 'all' | 'pending' | 'completed' | 'nominated' | 'cancelled';
 type DateSortOrder = 'newest' | 'oldest';
 
 export const ExamRequestsManager: React.FC<ExamRequestsManagerProps> = ({
@@ -60,6 +63,12 @@ export const ExamRequestsManager: React.FC<ExamRequestsManagerProps> = ({
   const [resultTargets, setResultTargets] = useState<ExamNomination[]>([]);
   const [examResultChoice, setExamResultChoice] = useState<ExamResult>('passed');
   const [examResultNote, setExamResultNote] = useState('');
+
+  // Association nomination & appointment modal (اليوم + التاريخ + الوقت نصاً)
+  const [nominationTarget, setNominationTarget] = useState<ExamNomination | null>(null);
+  const [nominationDayInput, setNominationDayInput] = useState('');
+  const [nominationDateInput, setNominationDateInput] = useState('');
+  const [nominationTimeInput, setNominationTimeInput] = useState('');
 
   // Cancellation, Delete & Student Profile modals
   const [selectedStudent, setSelectedStudent] = useState<Student | null>(null);
@@ -91,23 +100,27 @@ export const ExamRequestsManager: React.FC<ExamRequestsManagerProps> = ({
     };
   }, [openMenuId]);
 
-  // Normalize legacy 'nominated' into 'completed' cleanly
-  const normalizeStatus = (n: ExamNomination): 'pending' | 'completed' | 'cancelled' => {
+  const normalizeStatus = (
+    n: ExamNomination
+  ): 'pending' | 'completed' | 'nominated' | 'cancelled' => {
     if (n.status === 'pending') return 'pending';
+    if (n.status === 'nominated') return 'nominated';
     if (n.status === 'cancelled') return 'cancelled';
     return 'completed';
   };
 
-  // Summary counts (3 workflow states + total)
+  // Summary counts (4 workflow states + total)
   const counts = useMemo(() => {
     let pending = 0;
     let completed = 0;
+    let nominated = 0;
     let cancelled = 0;
 
     nominations.forEach((n) => {
       const s = normalizeStatus(n);
       if (s === 'pending') pending++;
       else if (s === 'completed') completed++;
+      else if (s === 'nominated') nominated++;
       else if (s === 'cancelled') cancelled++;
     });
 
@@ -115,6 +128,7 @@ export const ExamRequestsManager: React.FC<ExamRequestsManagerProps> = ({
       total: nominations.length,
       pending,
       completed,
+      nominated,
       cancelled,
     };
   }, [nominations]);
@@ -238,6 +252,51 @@ export const ExamRequestsManager: React.FC<ExamRequestsManagerProps> = ({
     }
   };
 
+  const openNominationModal = (nomination: ExamNomination) => {
+    setOpenMenuId(null);
+    setNominationTarget(nomination);
+    setNominationDayInput(nomination.nominationDay || '');
+    setNominationDateInput(nomination.nominationDate || '');
+    setNominationTimeInput(nomination.nominationTime || '');
+  };
+
+  const handleConfirmNomination = () => {
+    if (!nominationTarget) return;
+    const day = nominationDayInput.trim();
+    const date = nominationDateInput.trim();
+    const time = nominationTimeInput.trim();
+
+    if (!day || !date || !time) {
+      showToast('يرجى كتابة اليوم والتاريخ والوقت لتحديد موعد اختبار الجمعية', 'error');
+      return;
+    }
+
+    const res = repository.updateExamNominationStatus({
+      nominationId: nominationTarget.id,
+      status: 'nominated',
+      handledBy: supervisorName || 'مدير المجمع',
+      nominationDay: day,
+      nominationDate: date,
+      nominationTime: time,
+    });
+
+    if (res.success) {
+      showToast(
+        nominationTarget.status === 'nominated'
+          ? `تم تحديث موعد اختبار الجمعية للطالب ${nominationTarget.studentName}`
+          : `تم ترشيح ${nominationTarget.studentName} للجمعية وتحديد الموعد`,
+        'success'
+      );
+      setNominationTarget(null);
+      setNominationDayInput('');
+      setNominationDateInput('');
+      setNominationTimeInput('');
+      onUpdate?.();
+    } else {
+      showToast(res.message, 'error');
+    }
+  };
+
   const handleConfirmCancel = () => {
     if (!cancellationTargetId) return;
 
@@ -310,6 +369,7 @@ export const ExamRequestsManager: React.FC<ExamRequestsManagerProps> = ({
   }> = [
     { id: 'pending', label: 'بانتظار الاختبار', count: counts.pending },
     { id: 'completed', label: 'تم الاختبار', count: counts.completed },
+    { id: 'nominated', label: 'تم ترشيحه', count: counts.nominated },
     { id: 'cancelled', label: 'ملغية', count: counts.cancelled },
     { id: 'all', label: 'الكل', count: counts.total },
   ];
@@ -317,7 +377,7 @@ export const ExamRequestsManager: React.FC<ExamRequestsManagerProps> = ({
   return (
     <div className="space-y-3">
       {/* 1. Status Counter Tabs (Clean neutral surface, zero counts gray) */}
-      <div className="grid grid-cols-4 gap-1.5 bg-white p-1.5 rounded-2xl border border-slate-200/90 shadow-2xs">
+      <div className="grid grid-cols-5 gap-1 bg-white p-1.5 rounded-2xl border border-slate-200/90 shadow-2xs">
         {summaryTabs.map((tab) => {
           const isActive = statusFilter === tab.id;
           const isZero = tab.count === 0;
@@ -326,14 +386,14 @@ export const ExamRequestsManager: React.FC<ExamRequestsManagerProps> = ({
               key={tab.id}
               type="button"
               onClick={() => setStatusFilter(tab.id)}
-              className={`py-2 px-1.5 rounded-xl text-center transition-colors cursor-pointer ${
+              className={`py-2 px-1 rounded-xl text-center flex flex-col items-center justify-center transition-colors cursor-pointer ${
                 isActive
                   ? 'bg-teal-700 text-white shadow-2xs'
                   : 'bg-slate-50/80 hover:bg-slate-100 text-slate-700'
               }`}
             >
               <span
-                className={`block text-[10.5px] font-bold truncate ${
+                className={`block text-[10px] sm:text-[11px] font-bold leading-tight ${
                   isActive ? 'text-teal-50' : 'text-slate-500'
                 }`}
               >
@@ -470,6 +530,7 @@ export const ExamRequestsManager: React.FC<ExamRequestsManagerProps> = ({
             const normStatus = normalizeStatus(nomination);
             const isPending = normStatus === 'pending';
             const isCompleted = normStatus === 'completed';
+            const isNominated = normStatus === 'nominated';
             const isCancelled = normStatus === 'cancelled';
             const isSelected = selectedIds.includes(nomination.id);
             const isMenuOpen = openMenuId === nomination.id;
@@ -515,8 +576,8 @@ export const ExamRequestsManager: React.FC<ExamRequestsManagerProps> = ({
                           {nomination.studentName}
                         </button>
 
-                        {/* Compact Result or Cancelled Indicator */}
-                        {isCompleted && nomination.examResult && (
+                        {/* Compact Result, Association Nomination or Cancelled Indicator */}
+                        {(isCompleted || isNominated) && nomination.examResult && (
                           <span
                             className={`text-[11px] font-extrabold px-2 py-0.5 rounded-lg border ${
                               nomination.examResult === 'passed'
@@ -525,6 +586,12 @@ export const ExamRequestsManager: React.FC<ExamRequestsManagerProps> = ({
                             }`}
                           >
                             {EXAM_RESULT_LABELS[nomination.examResult]}
+                          </span>
+                        )}
+                        {isNominated && (
+                          <span className="text-[11px] font-extrabold px-2 py-0.5 rounded-lg border bg-teal-50 text-teal-800 border-teal-200 inline-flex items-center gap-1">
+                            <Award className="w-3 h-3" />
+                            <span>تم ترشيحه للجمعية</span>
                           </span>
                         )}
                         {isCompleted && !nomination.examResult && (
@@ -588,7 +655,19 @@ export const ExamRequestsManager: React.FC<ExamRequestsManagerProps> = ({
                           <span>بطاقة الطالب</span>
                         </button>
 
-                        {isCompleted && (
+                        {isNominated && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => openNominationModal(nomination)}
+                            className="w-full min-h-[38px] px-2.5 py-1.5 rounded-xl text-xs font-bold text-teal-800 hover:bg-teal-50 flex items-center gap-2 cursor-pointer"
+                          >
+                            <Calendar className="w-3.5 h-3.5 text-teal-700" />
+                            <span>تعديل موعد الجمعية</span>
+                          </button>
+                        )}
+
+                        {(isCompleted || isNominated) && (
                           <button
                             type="button"
                             role="menuitem"
@@ -674,12 +753,54 @@ export const ExamRequestsManager: React.FC<ExamRequestsManagerProps> = ({
                   </p>
                 )}
 
-                {isCompleted && nomination.examResultNote && (
+                {(isCompleted || isNominated) && nomination.examResultNote && (
                   <p className="text-[11px] text-slate-700 bg-emerald-50/50 border border-emerald-100 rounded-xl px-2.5 py-1.5">
                     <span className="font-bold text-emerald-800">ملاحظة الاختبار:</span>{' '}
                     {nomination.examResultNote}
                   </p>
                 )}
+
+                {isNominated &&
+                  (nomination.nominationDay ||
+                    nomination.nominationDate ||
+                    nomination.nominationTime) && (
+                    <div className="flex items-center justify-between flex-wrap gap-2 bg-teal-50/80 border border-teal-200/80 rounded-xl px-3 py-2 text-xs text-teal-950 font-bold">
+                      <div className="flex items-center flex-wrap gap-2">
+                        <span className="inline-flex items-center gap-1 text-teal-800 font-black">
+                          <Calendar className="w-3.5 h-3.5 shrink-0" />
+                          <span>موعد الجمعية:</span>
+                        </span>
+                        {nomination.nominationDay && (
+                          <span>اليوم: {nomination.nominationDay}</span>
+                        )}
+                        {nomination.nominationDay && nomination.nominationDate && (
+                          <span className="text-teal-300">·</span>
+                        )}
+                        {nomination.nominationDate && (
+                          <span className="tabular-nums">
+                            التاريخ: {nomination.nominationDate}
+                          </span>
+                        )}
+                        {(nomination.nominationDay || nomination.nominationDate) &&
+                          nomination.nominationTime && (
+                            <span className="text-teal-300">·</span>
+                          )}
+                        {nomination.nominationTime && (
+                          <span className="inline-flex items-center gap-1 tabular-nums">
+                            <Clock className="w-3.5 h-3.5 text-teal-700 shrink-0" />
+                            <span>الوقت: {nomination.nominationTime}</span>
+                          </span>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => openNominationModal(nomination)}
+                        className="text-[11px] font-extrabold text-teal-800 hover:text-teal-950 underline cursor-pointer"
+                      >
+                        تعديل الموعد
+                      </button>
+                    </div>
+                  )}
 
                 {isCancelled && nomination.cancellationReason && (
                   <p className="text-[11px] text-rose-700 bg-rose-50/50 border border-rose-100 rounded-xl px-2.5 py-1.5">
@@ -698,6 +819,20 @@ export const ExamRequestsManager: React.FC<ExamRequestsManagerProps> = ({
                     >
                       <CheckCircle2 className="w-4 h-4" />
                       <span>تم اختبار الطالب</span>
+                    </button>
+                  </div>
+                )}
+
+                {/* Second-Stage Button for Passed Students: ترشيح الطالب للجمعية */}
+                {isCompleted && nomination.examResult === 'passed' && (
+                  <div className="pt-1">
+                    <button
+                      type="button"
+                      onClick={() => openNominationModal(nomination)}
+                      className="w-full sm:w-auto min-h-[42px] px-4 py-2 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs font-black inline-flex items-center justify-center gap-1.5 shadow-2xs active:scale-[0.99] transition-all cursor-pointer"
+                    >
+                      <Award className="w-4 h-4" />
+                      <span>ترشيح الطالب للجمعية</span>
                     </button>
                   </div>
                 )}
@@ -810,6 +945,105 @@ export const ExamRequestsManager: React.FC<ExamRequestsManagerProps> = ({
                 className="min-h-[40px] px-4 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-black cursor-pointer shadow-xs active:scale-95"
               >
                 حفظ النتيجة
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Association Nomination & Text Appointment Modal (اليوم + التاريخ + الوقت) */}
+      {nominationTarget && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-3 animate-fade-in select-none">
+          <div className="bg-white rounded-3xl max-w-sm w-full p-5 space-y-4 text-right shadow-2xl border border-slate-200 animate-scale-up">
+            <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-slate-100">
+              <div className="flex items-center gap-2 text-teal-800 font-black text-sm">
+                <Award className="w-5 h-5 shrink-0 text-teal-700" />
+                <span>
+                  {nominationTarget.status === 'nominated'
+                    ? 'تعديل موعد اختبار الجمعية'
+                    : 'ترشيح الطالب للجمعية'}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setNominationTarget(null)}
+                className="w-8 h-8 rounded-xl text-slate-400 hover:text-slate-700 hover:bg-slate-100 flex items-center justify-center cursor-pointer"
+                aria-label="إغلاق"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="bg-slate-50 border border-slate-200/80 rounded-2xl p-3 text-xs space-y-0.5">
+              <div className="font-black text-slate-900">
+                {nominationTarget.studentName}
+              </div>
+              <div className="text-slate-600 font-bold">
+                {formatNominationBranchLabel(nominationTarget)}
+                {nominationTarget.examType
+                  ? ` · ${EXAM_TYPE_LABELS[nominationTarget.examType]}`
+                  : ''}
+              </div>
+            </div>
+
+            <div className="space-y-3">
+              <div className="space-y-1">
+                <label className="block text-xs font-extrabold text-slate-700">
+                  اليوم
+                </label>
+                <input
+                  type="text"
+                  value={nominationDayInput}
+                  onChange={(e) => setNominationDayInput(e.target.value)}
+                  placeholder="مثال: الثلاثاء"
+                  maxLength={60}
+                  className="w-full px-3 py-2 text-xs rounded-xl bg-slate-50 border border-slate-200 focus:bg-white focus:outline-hidden focus:border-teal-600 min-h-[40px]"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="block text-xs font-extrabold text-slate-700">
+                  التاريخ
+                </label>
+                <input
+                  type="text"
+                  value={nominationDateInput}
+                  onChange={(e) => setNominationDateInput(e.target.value)}
+                  placeholder="مثال: 1448/06/20 أو 2026/12/20"
+                  maxLength={60}
+                  className="w-full px-3 py-2 text-xs rounded-xl bg-slate-50 border border-slate-200 focus:bg-white focus:outline-hidden focus:border-teal-600 min-h-[40px]"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="block text-xs font-extrabold text-slate-700">
+                  الوقت
+                </label>
+                <input
+                  type="text"
+                  value={nominationTimeInput}
+                  onChange={(e) => setNominationTimeInput(e.target.value)}
+                  placeholder="مثال: 4:30 عصراً"
+                  maxLength={60}
+                  className="w-full px-3 py-2 text-xs rounded-xl bg-slate-50 border border-slate-200 focus:bg-white focus:outline-hidden focus:border-teal-600 min-h-[40px]"
+                />
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setNominationTarget(null)}
+                className="min-h-[40px] px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold cursor-pointer"
+              >
+                تراجع
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmNomination}
+                className="min-h-[40px] px-4 py-2 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs font-black cursor-pointer shadow-xs active:scale-95"
+              >
+                اعتماد الترشيح وحفظ الموعد
               </button>
             </div>
           </div>

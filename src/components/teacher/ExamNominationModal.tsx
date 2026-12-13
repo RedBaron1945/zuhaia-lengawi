@@ -96,7 +96,7 @@ function getNominationStatusLabel(status: ExamNominationStatus): {
   switch (status) {
     case 'nominated':
       return {
-        label: 'تم ترشيحه',
+        label: 'تم ترشيحه للجمعية',
         badgeClass: 'text-emerald-800 bg-emerald-50 border-emerald-200',
       };
     case 'completed':
@@ -573,7 +573,7 @@ export const ExamNominationModal: React.FC<ExamNominationModalProps> = ({
                     { id: 'all', label: `الكل (${nominationsByStudent.sentList.length})` },
                     { id: 'pending', label: 'تم الإرسال' },
                     { id: 'completed', label: 'تم الاختبار' },
-                    { id: 'nominated', label: 'تم ترشيحه' },
+                    { id: 'nominated', label: 'تم ترشيحه للجمعية' },
                   ] as Array<{ id: 'all' | ExamNominationStatus; label: string }>
                 ).map((chip) => {
                   const isActive = statusFilter === chip.id;

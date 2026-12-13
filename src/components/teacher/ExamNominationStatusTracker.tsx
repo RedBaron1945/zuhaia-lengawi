@@ -20,7 +20,7 @@ interface TrackerStep {
 const TRACKER_STEPS: TrackerStep[] = [
   { key: 'pending', label: 'تم إرسال الطلب للمشرف العام' },
   { key: 'completed', label: 'تم اختبار الطالب' },
-  { key: 'nominated', label: 'تم ترشيحه' },
+  { key: 'nominated', label: 'تم ترشيحه للجمعية' },
 ];
 
 export function formatArabicNominationTime(rawTime?: string): string {
@@ -72,26 +72,30 @@ function getStatusPresentation(nomination: ExamNomination): {
           : nomination.examResult === 'failed'
           ? ' — لم يجتز'
           : '';
+      const defaultSubtitle =
+        nomination.examResult === 'passed'
+          ? 'اجتاز الطالب الاختبار بنجاح وبانتظار ترشيحه للجمعية وتحديد الموعد'
+          : nomination.examResult === 'failed'
+          ? 'لم يجتز الطالب الاختبار'
+          : nomination.handledBy
+          ? `تم اختبار الطالب بواسطة ${formatOfficialActorName(nomination.handledBy)}`
+          : 'تم تسجيل نتيجة الاختبار من المشرف العام';
       return {
         activeStepIndex: 1,
         title: `تم اختبار الطالب${resultSuffix}`,
-        subtitle: nomination.examResultNote
-          ? nomination.examResultNote
-          : nomination.handledBy
-          ? `تم اختبار الطالب بواسطة ${formatOfficialActorName(nomination.handledBy)}`
-          : 'تم تسجيل نتيجة الاختبار من المشرف العام',
-        progressWidthPercent: nomination.examResult ? 100 : 60,
+        subtitle: nomination.examResultNote || defaultSubtitle,
+        progressWidthPercent: 50,
         isCancelled: false,
-        isFinalNominated: nomination.examResult === 'passed',
+        isFinalNominated: false,
       };
     }
     case 'nominated':
       return {
         activeStepIndex: 2,
-        title: 'تم ترشيحه',
+        title: 'تم ترشيحه للجمعية',
         subtitle: nomination.handledBy
-          ? `تم اعتماد ترشيح الطالب بواسطة ${formatOfficialActorName(nomination.handledBy)}`
-          : 'تم اعتماد ترشيح الطالب بنجاح',
+          ? `تم اعتماد ترشيح الطالب للجمعية وتحديد الموعد بواسطة ${formatOfficialActorName(nomination.handledBy)}`
+          : 'تم اعتماد ترشيح الطالب للجمعية وتحديد موعد الاختبار',
         progressWidthPercent: 100,
         isCancelled: false,
         isFinalNominated: true,
@@ -283,6 +287,13 @@ export const ExamNominationStatusTracker: React.FC<ExamNominationStatusTrackerPr
           })}
         </div>
       </div>
+
+      {nomination.status === 'nominated' && nomination.examResultNote && (
+        <div className="mt-3 pt-2.5 border-t border-slate-100 text-[11px] text-emerald-800 font-medium">
+          <span className="font-bold">ملاحظة الاختبار:</span>{' '}
+          <span>{nomination.examResultNote}</span>
+        </div>
+      )}
 
       {nomination.notes && (
         <div className="mt-3 pt-2.5 border-t border-slate-100 text-[11px] text-slate-600 font-medium">

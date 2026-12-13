@@ -37,7 +37,6 @@ import {
   computeUnifiedStudentAttendance,
   getAttendanceSettings,
   getAttendanceStatusMetaByTier,
-  getAttendanceTierSummaryText,
   subscribeToAttendanceSettings,
   UnifiedStudentAttendance,
 } from '../../utils/attendanceThresholds';
@@ -55,6 +54,7 @@ interface NeedsAttentionListProps {
 
 type SortBy = 'points' | 'attendance' | 'absences' | 'name' | 'circle';
 type SortDir = 'desc' | 'asc';
+type DataCompletenessFilter = 'all' | 'complete' | 'incomplete';
 
 interface AdvancedFilterState {
   recentDropout: boolean;
@@ -63,7 +63,7 @@ interface AdvancedFilterState {
   frequentAbsenceMin: number;
   consecutiveAbsence: boolean;
   absentThisWeek: boolean;
-  incompleteOnly: boolean;
+  dataCompleteness: DataCompletenessFilter;
   period: StatsPeriod;
   sortBy: SortBy;
   sortDir: SortDir;
@@ -168,7 +168,7 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({
         frequentAbsenceMin: curSettings.frequentAbsenceThreshold,
         consecutiveAbsence: false,
         absentThisWeek: false,
-        incompleteOnly: false,
+        dataCompleteness: 'all' as DataCompletenessFilter,
         period: 'all' as StatsPeriod,
         sortBy: 'points' as SortBy,
         sortDir: 'desc' as SortDir,
@@ -207,7 +207,13 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({
 
     const consecutiveAbsence = params.get('consec') === '1';
     const absentThisWeek = params.get('weekAbs') === '1';
-    const incompleteOnly = params.get('incomplete') === '1';
+    const rawData = params.get('data');
+    const dataCompleteness: DataCompletenessFilter =
+      rawData === 'complete' || rawData === 'incomplete'
+        ? rawData
+        : params.get('incomplete') === '1'
+        ? 'incomplete'
+        : 'all';
 
     const rawPeriod = params.get('period') as StatsPeriod | null;
     const period: StatsPeriod =
@@ -244,7 +250,7 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({
         frequentAbsenceMin,
         consecutiveAbsence,
         absentThisWeek,
-        incompleteOnly,
+        dataCompleteness,
         period,
         sortBy,
         sortDir,
@@ -309,7 +315,7 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({
       frequentAbsence: false,
       consecutiveAbsence: false,
       absentThisWeek: false,
-      incompleteOnly: false,
+      dataCompleteness: 'all',
       period: presetFilter.period ?? prev.period,
       sortBy: worstFirst ? 'attendance' : 'points',
       sortDir: worstFirst ? 'asc' : 'desc',
@@ -381,8 +387,11 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({
     if (advanced.absentThisWeek) params.set('weekAbs', '1');
     else params.delete('weekAbs');
 
-    if (advanced.incompleteOnly) params.set('incomplete', '1');
-    else params.delete('incomplete');
+    if (advanced.dataCompleteness !== 'all') {
+      params.set('data', advanced.dataCompleteness);
+    } else {
+      params.delete('data');
+    }
 
     if (advanced.period !== 'all') params.set('period', advanced.period);
     else params.delete('period');
@@ -396,7 +405,7 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({
 
     // Clean deprecated params
     params.delete('status');
-    params.delete('data');
+    params.delete('incomplete');
     params.delete('circles');
     params.delete('flagged');
 
@@ -489,9 +498,20 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({
       followUp,
       needsIntervention,
       newCount,
-      needsAttentionHintCount: followUp + needsIntervention,
     };
   }, [activeStudents, circleFilter, getStudentMetrics]);
+
+  // Data completeness counts (complete vs incomplete profiles, respecting circle filter)
+  const dataCounts = useMemo(() => {
+    let complete = 0;
+    let incomplete = 0;
+    activeStudents.forEach((s) => {
+      if (circleFilter !== 'all' && s.circleId !== circleFilter) return;
+      if (hasMissingStudentData(s)) incomplete++;
+      else complete++;
+    });
+    return { complete, incomplete, total: complete + incomplete };
+  }, [activeStudents, circleFilter]);
 
   // Count of active filters inside «تصفية (N)»
   const advancedFilterCount = useMemo(() => {
@@ -500,7 +520,7 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({
     if (advanced.frequentAbsence) count++;
     if (advanced.consecutiveAbsence) count++;
     if (advanced.absentThisWeek) count++;
-    if (advanced.incompleteOnly) count++;
+    if (advanced.dataCompleteness !== 'all') count++;
     if (advanced.period !== 'all') count++;
     const defaultDir: SortDir = isAlphaSort(advanced.sortBy) ? 'asc' : 'desc';
     if (advanced.sortBy !== 'points' || advanced.sortDir !== defaultDir) count++;
@@ -513,7 +533,12 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({
     const filtered = activeStudents.filter((s) => {
       if (circleFilter !== 'all' && s.circleId !== circleFilter) return false;
       if (q && !s.name.includes(q)) return false;
-      if (advanced.incompleteOnly && !hasMissingStudentData(s)) return false;
+      if (advanced.dataCompleteness === 'incomplete' && !hasMissingStudentData(s)) {
+        return false;
+      }
+      if (advanced.dataCompleteness === 'complete' && hasMissingStudentData(s)) {
+        return false;
+      }
 
       const m = getStudentMetrics(s.id);
 
@@ -687,7 +712,7 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({
       advanced.frequentAbsence ||
       advanced.consecutiveAbsence ||
       advanced.absentThisWeek ||
-      advanced.incompleteOnly;
+      advanced.dataCompleteness !== 'all';
 
     if (hasNarrowingFilter || !isMeritSort || rankedStudents.length < 3) {
       return {
@@ -735,7 +760,7 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({
       frequentAbsenceMin: settings.frequentAbsenceThreshold,
       consecutiveAbsence: false,
       absentThisWeek: false,
-      incompleteOnly: false,
+      dataCompleteness: 'all',
       period: 'all',
       sortBy: 'points',
       sortDir: 'desc',
@@ -784,6 +809,14 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({
     });
   };
 
+  const handleSortDirection = (field: SortBy, dir: SortDir) => {
+    setAdvanced((prev) => ({
+      ...prev,
+      sortBy: field,
+      sortDir: dir,
+    }));
+  };
+
   // Non-overlapping status selection handlers (start from worst attendance on متابعة / تدخل)
   const applyTierSelection = useCallback((nextTiers: AttendanceStatusTier[]) => {
     setSelectedTiers(nextTiers);
@@ -805,19 +838,6 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({
     const nextTiers: AttendanceStatusTier[] =
       selectedTiers.length === 1 && selectedTiers[0] === tier ? [] : [tier];
     applyTierSelection(nextTiers);
-  };
-
-  const isFollowUpMultiSelected =
-    selectedTiers.length === 2 &&
-    selectedTiers.includes('follow_up') &&
-    selectedTiers.includes('needs_intervention');
-
-  const handleToggleFollowUpMultiSelect = () => {
-    if (isFollowUpMultiSelected) {
-      applyTierSelection([]);
-    } else {
-      applyTierSelection(['follow_up', 'needs_intervention']);
-    }
   };
 
   // Requirement 8 (from prior spec): Sort arrow rendered ONLY on the active column
@@ -846,7 +866,7 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({
       const cInfo = circleInfoMap.get(circleFilter);
       chips.push({
         id: 'circle',
-        label: `الحلقة: ${cInfo?.name || 'محددة'}`,
+        label: `الحلقة: ${cInfo?.teacherName || cInfo?.name || 'محددة'}`,
         onRemove: () => setCircleFilter('all'),
       });
     }
@@ -896,12 +916,15 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({
       });
     }
 
-    if (advanced.incompleteOnly) {
+    if (advanced.dataCompleteness !== 'all') {
       chips.push({
-        id: 'incomplete',
-        label: 'بيانات ناقصة فقط',
+        id: 'dataCompleteness',
+        label:
+          advanced.dataCompleteness === 'incomplete'
+            ? 'البيانات: ناقصة'
+            : 'البيانات: مكتملة',
         onRemove: () =>
-          setAdvanced((prev) => ({ ...prev, incompleteOnly: false })),
+          setAdvanced((prev) => ({ ...prev, dataCompleteness: 'all' })),
       });
     }
 
@@ -1160,36 +1183,41 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({
         </div>
       </div>
 
-      {/* 2. Incomplete Data Toggle Switch */}
-      <div className="pt-3 border-t border-slate-100 flex items-center justify-between gap-3">
-        <div>
-          <span className="text-xs font-extrabold text-slate-800 block">
-            بيانات ناقصة فقط
-          </span>
-          <span className="text-[11px] text-slate-500 font-medium">
-            إظهار الطلاب الذين تنقصهم بيانات الهوية أو ولي الأمر
-          </span>
+      {/* 2. Data Completeness Filter (الكل / بيانات مكتملة / بيانات ناقصة) */}
+      <div className="pt-3 border-t border-slate-100 space-y-2">
+        <span className="text-[11px] font-black text-slate-500 block">
+          اكتمال بيانات الطالب
+        </span>
+        <div className="grid grid-cols-3 gap-1.5 bg-slate-100 p-1 rounded-xl">
+          {(
+            [
+              { id: 'all', label: 'الكل' },
+              { id: 'complete', label: 'بيانات مكتملة' },
+              { id: 'incomplete', label: 'بيانات ناقصة' },
+            ] as const
+          ).map((opt) => {
+            const active = draftAdvanced.dataCompleteness === opt.id;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() =>
+                  setDraftAdvanced((prev) => ({
+                    ...prev,
+                    dataCompleteness: opt.id,
+                  }))
+                }
+                className={`min-h-[36px] px-1.5 rounded-lg text-[11px] font-extrabold transition-colors cursor-pointer ${
+                  active
+                    ? 'bg-white text-teal-800 shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                {opt.label}
+              </button>
+            );
+          })}
         </div>
-        <button
-          type="button"
-          role="switch"
-          aria-checked={draftAdvanced.incompleteOnly}
-          onClick={() =>
-            setDraftAdvanced((prev) => ({
-              ...prev,
-              incompleteOnly: !prev.incompleteOnly,
-            }))
-          }
-          className={`relative w-11 h-6 rounded-full transition-colors cursor-pointer shrink-0 ${
-            draftAdvanced.incompleteOnly ? 'bg-teal-700' : 'bg-slate-300'
-          }`}
-        >
-          <span
-            className={`block w-5 h-5 rounded-full bg-white shadow-xs transition-transform ${
-              draftAdvanced.incompleteOnly ? '-translate-x-5' : '-translate-x-0.5'
-            }`}
-          />
-        </button>
       </div>
 
       {/* 3. Period Selector (أسبوع / شهر / الكل) */}
@@ -1357,26 +1385,26 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({
             )}
           </div>
 
-          {/* 2. Circle Dropdown */}
+          {/* 2. Circle Dropdown (Teacher name only) */}
           <select
             value={circleFilter}
             onChange={(e) => setCircleFilter(e.target.value)}
-            aria-label="تصفية حسب الحلقة"
-            className="w-[34%] sm:w-48 md:w-56 px-2.5 py-1.5 text-xs rounded-xl bg-white md:bg-slate-50 border border-slate-200 text-slate-800 font-bold min-h-[40px] cursor-pointer focus:bg-white focus:outline-hidden focus:border-teal-600 shrink-0"
+            aria-label="تصفية حسب المعلم"
+            className="w-[42%] sm:w-48 md:w-56 px-2.5 py-1.5 text-xs rounded-xl bg-white md:bg-slate-50 border border-slate-200 text-slate-800 font-bold min-h-[40px] cursor-pointer focus:bg-white focus:outline-hidden focus:border-teal-600 shrink-0"
           >
             <option value="all">جميع الحلقات</option>
             {circles.map((c) => {
               const teacherName = getCircleTeacherName(c);
               return (
                 <option key={c.id} value={c.id}>
-                  {teacherName ? `${teacherName} · ${c.name}` : c.name}
+                  {teacherName || c.name}
                 </option>
               );
             })}
           </select>
 
-          {/* 3. Filter Button «تصفية (N)» + Desktop Dropdown Panel */}
-          <div className="relative shrink-0" ref={filterPopoverRef}>
+          {/* 3. Filter Button «تصفية (N)» + Desktop Dropdown Panel (hidden on mobile) */}
+          <div className="hidden md:block relative shrink-0" ref={filterPopoverRef}>
             <button
               type="button"
               onClick={handleOpenFilterPanel}
@@ -1552,21 +1580,102 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({
             </button>
           )}
 
-          {/* Subtle Multi-Select Toggle Hint: «L يحتاج متابعة» selects both متابعة + تدخل */}
-          {statusCounts.needsAttentionHintCount > 0 && (
-            <button
-              type="button"
-              onClick={handleToggleFollowUpMultiSelect}
-              title={getAttendanceTierSummaryText(settings)}
-              className={`mr-auto inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-[11px] font-bold whitespace-nowrap shrink-0 transition-colors cursor-pointer tabular-nums ${
-                isFollowUpMultiSelected
-                  ? 'bg-amber-50 text-amber-900 border border-amber-300'
-                  : 'text-slate-500 hover:text-teal-800 hover:bg-slate-100'
+        </div>
+
+        {/* Row 2b: Data Completeness Filter Bar (بيانات مكتملة / بيانات ناقصة) */}
+        <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 no-scrollbar">
+          <span className="text-[11px] font-extrabold text-slate-500 shrink-0 pl-0.5">
+            البيانات:
+          </span>
+
+          <button
+            type="button"
+            onClick={() =>
+              setAdvanced((prev) => ({ ...prev, dataCompleteness: 'all' }))
+            }
+            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-xl text-[11px] font-bold border whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+              advanced.dataCompleteness === 'all'
+                ? 'bg-teal-700 text-white border-teal-800 shadow-2xs'
+                : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
+            }`}
+          >
+            <span>الكل</span>
+            <span
+              className={`tabular-nums text-[10px] font-black ${
+                advanced.dataCompleteness === 'all' ? 'text-teal-100' : 'text-slate-400'
               }`}
             >
-              <span>{statusCounts.needsAttentionHintCount} يحتاج متابعة</span>
-            </button>
-          )}
+              {dataCounts.total}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              setAdvanced((prev) => ({
+                ...prev,
+                dataCompleteness:
+                  prev.dataCompleteness === 'complete' ? 'all' : 'complete',
+              }))
+            }
+            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-xl text-[11px] font-bold border whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+              advanced.dataCompleteness === 'complete'
+                ? 'bg-emerald-700 text-white border-emerald-800 shadow-2xs'
+                : 'bg-white text-slate-700 border-slate-200 hover:bg-emerald-50/60'
+            }`}
+          >
+            <Check
+              className={`w-3 h-3 shrink-0 ${
+                advanced.dataCompleteness === 'complete'
+                  ? 'text-emerald-100'
+                  : 'text-emerald-600'
+              }`}
+            />
+            <span>بيانات مكتملة</span>
+            <span
+              className={`tabular-nums text-[10px] font-black ${
+                advanced.dataCompleteness === 'complete'
+                  ? 'text-emerald-100'
+                  : 'text-slate-400'
+              }`}
+            >
+              {dataCounts.complete}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              setAdvanced((prev) => ({
+                ...prev,
+                dataCompleteness:
+                  prev.dataCompleteness === 'incomplete' ? 'all' : 'incomplete',
+              }))
+            }
+            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-xl text-[11px] font-bold border whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+              advanced.dataCompleteness === 'incomplete'
+                ? 'bg-amber-600 text-white border-amber-700 shadow-2xs'
+                : 'bg-white text-slate-700 border-slate-200 hover:bg-amber-50/60'
+            }`}
+          >
+            <AlertCircle
+              className={`w-3 h-3 shrink-0 ${
+                advanced.dataCompleteness === 'incomplete'
+                  ? 'text-amber-100'
+                  : 'text-amber-600'
+              }`}
+            />
+            <span>بيانات ناقصة</span>
+            <span
+              className={`tabular-nums text-[10px] font-black ${
+                advanced.dataCompleteness === 'incomplete'
+                  ? 'text-amber-100'
+                  : 'text-slate-400'
+              }`}
+            >
+              {dataCounts.incomplete}
+            </span>
+          </button>
         </div>
 
         {/* Row 3: Active Removable Filter Chips + «عرض X من Y» */}
@@ -1599,38 +1708,6 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({
           </div>
         )}
       </div>
-
-      {/* Mobile Bottom Sheet for «تصفية» */}
-      {filterPanelOpen && (
-        <div
-          className="md:hidden fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-end justify-center animate-fade-in"
-          onClick={() => setFilterPanelOpen(false)}
-        >
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-label="خيارات التصفية"
-            onClick={(e) => e.stopPropagation()}
-            className="w-full bg-white rounded-t-3xl border-t border-slate-200 shadow-2xl px-4 pt-3 pb-6 max-h-[88vh] overflow-y-auto"
-          >
-            <div className="w-10 h-1 rounded-full bg-slate-300 mx-auto mb-3" />
-            <div className="flex items-center justify-between pb-3 mb-3 border-b border-slate-100">
-              <h3 className="text-sm font-black text-slate-900">
-                تصفية وترتيب القائمة
-              </h3>
-              <button
-                type="button"
-                onClick={() => setFilterPanelOpen(false)}
-                className="w-9 h-9 rounded-xl text-slate-400 hover:text-slate-600 hover:bg-slate-100 flex items-center justify-center cursor-pointer"
-                aria-label="إغلاق"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-            {renderFilterPanelBody()}
-          </div>
-        </div>
-      )}
 
       {/* Compact 3-Card Podium in One Row (Name + Points) */}
       {showPodium && (
@@ -1703,13 +1780,68 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({
         </div>
       )}
 
-      {/* Results Count Line: «عرض X من Y» */}
-      <div className="flex items-center justify-between gap-2 px-0.5">
+      {/* Results Count Line & Mobile Quick Sort Arrows for Points and Attendance */}
+      <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
         <span className="text-xs font-bold text-slate-500 tabular-nums">
           عرض <strong className="text-slate-900 font-black">{rankedStudents.length}</strong> من{' '}
           <strong className="text-slate-700 font-extrabold">{activeStudents.length}</strong>
           {advanced.period !== 'all' ? ` · ${periodBounds.label}` : ''}
         </span>
+
+        {rankedStudents.length > 0 && (
+          <div className="md:hidden flex items-center gap-1.5">
+            {(['points', 'attendance'] as const).map((field) => {
+              const label = field === 'points' ? 'النقاط' : 'الحضور';
+              const isActive = advanced.sortBy === field;
+              const isDesc = isActive && advanced.sortDir === 'desc';
+              const isAsc = isActive && advanced.sortDir === 'asc';
+              return (
+                <div
+                  key={field}
+                  className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-xl border text-[11px] font-bold transition-colors ${
+                    isActive
+                      ? 'bg-teal-50 border-teal-300 text-teal-900'
+                      : 'bg-white border-slate-200 text-slate-600'
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => handleSortColumn(field)}
+                    className="px-1 py-1 cursor-pointer"
+                  >
+                    {label}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleSortDirection(field, 'desc')}
+                    title={`فرز ${label} تنازلياً`}
+                    aria-label={`فرز ${label} تنازلياً`}
+                    className={`w-6 h-6 rounded-lg flex items-center justify-center transition-colors cursor-pointer ${
+                      isDesc
+                        ? 'bg-teal-700 text-white'
+                        : 'text-slate-400 hover:text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    <ArrowDown className="w-3 h-3" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleSortDirection(field, 'asc')}
+                    title={`فرز ${label} تصاعدياً`}
+                    aria-label={`فرز ${label} تصاعدياً`}
+                    className={`w-6 h-6 rounded-lg flex items-center justify-center transition-colors cursor-pointer ${
+                      isAsc
+                        ? 'bg-teal-700 text-white'
+                        : 'text-slate-400 hover:text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    <ArrowUp className="w-3 h-3" />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       {/* Student List: Empty State, Desktop Table, Mobile 2-Line Cards */}
@@ -1773,19 +1905,50 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({
                           {renderActiveSortIcon('circle')}
                         </button>
                       </th>
-                      <th className="py-2 px-3 w-44 text-center">
-                        <button
-                          type="button"
-                          onClick={() => handleSortColumn('attendance')}
-                          className={`inline-flex items-center justify-center gap-1 px-2 py-1 rounded-lg transition-colors cursor-pointer ${
+                      <th className="py-2 px-3 w-48 text-center">
+                        <div
+                          className={`inline-flex items-center justify-center gap-0.5 px-1.5 py-0.5 rounded-lg transition-colors ${
                             advanced.sortBy === 'attendance'
                               ? 'text-teal-800 bg-teal-50/90'
-                              : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
+                              : 'text-slate-600'
                           }`}
                         >
-                          <span>الحضور</span>
-                          {renderActiveSortIcon('attendance')}
-                        </button>
+                          <button
+                            type="button"
+                            onClick={() => handleSortColumn('attendance')}
+                            className="px-1 py-0.5 font-black hover:text-slate-900 cursor-pointer"
+                          >
+                            الحضور
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleSortDirection('attendance', 'desc')}
+                            title="فرز الحضور تنازلياً"
+                            aria-label="فرز الحضور تنازلياً"
+                            className={`w-5 h-5 rounded flex items-center justify-center transition-colors cursor-pointer ${
+                              advanced.sortBy === 'attendance' &&
+                              advanced.sortDir === 'desc'
+                                ? 'bg-teal-700 text-white'
+                                : 'text-slate-400 hover:text-slate-700 hover:bg-slate-200/70'
+                            }`}
+                          >
+                            <ArrowDown className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleSortDirection('attendance', 'asc')}
+                            title="فرز الحضور تصاعدياً"
+                            aria-label="فرز الحضور تصاعدياً"
+                            className={`w-5 h-5 rounded flex items-center justify-center transition-colors cursor-pointer ${
+                              advanced.sortBy === 'attendance' &&
+                              advanced.sortDir === 'asc'
+                                ? 'bg-teal-700 text-white'
+                                : 'text-slate-400 hover:text-slate-700 hover:bg-slate-200/70'
+                            }`}
+                          >
+                            <ArrowUp className="w-3 h-3" />
+                          </button>
+                        </div>
                       </th>
                       <th className="py-2 px-3 w-20 text-center">
                         <button
@@ -1801,19 +1964,50 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({
                           {renderActiveSortIcon('absences')}
                         </button>
                       </th>
-                      <th className="py-2 px-3 w-24 text-left">
-                        <button
-                          type="button"
-                          onClick={() => handleSortColumn('points')}
-                          className={`inline-flex items-center justify-end gap-1 px-2 py-1 rounded-lg transition-colors cursor-pointer ${
+                      <th className="py-2 px-3 w-32 text-left">
+                        <div
+                          className={`inline-flex items-center justify-end gap-0.5 px-1.5 py-0.5 rounded-lg transition-colors ${
                             advanced.sortBy === 'points'
                               ? 'text-teal-800 bg-teal-50/90'
-                              : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
+                              : 'text-slate-600'
                           }`}
                         >
-                          <span>النقاط</span>
-                          {renderActiveSortIcon('points')}
-                        </button>
+                          <button
+                            type="button"
+                            onClick={() => handleSortColumn('points')}
+                            className="px-1 py-0.5 font-black hover:text-slate-900 cursor-pointer"
+                          >
+                            النقاط
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleSortDirection('points', 'desc')}
+                            title="فرز النقاط تنازلياً"
+                            aria-label="فرز النقاط تنازلياً"
+                            className={`w-5 h-5 rounded flex items-center justify-center transition-colors cursor-pointer ${
+                              advanced.sortBy === 'points' &&
+                              advanced.sortDir === 'desc'
+                                ? 'bg-teal-700 text-white'
+                                : 'text-slate-400 hover:text-slate-700 hover:bg-slate-200/70'
+                            }`}
+                          >
+                            <ArrowDown className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleSortDirection('points', 'asc')}
+                            title="فرز النقاط تصاعدياً"
+                            aria-label="فرز النقاط تصاعدياً"
+                            className={`w-5 h-5 rounded flex items-center justify-center transition-colors cursor-pointer ${
+                              advanced.sortBy === 'points' &&
+                              advanced.sortDir === 'asc'
+                                ? 'bg-teal-700 text-white'
+                                : 'text-slate-400 hover:text-slate-700 hover:bg-slate-200/70'
+                            }`}
+                          >
+                            <ArrowUp className="w-3 h-3" />
+                          </button>
+                        </div>
                       </th>
                     </tr>
                   </thead>

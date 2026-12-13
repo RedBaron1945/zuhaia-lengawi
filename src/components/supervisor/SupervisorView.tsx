@@ -284,7 +284,7 @@ export const SupervisorView: React.FC<SupervisorViewProps> = ({ currentUser }) =
                   حلقات زهية لنجاوي
                 </span>
                 <span className="text-[10.5px] font-medium text-teal-100/80 leading-tight truncate mt-0.5">
-                  مجمع زهية لنجاوي
+                  مدير المجمع
                 </span>
               </div>
             </div>

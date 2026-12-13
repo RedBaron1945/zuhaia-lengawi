@@ -5915,6 +5915,10 @@ class FirestoreConnectedRepository implements IRepository {
       item.examResult = params.examResult || item.examResult;
       item.examResultNote = params.examResultNote?.trim() || undefined;
       item.cancellationReason = undefined;
+      item.nominatedAt = undefined;
+      item.nominationDay = undefined;
+      item.nominationDate = undefined;
+      item.nominationTime = undefined;
     } else if (params.status === 'nominated') {
       item.completedAt = item.completedAt || new Date().toISOString();
       item.nominatedAt = new Date().toISOString();
@@ -5928,6 +5932,10 @@ class FirestoreConnectedRepository implements IRepository {
       item.examResultNote = undefined;
       item.cancellationReason = undefined;
       item.completedAt = undefined;
+      item.nominatedAt = undefined;
+      item.nominationDay = undefined;
+      item.nominationDate = undefined;
+      item.nominationTime = undefined;
     }
 
     list[idx] = item;
