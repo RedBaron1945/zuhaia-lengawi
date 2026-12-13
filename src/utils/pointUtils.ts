@@ -1,6 +1,18 @@
 import { PointTransaction, EvaluationRecord } from '../types';
 import { getHijriParts, formatISODate, getArabicDayName } from './dateUtils';
 
+export function formatOfficialActorName(name?: string | null, role?: string): string {
+  const trimmed = (name || '').trim();
+  if (
+    role === 'admin' ||
+    trimmed.includes('بسيل') ||
+    trimmed.startsWith('الدعم الفني (')
+  ) {
+    return 'الدعم الفني';
+  }
+  return trimmed;
+}
+
 export interface DailyPointsChip {
   label: string;
   amount: number;
@@ -362,11 +374,11 @@ export function groupTransactionsByDay(
         combined.length > 0 ? combined.join(' · ') : txList[0]?.reason || 'سجل نقاط اليوم';
     }
 
-    // Unique list of teachers/creators
+    // Unique list of teachers/creators (official display masks admin personal name as الدعم الفني)
     const teachers = Array.from(
       new Set(
         txList
-          .map((t) => t.createdBy)
+          .map((t) => formatOfficialActorName(t.createdBy, t.createdByRole))
           .filter((name): name is string => Boolean(name && name.trim()))
       )
     );

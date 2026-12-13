@@ -1,7 +1,10 @@
 import React from 'react';
 import { RedemptionRequest } from '../../types';
+import { repository } from '../../services/storageService';
+import { RewardVisual } from '../common/RewardVisual';
 import { Check, X } from 'lucide-react';
 import { formatHijriDate } from '../../utils/dateUtils';
+import { formatOfficialActorName } from '../../utils/pointUtils';
 
 interface RedemptionStatusTrackerProps {
   request: RedemptionRequest;
@@ -61,7 +64,7 @@ function getStatusPresentation(req: RedemptionRequest): {
         activeStepIndex: 3,
         title: 'تم الاستلام',
         subtitle: req.handledBy
-          ? `تم تسليم المكافأة للطالب بواسطة ${req.handledBy}`
+          ? `تم تسليم المكافأة للطالب بواسطة ${formatOfficialActorName(req.handledBy)}`
           : 'تم تسليم المكافأة للطالب بنجاح',
         progressWidthPercent: 100,
         isRejected: false,
@@ -86,13 +89,14 @@ export const RedemptionStatusTracker: React.FC<RedemptionStatusTrackerProps> = (
   onDelete,
 }) => {
   const presentation = getStatusPresentation(request);
+  const reward = repository.getRewardById(request.rewardId);
 
   const metaParts: string[] = [`${request.rewardCost} نقطة`];
   if (request.requestDate) {
     metaParts.push(formatHijriDate(new Date(request.requestDate)));
   }
   if (request.handledBy) {
-    metaParts.push(`المشرف: ${request.handledBy}`);
+    metaParts.push(`المشرف: ${formatOfficialActorName(request.handledBy)}`);
   }
 
   return (
@@ -100,9 +104,13 @@ export const RedemptionStatusTracker: React.FC<RedemptionStatusTrackerProps> = (
       {/* Top Reward Info Row */}
       <div className="flex items-start justify-between gap-3 pb-4 border-b border-slate-100">
         <div className="flex items-center gap-3 min-w-0">
-          <div className="w-11 h-11 rounded-xl bg-amber-50 border border-amber-100 flex items-center justify-center text-2xl shrink-0">
-            <span aria-hidden="true">{request.rewardEmoji}</span>
-          </div>
+          <RewardVisual
+            imageUrl={reward?.imageUrl}
+            emoji={request.rewardEmoji}
+            alt={request.rewardTitle}
+            className="w-12 h-12 rounded-xl"
+            emojiClassName="text-2xl"
+          />
           <div className="min-w-0">
             <h4 className="text-sm font-bold text-slate-900 truncate">{request.rewardTitle}</h4>
             <p className="text-xs text-slate-500 mt-0.5 tabular-nums truncate">

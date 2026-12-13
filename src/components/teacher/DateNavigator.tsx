@@ -70,45 +70,6 @@ export const DateNavigator: React.FC<DateNavigatorProps> = ({
   const showTodayButton =
     selectedDate !== todayCircleTarget && isDateOpenForRecording(todayCircleTarget, todayISO);
 
-  const currentEvalInfo = dayEvaluationCounts[selectedDate] || {
-    completed: 0,
-    recorded: 0,
-    total: totalStudentsCount,
-  };
-  const { completed, recorded, total } = currentEvalInfo;
-
-  const studentLabel =
-    total === 0
-      ? 'طلاب'
-      : total === 1
-      ? 'طالب'
-      : total === 2
-      ? 'طالبين'
-      : total <= 10
-      ? 'طلاب'
-      : 'طالباً';
-
-  const isSelectedComplete = total > 0 && completed === total;
-  const hasPartialOrMissing = total > 0 && completed < total;
-
-  const statusText = isSelectedComplete
-    ? isSelectedToday
-      ? `اكتمل رصد ${completed} من ${total} ${studentLabel} اليوم`
-      : `اكتمل رصد ${completed} من ${total} ${studentLabel}`
-    : isSelectedToday
-    ? `رُصد ${completed} من ${total} ${studentLabel} اليوم`
-    : `رُصد ${completed} من ${total} ${studentLabel}`;
-
-  let statusBadgeClass = 'bg-slate-100 text-slate-800 border-slate-300';
-  if (isSelectedComplete) {
-    statusBadgeClass = 'bg-emerald-100 text-emerald-950 border-emerald-400';
-  } else if (hasPartialOrMissing && (recorded > 0 || isDateOpenForRecording(selectedDate, todayISO))) {
-    statusBadgeClass =
-      recorded > 0
-        ? 'bg-orange-50 text-orange-950 border-orange-300'
-        : 'bg-slate-100 text-slate-800 border-slate-300';
-  }
-
   // Navigate only between OPEN circle days within [RECORDING_START_DATE, todayISO]
   const prevCircleDate = getPreviousCircleDate(selectedDate);
   const nextCircleDate = getNextCircleDate(selectedDate);
@@ -229,7 +190,7 @@ export const DateNavigator: React.FC<DateNavigatorProps> = ({
           <ChevronRight className="w-5 h-5 stroke-[2.5]" />
         </button>
 
-        {/* Center Info: Gregorian Single Line + Small Hijri */}
+        {/* Center Info: Gregorian Single Line + Small Hijri + Non-today Circle Day Note */}
         <div className="flex flex-col items-center justify-center text-center min-w-0 flex-1 px-1">
           <span className="text-base font-extrabold text-slate-900 leading-tight whitespace-nowrap truncate w-full text-center">
             {gregorianMainLine}
@@ -237,6 +198,15 @@ export const DateNavigator: React.FC<DateNavigatorProps> = ({
           <span className="text-xs font-semibold text-slate-500 mt-0.5 whitespace-nowrap truncate w-full text-center">
             {hijriSmallLine}
           </span>
+          {!isSelectedToday && (
+            <span
+              className={`text-[11px] font-bold mt-0.5 leading-tight ${
+                selectedDate === todayCircleTarget ? 'text-teal-700' : 'text-orange-600'
+              }`}
+            >
+              {selectedDate === todayCircleTarget ? 'اليوم الحالي' : 'يوم سابق'}
+            </span>
+          )}
         </div>
 
         {/* Left Arrow: Next Open Circle Day */}
@@ -260,19 +230,8 @@ export const DateNavigator: React.FC<DateNavigatorProps> = ({
         </button>
       </div>
 
-      {/* Status & Quick Actions Row */}
-      <div className="flex items-center justify-center gap-1.5 flex-wrap">
-        <span
-          className={`px-2.5 py-1 rounded-full text-xs font-black border inline-flex items-center gap-1.5 shadow-2xs tabular-nums ${statusBadgeClass}`}
-        >
-          {isSelectedComplete && (
-            <Check className="w-3.5 h-3.5 text-emerald-700 stroke-[3] shrink-0" />
-          )}
-          {!isSelectedComplete && hasPartialOrMissing && isDateOpenForRecording(selectedDate, todayISO) && (
-            <span className="w-2 h-2 rounded-full bg-orange-500 shrink-0" />
-          )}
-          <span>{statusText}</span>
-        </span>
+      {/* Quick Actions Row */}
+      <div className="flex items-center justify-center gap-2 flex-wrap">
         <button
           type="button"
           onClick={() => {
@@ -289,10 +248,10 @@ export const DateNavigator: React.FC<DateNavigatorProps> = ({
           <button
             type="button"
             onClick={onResetToToday}
-            className="px-2.5 py-1 rounded-xl text-xs font-extrabold text-amber-900 bg-amber-50/90 hover:bg-amber-100 border border-amber-200/90 cursor-pointer inline-flex items-center justify-center transition-colors min-h-[40px] shrink-0 active:scale-95"
-            title="العودة إلى اليوم"
+            className="px-2.5 py-1 rounded-xl text-xs font-extrabold text-teal-900 bg-teal-50/90 hover:bg-teal-100 border border-teal-200/90 cursor-pointer inline-flex items-center justify-center transition-colors min-h-[40px] shrink-0 active:scale-95"
+            title="العودة إلى اليوم الحالي"
           >
-            <span>اليوم</span>
+            <span>اليوم الحالي</span>
           </button>
         )}
       </div>
@@ -302,7 +261,7 @@ export const DateNavigator: React.FC<DateNavigatorProps> = ({
         <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4 animate-fade-in">
           <div className="absolute inset-0" onClick={() => setIsBottomSheetOpen(false)} />
 
-          <div className="bg-white w-full max-w-md rounded-t-3xl sm:rounded-3xl p-5 shadow-2xl space-y-4 text-right relative z-10 animate-slide-up max-h-[90vh] overflow-y-auto border border-slate-200">
+          <div className="bg-white w-full max-w-md rounded-t-3xl sm:rounded-3xl p-5 shadow-2xl space-y-4 text-right relative z-10 animate-slide-up max-h-[90vh] overflow-y-auto no-scrollbar border border-slate-200">
             <div className="w-12 h-1.5 bg-slate-200 rounded-full mx-auto sm:hidden mb-1" />
 
             {/* Header with Month Nav */}

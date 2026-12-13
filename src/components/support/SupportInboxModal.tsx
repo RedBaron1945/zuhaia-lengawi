@@ -9,6 +9,7 @@ import {
 } from '../../types';
 import { repository, subscribeToDataChanges } from '../../services/storageService';
 import { formatHijriDateTime } from '../../utils/dateUtils';
+import { formatOfficialActorName } from '../../utils/pointUtils';
 import { useToast } from '../../context/ToastContext';
 import {
   Inbox,
@@ -520,7 +521,7 @@ export const SupportInboxModal: React.FC<SupportInboxModalProps> = ({
                         <div className="flex items-center justify-between gap-2 flex-wrap">
                           <span className="text-[11px] text-slate-500 font-semibold flex items-center gap-1">
                             <CheckCheck className="w-3.5 h-3.5 text-emerald-600" />
-                            <span>تمت القراءة · المرسل: {msg.senderName}</span>
+                            <span>تمت القراءة · المرسل: {formatOfficialActorName(msg.senderName)}</span>
                           </span>
 
                           <button

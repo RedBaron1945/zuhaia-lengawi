@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect, useCallback } from 'react';
+import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
 import { Student, Circle, getStudentIdFieldLabel } from '../../types';
 import { repository } from '../../services/storageService';
 import { useToast } from '../../context/ToastContext';
@@ -14,47 +14,130 @@ import {
   Eye,
   GraduationCap,
   Users as UsersIcon,
-  Trophy,
   ChevronDown,
-  AlertTriangle,
   AlertCircle,
   RotateCcw,
-  ArrowUpDown,
   ArrowUp,
   ArrowDown,
   CalendarDays,
+  SlidersHorizontal,
+  Info,
+  SearchX,
 } from 'lucide-react';
 import { StudentPointsLogModal } from '../common/StudentPointsLogModal';
-import { calculateAge } from '../../utils/dateUtils';
-import { hasMissingStudentData } from '../../utils/studentDataUtils';
+import { calculateAge, formatISODate } from '../../utils/dateUtils';
 import {
-  ATTENDANCE_THRESHOLDS,
-  getAttendanceStatusMeta,
+  hasMissingStudentData,
+  getMissingStudentDataTooltip,
+} from '../../utils/studentDataUtils';
+import {
+  AttendanceSettings,
+  AttendanceStatusTier,
+  buildAttendanceRecordIndex,
+  computeUnifiedStudentAttendance,
+  getAttendanceSettings,
+  getAttendanceStatusMetaByTier,
+  getAttendanceTierSummaryText,
+  subscribeToAttendanceSettings,
+  UnifiedStudentAttendance,
 } from '../../utils/attendanceThresholds';
+import {
+  getPeriodBounds,
+  RankingPresetFilter,
+  StatsPeriod,
+} from '../../utils/supervisorReportExport';
 
 interface NeedsAttentionListProps {
   students: Student[];
+  dataVersion?: number;
+  presetFilter?: RankingPresetFilter;
 }
 
 type SortBy = 'points' | 'attendance' | 'absences' | 'name' | 'circle';
 type SortDir = 'desc' | 'asc';
 
+interface AdvancedFilterState {
+  recentDropout: boolean;
+  recentDropoutMin: number;
+  frequentAbsence: boolean;
+  frequentAbsenceMin: number;
+  consecutiveAbsence: boolean;
+  absentThisWeek: boolean;
+  incompleteOnly: boolean;
+  period: StatsPeriod;
+  sortBy: SortBy;
+  sortDir: SortDir;
+}
+
 const PAGE_SIZE = 25;
 
 const VALID_SORTS: SortBy[] = ['points', 'attendance', 'absences', 'name', 'circle'];
+const VALID_PERIODS: StatsPeriod[] = ['week', 'month', 'all'];
+const VALID_TIERS: AttendanceStatusTier[] = [
+  'regular',
+  'follow_up',
+  'needs_intervention',
+  'new',
+];
+
 const isAlphaSort = (field: SortBy) => field === 'name' || field === 'circle';
 
-export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({ students }) => {
-  const circles = repository.getCircles();
-  const teachers = repository.getTeachers();
-  const validCircleIds = useMemo(() => new Set(repository.getCircles().map((c) => c.id)), []);
+const SORT_LABELS: Record<SortBy, string> = {
+  points: 'النقاط',
+  attendance: 'نسبة الحضور',
+  absences: 'الغياب',
+  name: 'الاسم',
+  circle: 'الحلقة',
+};
+
+const PERIOD_LABELS: Record<StatsPeriod, string> = {
+  week: 'أسبوع',
+  month: 'شهر',
+  all: 'الكل',
+};
+
+const TIER_FILTER_LABELS: Record<AttendanceStatusTier, string> = {
+  regular: 'منتظمون',
+  follow_up: 'متابعة',
+  needs_intervention: 'تدخل',
+  new: 'جدد',
+};
+
+export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({
+  students,
+  dataVersion = 0,
+  presetFilter,
+}) => {
+  const [settings, setSettings] = useState<AttendanceSettings>(() =>
+    getAttendanceSettings()
+  );
+
+  useEffect(() => {
+    return subscribeToAttendanceSettings(() => {
+      setSettings(getAttendanceSettings());
+    });
+  }, []);
+
+  const circles = useMemo(() => repository.getCircles(), [dataVersion]);
+  const teachers = useMemo(() => repository.getTeachers(), [dataVersion]);
+  const evaluations = useMemo(
+    () => repository.getEvaluationsHistory(),
+    [dataVersion]
+  );
+  const attendanceRecords = useMemo(
+    () => repository.getAttendanceHistory(),
+    [dataVersion]
+  );
+  const validCircleIds = useMemo(() => new Set(circles.map((c) => c.id)), [circles]);
 
   const getCircleTeacherName = useCallback(
     (circle?: Circle): string => {
       if (!circle) return '';
       if (circle.teacherName?.trim()) return circle.teacherName.trim();
       const matchedTeacher = teachers.find(
-        (t) => t.id === circle.teacherId || (Array.isArray(t.circleIds) && t.circleIds.includes(circle.id))
+        (t) =>
+          t.id === circle.teacherId ||
+          (Array.isArray(t.circleIds) && t.circleIds.includes(circle.id))
       );
       return matchedTeacher?.name?.trim() || '';
     },
@@ -72,46 +155,116 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({ students
     return map;
   }, [circles, getCircleTeacherName]);
 
-  // Read initial filters/sort from URL query string
-  const readInitialState = () => {
-    if (typeof window === 'undefined') {
-      return {
-        search: '',
-        circleFilter: 'all',
-        dataFilter: 'all' as 'all' | 'incomplete' | 'complete',
+  const readInitialState = useCallback(() => {
+    const curSettings = getAttendanceSettings();
+    const defaults = {
+      search: '',
+      circleFilter: 'all',
+      selectedTiers: [] as AttendanceStatusTier[],
+      advanced: {
+        recentDropout: false,
+        recentDropoutMin: curSettings.recentDropoutSessions,
+        frequentAbsence: false,
+        frequentAbsenceMin: curSettings.frequentAbsenceThreshold,
+        consecutiveAbsence: false,
+        absentThisWeek: false,
+        incompleteOnly: false,
+        period: 'all' as StatsPeriod,
         sortBy: 'points' as SortBy,
         sortDir: 'desc' as SortDir,
-      };
-    }
+      } satisfies AdvancedFilterState,
+    };
+
+    if (typeof window === 'undefined') return defaults;
+
     const params = new URLSearchParams(window.location.search);
     const q = params.get('q') || '';
     const rawCircle = params.get('circle') || 'all';
-    const circleFilter = rawCircle !== 'all' && validCircleIds.has(rawCircle) ? rawCircle : 'all';
-    const rawData = params.get('data');
-    const dataFilter: 'all' | 'incomplete' | 'complete' =
-      rawData === 'incomplete' || rawData === 'complete' ? rawData : 'all';
+    const circleFilter =
+      rawCircle !== 'all' && validCircleIds.has(rawCircle) ? rawCircle : 'all';
+
+    const rawTiers = (params.get('tiers') || '')
+      .split(',')
+      .map((t) => t.trim())
+      .filter((t): t is AttendanceStatusTier =>
+        VALID_TIERS.includes(t as AttendanceStatusTier)
+      );
+    const selectedTiers = Array.from(new Set(rawTiers));
+
+    const recentDropout = params.get('dropout') === '1';
+    const parsedDropoutMin = Number(params.get('dropoutN'));
+    const recentDropoutMin =
+      Number.isFinite(parsedDropoutMin) && parsedDropoutMin >= 2 && parsedDropoutMin <= 15
+        ? Math.round(parsedDropoutMin)
+        : curSettings.recentDropoutSessions;
+
+    const frequentAbsence = params.get('freq') === '1';
+    const parsedFreqMin = Number(params.get('freqMin'));
+    const frequentAbsenceMin =
+      Number.isFinite(parsedFreqMin) && parsedFreqMin >= 1 && parsedFreqMin <= 30
+        ? Math.round(parsedFreqMin)
+        : curSettings.frequentAbsenceThreshold;
+
+    const consecutiveAbsence = params.get('consec') === '1';
+    const absentThisWeek = params.get('weekAbs') === '1';
+    const incompleteOnly = params.get('incomplete') === '1';
+
+    const rawPeriod = params.get('period') as StatsPeriod | null;
+    const period: StatsPeriod =
+      rawPeriod && VALID_PERIODS.includes(rawPeriod) ? rawPeriod : 'all';
+
     const rawSort = params.get('sort') as SortBy | null;
-    const sortBy: SortBy = rawSort && VALID_SORTS.includes(rawSort) ? rawSort : 'points';
+    const isWorstFirstDefault =
+      selectedTiers.length > 0 &&
+      selectedTiers.every((t) => t === 'follow_up' || t === 'needs_intervention');
+    const sortBy: SortBy =
+      rawSort && VALID_SORTS.includes(rawSort)
+        ? rawSort
+        : isWorstFirstDefault
+        ? 'attendance'
+        : 'points';
     const rawDir = params.get('dir');
-    const defaultDir: SortDir = isAlphaSort(sortBy) ? 'asc' : 'desc';
-    const sortDir: SortDir = rawDir === 'asc' || rawDir === 'desc' ? rawDir : defaultDir;
+    const defaultDir: SortDir =
+      !rawSort && isWorstFirstDefault
+        ? 'asc'
+        : isAlphaSort(sortBy)
+        ? 'asc'
+        : 'desc';
+    const sortDir: SortDir =
+      rawDir === 'asc' || rawDir === 'desc' ? rawDir : defaultDir;
 
     return {
       search: q,
       circleFilter,
-      dataFilter,
-      sortBy,
-      sortDir,
+      selectedTiers,
+      advanced: {
+        recentDropout,
+        recentDropoutMin,
+        frequentAbsence,
+        frequentAbsenceMin,
+        consecutiveAbsence,
+        absentThisWeek,
+        incompleteOnly,
+        period,
+        sortBy,
+        sortDir,
+      },
     };
-  };
+  }, [validCircleIds]);
 
-  const initial = useMemo(readInitialState, [validCircleIds]);
+  const initial = useMemo(readInitialState, [readInitialState]);
 
   const [search, setSearch] = useState<string>(initial.search);
   const [circleFilter, setCircleFilter] = useState<string>(initial.circleFilter);
-  const [dataFilter, setDataFilter] = useState<'all' | 'incomplete' | 'complete'>(initial.dataFilter);
-  const [sortBy, setSortBy] = useState<SortBy>(initial.sortBy);
-  const [sortDir, setSortDir] = useState<SortDir>(initial.sortDir);
+  const [selectedTiers, setSelectedTiers] = useState<AttendanceStatusTier[]>(
+    initial.selectedTiers
+  );
+  const [advanced, setAdvanced] = useState<AdvancedFilterState>(initial.advanced);
+  const [draftAdvanced, setDraftAdvanced] = useState<AdvancedFilterState>(
+    initial.advanced
+  );
+  const [filterPanelOpen, setFilterPanelOpen] = useState(false);
+  const [showDropoutTip, setShowDropoutTip] = useState(false);
   const [visibleCount, setVisibleCount] = useState<number>(PAGE_SIZE);
 
   const [selectedStudent, setSelectedStudent] = useState<Student | null>(null);
@@ -119,11 +272,76 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({ students
   const [showNationalId, setShowNationalId] = useState(false);
   const [editingNote, setEditingNote] = useState('');
   const [showClearConfirm, setShowClearConfirm] = useState(false);
+  const filterPopoverRef = useRef<HTMLDivElement>(null);
   const { showToast } = useToast();
 
-  const activeStudents = useMemo(() => students.filter((s) => s.active), [students]);
+  // Keep default thresholds synced when supervisor saves new defaults in Settings (unless user actively enabled custom filter)
+  useEffect(() => {
+    setAdvanced((prev) => ({
+      ...prev,
+      recentDropoutMin: prev.recentDropout
+        ? prev.recentDropoutMin
+        : settings.recentDropoutSessions,
+      frequentAbsenceMin: prev.frequentAbsence
+        ? prev.frequentAbsenceMin
+        : settings.frequentAbsenceThreshold,
+    }));
+  }, [settings.recentDropoutSessions, settings.frequentAbsenceThreshold]);
 
-  // Sync filters & sort to URL without disturbing unrelated params
+  // Apply preset filter navigated from Statistics tab (requirement 10)
+  useEffect(() => {
+    if (!presetFilter) return;
+    const nextTiers = presetFilter.tiers ? [...presetFilter.tiers] : [];
+    const worstFirst =
+      nextTiers.length > 0 &&
+      nextTiers.every((t) => t === 'follow_up' || t === 'needs_intervention');
+    setSearch('');
+    setCircleFilter(
+      presetFilter.circleId &&
+        (presetFilter.circleId === 'all' || validCircleIds.has(presetFilter.circleId))
+        ? presetFilter.circleId
+        : 'all'
+    );
+    setSelectedTiers(nextTiers);
+    setAdvanced((prev) => ({
+      ...prev,
+      recentDropout: false,
+      frequentAbsence: false,
+      consecutiveAbsence: false,
+      absentThisWeek: false,
+      incompleteOnly: false,
+      period: presetFilter.period ?? prev.period,
+      sortBy: worstFirst ? 'attendance' : 'points',
+      sortDir: worstFirst ? 'asc' : 'desc',
+    }));
+  }, [presetFilter, validCircleIds]);
+
+  // Close desktop filter dropdown on outside click or Escape
+  useEffect(() => {
+    if (!filterPanelOpen) return;
+    const handleOutside = (e: MouseEvent) => {
+      // Only auto-close desktop popover (mobile uses full-screen backdrop click)
+      if (
+        typeof window !== 'undefined' &&
+        window.innerWidth >= 768 &&
+        filterPopoverRef.current &&
+        !filterPopoverRef.current.contains(e.target as Node)
+      ) {
+        setFilterPanelOpen(false);
+      }
+    };
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setFilterPanelOpen(false);
+    };
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('keydown', handleKey);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('keydown', handleKey);
+    };
+  }, [filterPanelOpen]);
+
+  // Sync filters & sort to URL (requirement 9)
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const params = new URLSearchParams(window.location.search);
@@ -134,21 +352,53 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({ students
     if (circleFilter !== 'all') params.set('circle', circleFilter);
     else params.delete('circle');
 
-    if (dataFilter !== 'all') params.set('data', dataFilter);
-    else params.delete('data');
+    if (selectedTiers.length > 0) params.set('tiers', selectedTiers.join(','));
+    else params.delete('tiers');
 
-    if (sortBy !== 'points') params.set('sort', sortBy);
+    if (advanced.recentDropout) {
+      params.set('dropout', '1');
+      if (advanced.recentDropoutMin !== settings.recentDropoutSessions) {
+        params.set('dropoutN', String(advanced.recentDropoutMin));
+      } else {
+        params.delete('dropoutN');
+      }
+    } else {
+      params.delete('dropout');
+      params.delete('dropoutN');
+    }
+
+    if (advanced.frequentAbsence) {
+      params.set('freq', '1');
+      params.set('freqMin', String(advanced.frequentAbsenceMin));
+    } else {
+      params.delete('freq');
+      params.delete('freqMin');
+    }
+
+    if (advanced.consecutiveAbsence) params.set('consec', '1');
+    else params.delete('consec');
+
+    if (advanced.absentThisWeek) params.set('weekAbs', '1');
+    else params.delete('weekAbs');
+
+    if (advanced.incompleteOnly) params.set('incomplete', '1');
+    else params.delete('incomplete');
+
+    if (advanced.period !== 'all') params.set('period', advanced.period);
+    else params.delete('period');
+
+    if (advanced.sortBy !== 'points') params.set('sort', advanced.sortBy);
     else params.delete('sort');
 
-    const defaultDir: SortDir = isAlphaSort(sortBy) ? 'asc' : 'desc';
-    if (sortDir !== defaultDir) params.set('dir', sortDir);
+    const defaultDir: SortDir = isAlphaSort(advanced.sortBy) ? 'asc' : 'desc';
+    if (advanced.sortDir !== defaultDir) params.set('dir', advanced.sortDir);
     else params.delete('dir');
 
-    // Clean up obsolete filter params if present in older links
-    params.delete('circles');
+    // Clean deprecated params
     params.delete('status');
+    params.delete('data');
+    params.delete('circles');
     params.delete('flagged');
-    params.delete('period');
 
     const nextSearch = params.toString();
     const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`;
@@ -156,89 +406,155 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({ students
     if (nextUrl !== currentUrl) {
       window.history.replaceState(null, '', nextUrl);
     }
-  }, [search, circleFilter, dataFilter, sortBy, sortDir]);
+  }, [search, circleFilter, selectedTiers, advanced, settings.recentDropoutSessions]);
 
   // Reset pagination whenever filters/sort change
   useEffect(() => {
     setVisibleCount(PAGE_SIZE);
-  }, [search, circleFilter, dataFilter, sortBy, sortDir]);
+  }, [search, circleFilter, selectedTiers, advanced]);
 
-  // Pre-calculate attendance stats for each active student
-  const studentStatsMap = useMemo(() => {
-    const map = new Map<string, ReturnType<typeof repository.getStudentAttendanceStats>>();
-    activeStudents.forEach((s) => {
-      map.set(s.id, repository.getStudentAttendanceStats(s.id));
-    });
-    return map;
-  }, [activeStudents]);
+  const activeStudents = useMemo(() => students.filter((s) => s.active), [students]);
 
-  const getStudentFlag = useCallback(
-    (student: Student) => {
-      const attStats =
-        studentStatsMap.get(student.id) || repository.getStudentAttendanceStats(student.id);
-
-      if (student.attentionReason) {
-        return {
-          isFlagged: true,
-          type: 'custom' as const,
-          label: student.attentionReason,
-          badge: 'ملاحظة خاصة',
-        };
-      }
-      if (student.consecutiveAbsences >= ATTENDANCE_THRESHOLDS.CONSECUTIVE_ABSENCES_ALERT) {
-        return {
-          isFlagged: true,
-          type: 'absent' as const,
-          label: `غياب متكرر (${student.consecutiveAbsences} أيام متتالية)`,
-          badge: 'كثرة غياب',
-        };
-      }
-      if (student.daysWithoutLog >= ATTENDANCE_THRESHOLDS.DAYS_WITHOUT_LOG_ALERT) {
-        return {
-          isFlagged: true,
-          type: 'inactive' as const,
-          label: `انقطاع عن التسميع منذ ${student.daysWithoutLog} أيام`,
-          badge: 'انقطاع تسميع',
-        };
-      }
-      if (attStats.hasRecords && attStats.attendanceRate < ATTENDANCE_THRESHOLDS.FOLLOW_UP_MIN) {
-        return {
-          isFlagged: true,
-          type: 'low_attendance' as const,
-          label: `انخفاض نسبة الحضور (${attStats.attendanceRate}%)`,
-          badge: 'يحتاج تدخلاً',
-        };
-      }
-      return {
-        isFlagged: false,
-        type: 'regular' as const,
-        label: 'منتظم وبحالة انضباط ممتازة',
-        badge: 'منتظم',
-      };
-    },
-    [studentStatsMap]
+  const periodBounds = useMemo(
+    () => getPeriodBounds(advanced.period),
+    [advanced.period]
   );
 
-  // Filter and sort students with directional toggle (desc / asc)
+  // Unified attendance calculation index (period-scoped + full-history for recent dropout & weekly absence)
+  const studentStatsMap = useMemo(() => {
+    const todayStr = formatISODate(new Date());
+    const fullHistoryIndex = buildAttendanceRecordIndex(
+      evaluations,
+      attendanceRecords,
+      undefined,
+      todayStr
+    );
+    const periodIndex =
+      advanced.period === 'all'
+        ? fullHistoryIndex
+        : buildAttendanceRecordIndex(
+            evaluations,
+            attendanceRecords,
+            periodBounds.minDate,
+            periodBounds.maxDate
+          );
+
+    const map = new Map<string, UnifiedStudentAttendance>();
+    activeStudents.forEach((s) => {
+      map.set(
+        s.id,
+        computeUnifiedStudentAttendance(s.id, periodIndex, {
+          settings,
+          todayStr,
+          fullHistoryIndex,
+        })
+      );
+    });
+    return map;
+  }, [activeStudents, evaluations, attendanceRecords, advanced.period, periodBounds, settings]);
+
+  // Helper to get guaranteed metrics for a student
+  const getStudentMetrics = useCallback(
+    (studentId: string): UnifiedStudentAttendance => {
+      const existing = studentStatsMap.get(studentId);
+      if (existing) return existing;
+      const emptyIdx = { byStudent: new Map() };
+      return computeUnifiedStudentAttendance(studentId, emptyIdx, { settings });
+    },
+    [studentStatsMap, settings]
+  );
+
+  // Non-overlapping status counts (respecting circle filter so counts strictly sum to total)
+  // منتظمون + متابعة + تدخل + جدد === الكل
+  const statusCounts = useMemo(() => {
+    let total = 0;
+    let regular = 0;
+    let followUp = 0;
+    let needsIntervention = 0;
+    let newCount = 0;
+
+    activeStudents.forEach((s) => {
+      if (circleFilter !== 'all' && s.circleId !== circleFilter) return;
+      total++;
+      const m = getStudentMetrics(s.id);
+      if (m.tier === 'regular') regular++;
+      else if (m.tier === 'follow_up') followUp++;
+      else if (m.tier === 'needs_intervention') needsIntervention++;
+      else newCount++;
+    });
+
+    return {
+      total,
+      regular,
+      followUp,
+      needsIntervention,
+      newCount,
+      needsAttentionHintCount: followUp + needsIntervention,
+    };
+  }, [activeStudents, circleFilter, getStudentMetrics]);
+
+  // Count of active filters inside «تصفية (N)»
+  const advancedFilterCount = useMemo(() => {
+    let count = 0;
+    if (advanced.recentDropout) count++;
+    if (advanced.frequentAbsence) count++;
+    if (advanced.consecutiveAbsence) count++;
+    if (advanced.absentThisWeek) count++;
+    if (advanced.incompleteOnly) count++;
+    if (advanced.period !== 'all') count++;
+    const defaultDir: SortDir = isAlphaSort(advanced.sortBy) ? 'asc' : 'desc';
+    if (advanced.sortBy !== 'points' || advanced.sortDir !== defaultDir) count++;
+    return count;
+  }, [advanced]);
+
+  // Filter and sort students
   const rankedStudents = useMemo(() => {
     const q = search.trim();
     const filtered = activeStudents.filter((s) => {
       if (circleFilter !== 'all' && s.circleId !== circleFilter) return false;
-      if (dataFilter === 'incomplete' && !hasMissingStudentData(s)) return false;
-      if (dataFilter === 'complete' && hasMissingStudentData(s)) return false;
       if (q && !s.name.includes(q)) return false;
+      if (advanced.incompleteOnly && !hasMissingStudentData(s)) return false;
+
+      const m = getStudentMetrics(s.id);
+
+      if (selectedTiers.length > 0 && !selectedTiers.includes(m.tier)) {
+        return false;
+      }
+
+      if (
+        advanced.recentDropout &&
+        m.trailingConsecutiveAbsences < advanced.recentDropoutMin
+      ) {
+        return false;
+      }
+
+      if (
+        advanced.frequentAbsence &&
+        m.absentDays < advanced.frequentAbsenceMin
+      ) {
+        return false;
+      }
+
+      if (advanced.consecutiveAbsence && m.trailingConsecutiveAbsences < 2) {
+        return false;
+      }
+
+      if (advanced.absentThisWeek && !m.absentThisWeek) {
+        return false;
+      }
+
       return true;
     });
 
-    const dirFactor = sortDir === 'desc' ? 1 : -1;
+    const dirFactor = advanced.sortDir === 'desc' ? 1 : -1;
 
     return [...filtered].sort((a, b) => {
-      if (sortBy === 'name') {
+      if (advanced.sortBy === 'name') {
         const cmp = a.name.localeCompare(b.name, 'ar');
-        return sortDir === 'asc' ? cmp : -cmp;
+        return advanced.sortDir === 'asc' ? cmp : -cmp;
       }
 
-      if (sortBy === 'circle') {
+      if (advanced.sortBy === 'circle') {
         const infoA = circleInfoMap.get(a.circleId);
         const infoB = circleInfoMap.get(b.circleId);
         const primaryA = infoA?.teacherName || infoA?.name || '';
@@ -248,141 +564,377 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({ students
         const cmp =
           primaryA.localeCompare(primaryB, 'ar') ||
           (infoA?.name || '').localeCompare(infoB?.name || '', 'ar');
-        const primaryCmp = sortDir === 'asc' ? cmp : -cmp;
+        const primaryCmp = advanced.sortDir === 'asc' ? cmp : -cmp;
         return primaryCmp !== 0 ? primaryCmp : a.name.localeCompare(b.name, 'ar');
       }
 
-      const statsA = studentStatsMap.get(a.id);
-      const statsB = studentStatsMap.get(b.id);
-      const presentA = statsA?.presentDays || 0;
-      const presentB = statsB?.presentDays || 0;
-      const absentA = statsA?.absentDays || 0;
-      const absentB = statsB?.absentDays || 0;
-      const rateA = statsA?.hasRecords ? statsA.attendanceRate : 0;
-      const rateB = statsB?.hasRecords ? statsB.attendanceRate : 0;
+      const statsA = getStudentMetrics(a.id);
+      const statsB = getStudentMetrics(b.id);
+      const rateA = statsA.hasRecords ? statsA.attendanceRate : -1;
+      const rateB = statsB.hasRecords ? statsB.attendanceRate : -1;
 
-      if (sortBy === 'points') {
+      if (advanced.sortBy === 'points') {
         if (b.currentPoints !== a.currentPoints) {
           return (b.currentPoints - a.currentPoints) * dirFactor;
         }
+        // Secondary attendance criterion for ties
         if (rateB !== rateA) return rateB - rateA;
-        if (presentB !== presentA) return presentB - presentA;
+        if (statsB.effectivePresent !== statsA.effectivePresent) {
+          return statsB.effectivePresent - statsA.effectivePresent;
+        }
         return a.name.localeCompare(b.name, 'ar');
       }
 
-      if (sortBy === 'attendance') {
-        if (presentB !== presentA) {
-          return (presentB - presentA) * dirFactor;
+      if (advanced.sortBy === 'attendance') {
+        // Unrecorded students always stay at the bottom
+        if (statsA.hasRecords !== statsB.hasRecords) {
+          return statsA.hasRecords ? -1 : 1;
         }
-        if (rateB !== rateA) return rateB - rateA;
-        if (b.currentPoints !== a.currentPoints) return b.currentPoints - a.currentPoints;
+        if (rateB !== rateA) {
+          return (rateB - rateA) * dirFactor;
+        }
+        if (advanced.sortDir === 'asc') {
+          // Worst-first tie-breakers: more absences first, then fewer points
+          if (statsB.absentDays !== statsA.absentDays) {
+            return statsB.absentDays - statsA.absentDays;
+          }
+          if (a.currentPoints !== b.currentPoints) {
+            return a.currentPoints - b.currentPoints;
+          }
+          return a.name.localeCompare(b.name, 'ar');
+        }
+        if (statsB.countedSessions !== statsA.countedSessions) {
+          return statsB.countedSessions - statsA.countedSessions;
+        }
+        if (b.currentPoints !== a.currentPoints) {
+          return b.currentPoints - a.currentPoints;
+        }
         return a.name.localeCompare(b.name, 'ar');
       }
 
       // absences
-      if (absentB !== absentA) {
-        return (absentB - absentA) * dirFactor;
+      if (statsB.absentDays !== statsA.absentDays) {
+        return (statsB.absentDays - statsA.absentDays) * dirFactor;
       }
       if (rateA !== rateB) return rateA - rateB;
-      if (a.currentPoints !== b.currentPoints) return a.currentPoints - b.currentPoints;
+      if (a.currentPoints !== b.currentPoints) {
+        return a.currentPoints - b.currentPoints;
+      }
       return a.name.localeCompare(b.name, 'ar');
     });
-  }, [activeStudents, circleFilter, dataFilter, search, sortBy, sortDir, studentStatsMap, circleInfoMap]);
+  }, [
+    activeStudents,
+    circleFilter,
+    search,
+    selectedTiers,
+    advanced,
+    getStudentMetrics,
+    circleInfoMap,
+  ]);
 
-  // Podium Logic:
-  // Shown only for descending merit sorts (points / attendance) when not searching/filtering data and data is strong & non-tied.
+  // Competition rank calculation with shared tie indicator (e.g. "4=")
+  const rankDisplayList = useMemo(() => {
+    const getMetric = (s: Student): number | null => {
+      if (advanced.sortBy === 'points') return s.currentPoints;
+      const st = getStudentMetrics(s.id);
+      if (advanced.sortBy === 'attendance') {
+        return st.hasRecords ? st.attendanceRate : null;
+      }
+      if (advanced.sortBy === 'absences') return st.absentDays;
+      return null;
+    };
+
+    const metrics = rankedStudents.map(getMetric);
+    const ranks: number[] = [];
+
+    for (let i = 0; i < rankedStudents.length; i++) {
+      if (i === 0 || metrics[i] === null || metrics[i] !== metrics[i - 1]) {
+        ranks.push(i + 1);
+      } else {
+        ranks.push(ranks[i - 1]);
+      }
+    }
+
+    return rankedStudents.map((_, i) => {
+      const m = metrics[i];
+      const isTied =
+        m !== null &&
+        ((i > 0 && metrics[i - 1] === m) ||
+          (i < rankedStudents.length - 1 && metrics[i + 1] === m));
+      return {
+        rank: ranks[i],
+        isTied,
+        label: isTied ? `${ranks[i]}=` : `${ranks[i]}`,
+      };
+    });
+  }, [rankedStudents, advanced.sortBy, getStudentMetrics]);
+
+  const hasAnyActiveFilter =
+    search.trim().length > 0 ||
+    circleFilter !== 'all' ||
+    selectedTiers.length > 0 ||
+    advancedFilterCount > 0;
+
+  // Compact 3-Card Podium Logic (shown only on default merit view without narrowing filters)
   const podiumAnalysis = useMemo(() => {
-    const isMeritSort = sortDir === 'desc' && (sortBy === 'points' || sortBy === 'attendance');
-    if (search.trim() || dataFilter !== 'all' || !isMeritSort || rankedStudents.length < 3) {
-      return { showPodium: false, entries: [] as { student: Student; isTied: boolean }[] };
+    const isMeritSort =
+      advanced.sortDir === 'desc' &&
+      (advanced.sortBy === 'points' || advanced.sortBy === 'attendance');
+    const hasNarrowingFilter =
+      search.trim().length > 0 ||
+      selectedTiers.length > 0 ||
+      advanced.recentDropout ||
+      advanced.frequentAbsence ||
+      advanced.consecutiveAbsence ||
+      advanced.absentThisWeek ||
+      advanced.incompleteOnly;
+
+    if (hasNarrowingFilter || !isMeritSort || rankedStudents.length < 3) {
+      return {
+        showPodium: false,
+        entries: [] as { student: Student; rankLabel: string }[],
+      };
     }
 
     const top3 = rankedStudents.slice(0, 3);
-    const tuples = top3.map((s) => {
-      const st = studentStatsMap.get(s.id) || repository.getStudentAttendanceStats(s.id);
-      if (sortBy === 'points') {
-        return {
-          primary: s.currentPoints,
-          secondary: st.hasRecords ? st.attendanceRate : 0,
-          tertiary: st.presentDays,
-          hasData: s.currentPoints > 0,
-        };
-      }
-      return {
-        primary: st.presentDays,
-        secondary: st.hasRecords ? st.attendanceRate : 0,
-        tertiary: s.currentPoints,
-        hasData: st.hasRecords && st.presentDays > 0,
-      };
+    const hasStrength = top3.every((s) => {
+      if (advanced.sortBy === 'points') return s.currentPoints > 0;
+      const st = getStudentMetrics(s.id);
+      return st.hasRecords && st.effectivePresent > 0;
     });
 
-    if (tuples.some((t) => !t.hasData)) {
+    if (!hasStrength) {
       return { showPodium: false, entries: [] };
     }
 
-    const allThreeCompletelyTied =
-      tuples[0].primary === tuples[1].primary &&
-      tuples[1].primary === tuples[2].primary &&
-      tuples[0].secondary === tuples[1].secondary &&
-      tuples[1].secondary === tuples[2].secondary &&
-      tuples[0].tertiary === tuples[1].tertiary &&
-      tuples[1].tertiary === tuples[2].tertiary;
-
-    if (allThreeCompletelyTied) {
-      return { showPodium: false, entries: [] };
-    }
-
-    const entries = top3.map((student, idx) => {
-      const p = tuples[idx].primary;
-      const primaryTieCount = tuples.filter((t) => t.primary === p).length;
-      return {
-        student,
-        isTied: primaryTieCount > 1,
-      };
-    });
+    const entries = top3.map((student, idx) => ({
+      student,
+      rankLabel: rankDisplayList[idx]?.label || String(idx + 1),
+    }));
 
     return { showPodium: true, entries };
-  }, [search, dataFilter, sortBy, sortDir, rankedStudents, studentStatsMap]);
+  }, [
+    search,
+    selectedTiers,
+    advanced,
+    rankedStudents,
+    getStudentMetrics,
+    rankDisplayList,
+  ]);
 
   const showPodium = podiumAnalysis.showPodium;
+  const listOffset = showPodium ? 3 : 0;
   const listStudents = showPodium ? rankedStudents.slice(3) : rankedStudents;
   const paginatedStudents = listStudents.slice(0, visibleCount);
-  const rankOffset = showPodium ? 4 : 1;
 
-  const getPodiumMetricLabel = (s: Student) => {
-    const stats = studentStatsMap.get(s.id) || repository.getStudentAttendanceStats(s.id);
-    if (sortBy === 'attendance') {
-      return `${stats.presentDays} يوم حضور · ${s.currentPoints} ن`;
-    }
-    return `${s.currentPoints} نقطة · حضور ${stats.presentDays}`;
-  };
-
-  const hasAnyActiveFilter = search.trim().length > 0 || circleFilter !== 'all' || dataFilter !== 'all';
+  const resetAdvancedDefaults = useCallback(
+    (): AdvancedFilterState => ({
+      recentDropout: false,
+      recentDropoutMin: settings.recentDropoutSessions,
+      frequentAbsence: false,
+      frequentAbsenceMin: settings.frequentAbsenceThreshold,
+      consecutiveAbsence: false,
+      absentThisWeek: false,
+      incompleteOnly: false,
+      period: 'all',
+      sortBy: 'points',
+      sortDir: 'desc',
+    }),
+    [settings.recentDropoutSessions, settings.frequentAbsenceThreshold]
+  );
 
   const clearAllFilters = () => {
+    const clean = resetAdvancedDefaults();
     setSearch('');
     setCircleFilter('all');
-    setDataFilter('all');
+    setSelectedTiers([]);
+    setAdvanced(clean);
+    setDraftAdvanced(clean);
+    setFilterPanelOpen(false);
+  };
+
+  const handleOpenFilterPanel = () => {
+    setDraftAdvanced(advanced);
+    setShowDropoutTip(false);
+    setFilterPanelOpen((prev) => !prev);
+  };
+
+  const handleApplyDraftFilters = () => {
+    setAdvanced(draftAdvanced);
+    setFilterPanelOpen(false);
+  };
+
+  const handleClearDraftAndApply = () => {
+    clearAllFilters();
   };
 
   const handleSortColumn = (field: SortBy) => {
-    if (sortBy === field) {
-      setSortDir((prev) => (prev === 'desc' ? 'asc' : 'desc'));
+    setAdvanced((prev) => {
+      if (prev.sortBy === field) {
+        return {
+          ...prev,
+          sortDir: prev.sortDir === 'desc' ? 'asc' : 'desc',
+        };
+      }
+      return {
+        ...prev,
+        sortBy: field,
+        sortDir: isAlphaSort(field) ? 'asc' : 'desc',
+      };
+    });
+  };
+
+  // Non-overlapping status selection handlers (start from worst attendance on متابعة / تدخل)
+  const applyTierSelection = useCallback((nextTiers: AttendanceStatusTier[]) => {
+    setSelectedTiers(nextTiers);
+    const worstFirst =
+      nextTiers.length > 0 &&
+      nextTiers.every((t) => t === 'follow_up' || t === 'needs_intervention');
+    setAdvanced((prev) => {
+      if (worstFirst) {
+        return { ...prev, sortBy: 'attendance', sortDir: 'asc' };
+      }
+      if (prev.sortBy === 'attendance' && prev.sortDir === 'asc') {
+        return { ...prev, sortBy: 'points', sortDir: 'desc' };
+      }
+      return prev;
+    });
+  }, []);
+
+  const handleSelectSingleTier = (tier: AttendanceStatusTier) => {
+    const nextTiers: AttendanceStatusTier[] =
+      selectedTiers.length === 1 && selectedTiers[0] === tier ? [] : [tier];
+    applyTierSelection(nextTiers);
+  };
+
+  const isFollowUpMultiSelected =
+    selectedTiers.length === 2 &&
+    selectedTiers.includes('follow_up') &&
+    selectedTiers.includes('needs_intervention');
+
+  const handleToggleFollowUpMultiSelect = () => {
+    if (isFollowUpMultiSelected) {
+      applyTierSelection([]);
     } else {
-      setSortBy(field);
-      setSortDir(isAlphaSort(field) ? 'asc' : 'desc');
+      applyTierSelection(['follow_up', 'needs_intervention']);
     }
   };
 
-  const renderSortIcon = (field: SortBy) => {
-    if (sortBy !== field) {
-      return <ArrowUpDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />;
-    }
-    return sortDir === 'asc' ? (
+  // Requirement 8 (from prior spec): Sort arrow rendered ONLY on the active column
+  const renderActiveSortIcon = (field: SortBy) => {
+    if (advanced.sortBy !== field) return null;
+    return advanced.sortDir === 'asc' ? (
       <ArrowUp className="w-3.5 h-3.5 text-teal-700 shrink-0" />
     ) : (
       <ArrowDown className="w-3.5 h-3.5 text-teal-700 shrink-0" />
     );
+  };
+
+  // Active removable filter chips (requirement 9)
+  const activeFilterChips = useMemo(() => {
+    const chips: Array<{ id: string; label: string; onRemove: () => void }> = [];
+
+    if (search.trim()) {
+      chips.push({
+        id: 'search',
+        label: `بحث: ${search.trim()}`,
+        onRemove: () => setSearch(''),
+      });
+    }
+
+    if (circleFilter !== 'all') {
+      const cInfo = circleInfoMap.get(circleFilter);
+      chips.push({
+        id: 'circle',
+        label: `الحلقة: ${cInfo?.name || 'محددة'}`,
+        onRemove: () => setCircleFilter('all'),
+      });
+    }
+
+    selectedTiers.forEach((tier) => {
+      chips.push({
+        id: `tier-${tier}`,
+        label: `الحالة: ${TIER_FILTER_LABELS[tier]}`,
+        onRemove: () =>
+          applyTierSelection(selectedTiers.filter((t) => t !== tier)),
+      });
+    });
+
+    if (advanced.recentDropout) {
+      chips.push({
+        id: 'dropout',
+        label: `منقطع مؤخراً (آخر ${advanced.recentDropoutMin} جلسات)`,
+        onRemove: () =>
+          setAdvanced((prev) => ({ ...prev, recentDropout: false })),
+      });
+    }
+
+    if (advanced.frequentAbsence) {
+      chips.push({
+        id: 'frequent',
+        label: `غياب متكرر (≥ ${advanced.frequentAbsenceMin})`,
+        onRemove: () =>
+          setAdvanced((prev) => ({ ...prev, frequentAbsence: false })),
+      });
+    }
+
+    if (advanced.consecutiveAbsence) {
+      chips.push({
+        id: 'consecutive',
+        label: 'غياب متتالٍ (≥ 2)',
+        onRemove: () =>
+          setAdvanced((prev) => ({ ...prev, consecutiveAbsence: false })),
+      });
+    }
+
+    if (advanced.absentThisWeek) {
+      chips.push({
+        id: 'weekAbs',
+        label: 'غاب هذا الأسبوع',
+        onRemove: () =>
+          setAdvanced((prev) => ({ ...prev, absentThisWeek: false })),
+      });
+    }
+
+    if (advanced.incompleteOnly) {
+      chips.push({
+        id: 'incomplete',
+        label: 'بيانات ناقصة فقط',
+        onRemove: () =>
+          setAdvanced((prev) => ({ ...prev, incompleteOnly: false })),
+      });
+    }
+
+    if (advanced.period !== 'all') {
+      chips.push({
+        id: 'period',
+        label: `الفترة: ${PERIOD_LABELS[advanced.period]}`,
+        onRemove: () => setAdvanced((prev) => ({ ...prev, period: 'all' })),
+      });
+    }
+
+    const defaultDir: SortDir = isAlphaSort(advanced.sortBy) ? 'asc' : 'desc';
+    if (advanced.sortBy !== 'points' || advanced.sortDir !== defaultDir) {
+      chips.push({
+        id: 'sort',
+        label: `الترتيب: ${SORT_LABELS[advanced.sortBy]} (${
+          advanced.sortDir === 'desc' ? 'تنازلي' : 'تصاعدي'
+        })`,
+        onRemove: () =>
+          setAdvanced((prev) => ({
+            ...prev,
+            sortBy: 'points',
+            sortDir: 'desc',
+          })),
+      });
+    }
+
+    return chips;
+  }, [search, circleFilter, circleInfoMap, selectedTiers, advanced, applyTierSelection]);
+
+  const handleShowMissingHint = (e: React.MouseEvent, student: Student) => {
+    e.stopPropagation();
+    showToast(getMissingStudentDataTooltip(student), 'info');
   };
 
   const handleOpenStudentModal = (student: Student) => {
@@ -404,7 +956,7 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({ students
       targetType: 'student',
       targetId: selectedStudent.id,
     });
-    showToast('تم إظهار الهوية وتسجيل إجراء المعاينة في سجل التدقيق ✓', 'info');
+    showToast('تم إظهار الهوية وتسجيل إجراء المعاينة في سجل التدقيق', 'info');
   };
 
   const handleSaveNote = () => {
@@ -421,7 +973,7 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({ students
     });
 
     if (res.success) {
-      showToast('تم حفظ ملاحظات الطالب بنجاح ✓', 'success');
+      showToast('تم حفظ ملاحظات الطالب بنجاح', 'success');
       setSelectedStudent(updated);
     } else {
       showToast(res.message, 'error');
@@ -444,7 +996,7 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({ students
     });
 
     if (res.success) {
-      showToast('تمت إزالة حالة المتابعة وتحديث السجل بنجاح ✓', 'info');
+      showToast('تمت إزالة الملاحظة وتحديث السجل بنجاح', 'info');
       setEditingNote('');
       setShowClearConfirm(false);
       setSelectedStudent(updated);
@@ -459,33 +1011,345 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({ students
     return base.slice(0, prefixLen) + '****' + base.slice(-2);
   };
 
-  const selectedCircle = circles.find((c) => c.id === circleFilter);
-  const selectedCircleTeacher = getCircleTeacherName(selectedCircle);
-  const selectedCircleLabel = selectedCircle
-    ? selectedCircleTeacher
-      ? `${selectedCircleTeacher} · ${selectedCircle.name}`
-      : selectedCircle.name
-    : '';
+  // Shared Filter Panel Body (used inside Mobile Bottom Sheet & Desktop Dropdown Panel)
+  const renderFilterPanelBody = () => (
+    <div className="space-y-4 text-right">
+      {/* 1. Absence Filters */}
+      <div className="space-y-2">
+        <h4 className="text-[11px] font-black text-slate-500">الغياب والانقطاع</h4>
+
+        {/* منقطع مؤخراً */}
+        <div className="rounded-xl border border-slate-200/90 bg-slate-50/70 p-2.5 space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <label className="flex items-center gap-2 cursor-pointer flex-1 min-w-0">
+              <input
+                type="checkbox"
+                checked={draftAdvanced.recentDropout}
+                onChange={(e) =>
+                  setDraftAdvanced((prev) => ({
+                    ...prev,
+                    recentDropout: e.target.checked,
+                  }))
+                }
+                className="w-4 h-4 rounded accent-teal-700 cursor-pointer shrink-0"
+              />
+              <span className="text-xs font-extrabold text-slate-800 truncate">
+                منقطع مؤخراً
+              </span>
+            </label>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => setShowDropoutTip((v) => !v)}
+                className="p-1 rounded-lg text-slate-400 hover:text-teal-700 hover:bg-white cursor-pointer"
+                title={`الطالب الذي غاب آخر ${draftAdvanced.recentDropoutMin} جلسات متتالية بغض النظر عن نسبته الكلية`}
+                aria-label="تعريف منقطع مؤخراً"
+              >
+                <Info className="w-3.5 h-3.5" />
+              </button>
+              <div className="flex items-center gap-1 text-[11px] font-bold text-slate-600">
+                <span>آخر</span>
+                <input
+                  type="number"
+                  min={2}
+                  max={15}
+                  value={draftAdvanced.recentDropoutMin}
+                  onChange={(e) =>
+                    setDraftAdvanced((prev) => ({
+                      ...prev,
+                      recentDropout: true,
+                      recentDropoutMin: Math.max(
+                        2,
+                        Math.min(15, Number(e.target.value) || 2)
+                      ),
+                    }))
+                  }
+                  aria-label="عدد الجلسات المتتالية للانقطاع"
+                  className="w-12 h-7 text-center rounded-lg border border-slate-200 bg-white text-xs font-black tabular-nums focus:border-teal-600 focus:outline-hidden"
+                />
+                <span>جلسات</span>
+              </div>
+            </div>
+          </div>
+
+          {showDropoutTip && (
+            <p className="text-[11px] text-slate-600 bg-white border border-slate-200/80 rounded-lg px-2.5 py-1.5 leading-relaxed">
+              الطالب الذي غاب آخر {draftAdvanced.recentDropoutMin} جلسات مرصودة متتالية بغض النظر عن نسبة حضوره الكلية.
+            </p>
+          )}
+        </div>
+
+        {/* غياب متكرر (≥ N مرات، قابل للتعديل) */}
+        <div className="rounded-xl border border-slate-200/90 bg-slate-50/70 p-2.5 flex items-center justify-between gap-2">
+          <label className="flex items-center gap-2 cursor-pointer flex-1 min-w-0">
+            <input
+              type="checkbox"
+              checked={draftAdvanced.frequentAbsence}
+              onChange={(e) =>
+                setDraftAdvanced((prev) => ({
+                  ...prev,
+                  frequentAbsence: e.target.checked,
+                }))
+              }
+              className="w-4 h-4 rounded accent-teal-700 cursor-pointer shrink-0"
+            />
+            <span className="text-xs font-extrabold text-slate-800 truncate">
+              غياب متكرر
+            </span>
+          </label>
+          <div className="flex items-center gap-1 text-[11px] font-bold text-slate-600 shrink-0">
+            <span>≥</span>
+            <input
+              type="number"
+              min={1}
+              max={30}
+              value={draftAdvanced.frequentAbsenceMin}
+              onChange={(e) =>
+                setDraftAdvanced((prev) => ({
+                  ...prev,
+                  frequentAbsence: true,
+                  frequentAbsenceMin: Math.max(
+                    1,
+                    Math.min(30, Number(e.target.value) || 1)
+                  ),
+                }))
+              }
+              aria-label="الحد الأدنى لمرات الغياب"
+              className="w-12 h-7 text-center rounded-lg border border-slate-200 bg-white text-xs font-black tabular-nums focus:border-teal-600 focus:outline-hidden"
+            />
+            <span>مرات</span>
+          </div>
+        </div>
+
+        {/* غياب متتالٍ + غاب هذا الأسبوع */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+          <label className="rounded-xl border border-slate-200/90 bg-slate-50/70 p-2.5 flex items-center gap-2 cursor-pointer hover:bg-slate-100/70 transition-colors">
+            <input
+              type="checkbox"
+              checked={draftAdvanced.consecutiveAbsence}
+              onChange={(e) =>
+                setDraftAdvanced((prev) => ({
+                  ...prev,
+                  consecutiveAbsence: e.target.checked,
+                }))
+              }
+              className="w-4 h-4 rounded accent-teal-700 cursor-pointer shrink-0"
+            />
+            <span className="text-xs font-bold text-slate-800 leading-snug">
+              غياب متتالٍ (آخر جلستين فأكثر)
+            </span>
+          </label>
+
+          <label className="rounded-xl border border-slate-200/90 bg-slate-50/70 p-2.5 flex items-center gap-2 cursor-pointer hover:bg-slate-100/70 transition-colors">
+            <input
+              type="checkbox"
+              checked={draftAdvanced.absentThisWeek}
+              onChange={(e) =>
+                setDraftAdvanced((prev) => ({
+                  ...prev,
+                  absentThisWeek: e.target.checked,
+                }))
+              }
+              className="w-4 h-4 rounded accent-teal-700 cursor-pointer shrink-0"
+            />
+            <span className="text-xs font-bold text-slate-800 leading-snug">
+              غاب هذا الأسبوع
+            </span>
+          </label>
+        </div>
+      </div>
+
+      {/* 2. Incomplete Data Toggle Switch */}
+      <div className="pt-3 border-t border-slate-100 flex items-center justify-between gap-3">
+        <div>
+          <span className="text-xs font-extrabold text-slate-800 block">
+            بيانات ناقصة فقط
+          </span>
+          <span className="text-[11px] text-slate-500 font-medium">
+            إظهار الطلاب الذين تنقصهم بيانات الهوية أو ولي الأمر
+          </span>
+        </div>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={draftAdvanced.incompleteOnly}
+          onClick={() =>
+            setDraftAdvanced((prev) => ({
+              ...prev,
+              incompleteOnly: !prev.incompleteOnly,
+            }))
+          }
+          className={`relative w-11 h-6 rounded-full transition-colors cursor-pointer shrink-0 ${
+            draftAdvanced.incompleteOnly ? 'bg-teal-700' : 'bg-slate-300'
+          }`}
+        >
+          <span
+            className={`block w-5 h-5 rounded-full bg-white shadow-xs transition-transform ${
+              draftAdvanced.incompleteOnly ? '-translate-x-5' : '-translate-x-0.5'
+            }`}
+          />
+        </button>
+      </div>
+
+      {/* 3. Period Selector (أسبوع / شهر / الكل) */}
+      <div className="pt-3 border-t border-slate-100 space-y-2">
+        <span className="text-[11px] font-black text-slate-500 block">
+          الفترة الزمنية
+        </span>
+        <div className="grid grid-cols-3 gap-1.5 bg-slate-100 p-1 rounded-xl">
+          {(['week', 'month', 'all'] as const).map((p) => {
+            const active = draftAdvanced.period === p;
+            return (
+              <button
+                key={p}
+                type="button"
+                onClick={() =>
+                  setDraftAdvanced((prev) => ({ ...prev, period: p }))
+                }
+                className={`min-h-[36px] rounded-lg text-xs font-extrabold transition-colors cursor-pointer ${
+                  active
+                    ? 'bg-white text-teal-800 shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                {PERIOD_LABELS[p]}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* 4. Sort Field & Direction */}
+      <div className="pt-3 border-t border-slate-100 space-y-2">
+        <span className="text-[11px] font-black text-slate-500 block">
+          الترتيب
+        </span>
+        <div className="flex items-center gap-2">
+          <select
+            value={draftAdvanced.sortBy}
+            onChange={(e) => {
+              const nextField = e.target.value as SortBy;
+              setDraftAdvanced((prev) => ({
+                ...prev,
+                sortBy: nextField,
+                sortDir: isAlphaSort(nextField) ? 'asc' : 'desc',
+              }));
+            }}
+            aria-label="ترتيب حسب"
+            className="flex-1 min-h-[38px] px-2.5 text-xs font-bold text-slate-800 bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:border-teal-600 focus:outline-hidden cursor-pointer"
+          >
+            {VALID_SORTS.map((field) => (
+              <option key={field} value={field}>
+                {SORT_LABELS[field]}
+              </option>
+            ))}
+          </select>
+
+          <div className="inline-flex bg-slate-100 p-1 rounded-xl shrink-0">
+            <button
+              type="button"
+              onClick={() =>
+                setDraftAdvanced((prev) => ({ ...prev, sortDir: 'desc' }))
+              }
+              className={`px-2.5 py-1.5 rounded-lg text-[11px] font-extrabold transition-colors cursor-pointer ${
+                draftAdvanced.sortDir === 'desc'
+                  ? 'bg-white text-teal-800 shadow-2xs'
+                  : 'text-slate-600'
+              }`}
+            >
+              تنازلي
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                setDraftAdvanced((prev) => ({ ...prev, sortDir: 'asc' }))
+              }
+              className={`px-2.5 py-1.5 rounded-lg text-[11px] font-extrabold transition-colors cursor-pointer ${
+                draftAdvanced.sortDir === 'asc'
+                  ? 'bg-white text-teal-800 shadow-2xs'
+                  : 'text-slate-600'
+              }`}
+            >
+              تصاعدي
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Footer Actions: تطبيق & مسح الكل */}
+      <div className="pt-3 border-t border-slate-100 flex items-center gap-2">
+        <button
+          type="button"
+          onClick={handleApplyDraftFilters}
+          className="flex-1 min-h-[42px] rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs font-extrabold transition-colors cursor-pointer shadow-2xs"
+        >
+          تطبيق
+        </button>
+        <button
+          type="button"
+          onClick={handleClearDraftAndApply}
+          className="min-h-[42px] px-4 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold transition-colors cursor-pointer"
+        >
+          مسح الكل
+        </button>
+      </div>
+    </div>
+  );
+
+  // Format attendance display text «حضور X من Y» + optional separate «معتذر E»
+  const renderAttendanceSummary = (
+    stats: UnifiedStudentAttendance,
+    compact = false
+  ) => {
+    if (!stats.hasRecords && stats.excusedDays === 0) {
+      return <span className="text-slate-400 font-medium">بلا رصد</span>;
+    }
+
+    return (
+      <span className="inline-flex items-center gap-1.5 flex-wrap justify-center tabular-nums">
+        {stats.hasRecords ? (
+          <span className={`font-bold ${stats.statusMeta.textClass}`}>
+            حضور {stats.effectivePresent} من {stats.countedSessions}
+          </span>
+        ) : (
+          <span className="text-slate-400 font-medium">حضور 0 من 0</span>
+        )}
+        {stats.excusedDays > 0 && (
+          <span
+            className={`${
+              compact ? 'text-[10px]' : 'text-[10.5px]'
+            } text-slate-500 font-semibold`}
+            title="أيام الغياب بعذر (معتذر)"
+          >
+            · معتذر {stats.excusedDays}
+          </span>
+        )}
+      </span>
+    );
+  };
 
   return (
-    <div className="space-y-3 pb-28 select-text">
-      {/* Simple Search + Circle Name Dropdown Filter Bar */}
-      <div className="bg-white rounded-2xl p-3 border border-slate-200/90 shadow-2xs space-y-2.5">
-        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+    <div className="space-y-3 pb-10 select-text">
+      {/* Sticky Filter Bar (pinned directly below 56px mobile / 64px desktop header) */}
+      <div className="sticky top-14 md:top-16 z-20 -mx-3 px-3 py-2.5 bg-slate-50/95 backdrop-blur-md border-b border-slate-200/90 md:mx-0 md:rounded-2xl md:bg-white/95 md:px-3.5 md:py-3 md:border md:border-slate-200/90 md:shadow-xs space-y-2.5">
+        {/* Row 1: Exactly 3 Visible Controls — Search, Circle Dropdown, «تصفية (N)» */}
+        <div className="flex items-center gap-2">
+          {/* 1. Search Input */}
           <div className="relative flex-1 min-w-0">
-            <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
+            <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder="بحث باسم الطالب..."
-              className="w-full pr-9 pl-8 py-2 text-xs sm:text-[13px] rounded-xl bg-slate-50 border border-slate-200 focus:bg-white focus:outline-hidden focus:border-teal-600 min-h-[40px] placeholder:text-slate-400 font-medium"
+              className="w-full pr-9 pl-8 py-1.5 text-xs sm:text-[13px] rounded-xl bg-white md:bg-slate-50 border border-slate-200 focus:bg-white focus:outline-hidden focus:border-teal-600 min-h-[40px] placeholder:text-slate-400 font-medium"
             />
             {search && (
               <button
                 type="button"
                 onClick={() => setSearch('')}
-                className="absolute left-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-600 cursor-pointer"
+                className="absolute left-2 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-600 cursor-pointer"
                 aria-label="مسح البحث"
               >
                 <X className="w-3.5 h-3.5" />
@@ -493,11 +1357,12 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({ students
             )}
           </div>
 
+          {/* 2. Circle Dropdown */}
           <select
             value={circleFilter}
             onChange={(e) => setCircleFilter(e.target.value)}
-            aria-label="تصفية حسب المعلم والحلقة"
-            className="sm:w-56 md:w-64 px-3 py-2 text-xs sm:text-[13px] rounded-xl bg-slate-50 border border-slate-200 text-slate-800 font-bold min-h-[40px] cursor-pointer focus:bg-white focus:outline-hidden focus:border-teal-600 shrink-0"
+            aria-label="تصفية حسب الحلقة"
+            className="w-[34%] sm:w-48 md:w-56 px-2.5 py-1.5 text-xs rounded-xl bg-white md:bg-slate-50 border border-slate-200 text-slate-800 font-bold min-h-[40px] cursor-pointer focus:bg-white focus:outline-hidden focus:border-teal-600 shrink-0"
           >
             <option value="all">جميع الحلقات</option>
             {circles.map((c) => {
@@ -510,235 +1375,371 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({ students
             })}
           </select>
 
-          <select
-            value={dataFilter}
-            onChange={(e) => setDataFilter(e.target.value as 'all' | 'incomplete' | 'complete')}
-            aria-label="تصفية حسب اكتمال البيانات"
-            className="sm:w-44 px-3 py-2 text-xs sm:text-[13px] rounded-xl bg-slate-50 border border-slate-200 text-slate-800 font-bold min-h-[40px] cursor-pointer focus:bg-white focus:outline-hidden focus:border-teal-600 shrink-0"
-          >
-            <option value="all">البيانات: الكل</option>
-            <option value="incomplete">بيانات ناقصة فقط</option>
-            <option value="complete">بيانات مكتملة فقط</option>
-          </select>
+          {/* 3. Filter Button «تصفية (N)» + Desktop Dropdown Panel */}
+          <div className="relative shrink-0" ref={filterPopoverRef}>
+            <button
+              type="button"
+              onClick={handleOpenFilterPanel}
+              aria-expanded={filterPanelOpen}
+              aria-haspopup="dialog"
+              className={`min-h-[40px] px-3 rounded-xl border text-xs font-extrabold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer ${
+                advancedFilterCount > 0 || filterPanelOpen
+                  ? 'bg-teal-700 text-white border-teal-800 shadow-2xs'
+                  : 'bg-white md:bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+              }`}
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
+              <span>تصفية</span>
+              {advancedFilterCount > 0 && (
+                <span className="tabular-nums font-black text-[11px] bg-white/20 px-1.5 py-0.5 rounded-md leading-none">
+                  {advancedFilterCount}
+                </span>
+              )}
+            </button>
+
+            {/* Desktop Dropdown Panel */}
+            {filterPanelOpen && (
+              <div
+                role="dialog"
+                aria-label="خيارات التصفية"
+                className="hidden md:block absolute left-0 mt-2 w-[380px] bg-white rounded-2xl border border-slate-200 shadow-2xl p-4 z-40 animate-fade-in"
+              >
+                <div className="flex items-center justify-between pb-2.5 mb-3 border-b border-slate-100">
+                  <span className="text-xs font-black text-slate-900">
+                    خيارات التصفية والترتيب
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setFilterPanelOpen(false)}
+                    className="p-1 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100 cursor-pointer"
+                    aria-label="إغلاق"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+                {renderFilterPanelBody()}
+              </div>
+            )}
+          </div>
         </div>
 
-        {/* Active Filter Summary when searching or selecting a filter */}
-        {hasAnyActiveFilter && (
-          <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-1.5">
-              {search.trim() && (
-                <button
-                  type="button"
-                  onClick={() => setSearch('')}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-teal-50 text-teal-900 border border-teal-200 text-[11px] font-bold hover:bg-teal-100 cursor-pointer"
-                >
-                  <span>بحث: {search.trim()}</span>
-                  <X className="w-3 h-3" />
-                </button>
-              )}
+        {/* Row 2: Single Non-Overlapping Status Bar (الكل · منتظمون · متابعة · تدخل · جدد) + Multi-Select Hint */}
+        <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 no-scrollbar">
+          {/* الكل (N) */}
+          <button
+            type="button"
+            onClick={() => applyTierSelection([])}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-[11.5px] font-bold border whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+              selectedTiers.length === 0
+                ? 'bg-teal-700 text-white border-teal-800 shadow-2xs'
+                : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
+            }`}
+          >
+            <span>الكل</span>
+            <span
+              className={`tabular-nums text-[10.5px] font-black ${
+                selectedTiers.length === 0 ? 'text-teal-100' : 'text-slate-400'
+              }`}
+            >
+              {statusCounts.total}
+            </span>
+          </button>
 
-              {circleFilter !== 'all' && selectedCircleLabel && (
-                <button
-                  type="button"
-                  onClick={() => setCircleFilter('all')}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-teal-50 text-teal-900 border border-teal-200 text-[11px] font-bold hover:bg-teal-100 cursor-pointer"
-                >
-                  <span>{selectedCircleLabel}</span>
-                  <X className="w-3 h-3" />
-                </button>
-              )}
+          {/* منتظمون */}
+          <button
+            type="button"
+            onClick={() => handleSelectSingleTier('regular')}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-[11.5px] font-bold border whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+              selectedTiers.includes('regular')
+                ? 'bg-emerald-700 text-white border-emerald-800 shadow-2xs'
+                : 'bg-white text-slate-700 border-slate-200 hover:bg-emerald-50/60'
+            }`}
+          >
+            <span
+              className={`w-2 h-2 rounded-full shrink-0 ${
+                selectedTiers.includes('regular') ? 'bg-emerald-200' : 'bg-emerald-600'
+              }`}
+            />
+            <span>منتظمون</span>
+            <span
+              className={`tabular-nums text-[10.5px] font-black ${
+                selectedTiers.includes('regular') ? 'text-emerald-100' : 'text-slate-400'
+              }`}
+            >
+              {statusCounts.regular}
+            </span>
+          </button>
 
-              {dataFilter !== 'all' && (
-                <button
-                  type="button"
-                  onClick={() => setDataFilter('all')}
-                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-[11px] font-bold cursor-pointer ${
-                    dataFilter === 'incomplete'
-                      ? 'bg-amber-50 text-amber-900 border-amber-200 hover:bg-amber-100'
-                      : 'bg-emerald-50 text-emerald-900 border-emerald-200 hover:bg-emerald-100'
-                  }`}
-                >
-                  <span>{dataFilter === 'incomplete' ? 'بيانات ناقصة فقط' : 'بيانات مكتملة فقط'}</span>
-                  <X className="w-3 h-3" />
-                </button>
-              )}
-            </div>
+          {/* متابعة */}
+          <button
+            type="button"
+            onClick={() => handleSelectSingleTier('follow_up')}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-[11.5px] font-bold border whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+              selectedTiers.includes('follow_up')
+                ? 'bg-amber-600 text-white border-amber-700 shadow-2xs'
+                : 'bg-white text-slate-700 border-slate-200 hover:bg-amber-50/60'
+            }`}
+          >
+            <span
+              className={`w-2 h-2 rounded-full shrink-0 ${
+                selectedTiers.includes('follow_up') ? 'bg-amber-100' : 'bg-amber-500'
+              }`}
+            />
+            <span>متابعة</span>
+            <span
+              className={`tabular-nums text-[10.5px] font-black ${
+                selectedTiers.includes('follow_up') ? 'text-amber-100' : 'text-slate-400'
+              }`}
+            >
+              {statusCounts.followUp}
+            </span>
+          </button>
 
-            <div className="flex items-center gap-2.5 mr-auto">
-              <span className="text-[11px] font-bold text-slate-600 tabular-nums">
-                عرض {rankedStudents.length} من {activeStudents.length}
-              </span>
-              <button
-                type="button"
-                onClick={clearAllFilters}
-                className="text-[11px] font-extrabold text-rose-700 hover:text-rose-900 underline cursor-pointer"
+          {/* تدخل */}
+          <button
+            type="button"
+            onClick={() => handleSelectSingleTier('needs_intervention')}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-[11.5px] font-bold border whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+              selectedTiers.includes('needs_intervention')
+                ? 'bg-rose-600 text-white border-rose-700 shadow-2xs'
+                : 'bg-white text-slate-700 border-slate-200 hover:bg-rose-50/60'
+            }`}
+          >
+            <span
+              className={`w-2 h-2 rounded-full shrink-0 ${
+                selectedTiers.includes('needs_intervention')
+                  ? 'bg-rose-100'
+                  : 'bg-rose-600'
+              }`}
+            />
+            <span>تدخل</span>
+            <span
+              className={`tabular-nums text-[10.5px] font-black ${
+                selectedTiers.includes('needs_intervention')
+                  ? 'text-rose-100'
+                  : 'text-slate-400'
+              }`}
+            >
+              {statusCounts.needsIntervention}
+            </span>
+          </button>
+
+          {/* جدد (< minSessionsForClassification) — excluded from tiers above so sum strictly equals الكل */}
+          {statusCounts.newCount > 0 && (
+            <button
+              type="button"
+              onClick={() => handleSelectSingleTier('new')}
+              title={`أقل من ${settings.minSessionsForClassification} جلسات مرصودة`}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-[11.5px] font-bold border whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                selectedTiers.includes('new')
+                  ? 'bg-slate-700 text-white border-slate-800 shadow-2xs'
+                  : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100'
+              }`}
+            >
+              <span
+                className={`w-2 h-2 rounded-full shrink-0 ${
+                  selectedTiers.includes('new') ? 'bg-slate-300' : 'bg-slate-400'
+                }`}
+              />
+              <span>جدد</span>
+              <span
+                className={`tabular-nums text-[10.5px] font-black ${
+                  selectedTiers.includes('new') ? 'text-slate-200' : 'text-slate-400'
+                }`}
               >
-                مسح الكل
-              </button>
-            </div>
+                {statusCounts.newCount}
+              </span>
+            </button>
+          )}
+
+          {/* Subtle Multi-Select Toggle Hint: «L يحتاج متابعة» selects both متابعة + تدخل */}
+          {statusCounts.needsAttentionHintCount > 0 && (
+            <button
+              type="button"
+              onClick={handleToggleFollowUpMultiSelect}
+              title={getAttendanceTierSummaryText(settings)}
+              className={`mr-auto inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-[11px] font-bold whitespace-nowrap shrink-0 transition-colors cursor-pointer tabular-nums ${
+                isFollowUpMultiSelected
+                  ? 'bg-amber-50 text-amber-900 border border-amber-300'
+                  : 'text-slate-500 hover:text-teal-800 hover:bg-slate-100'
+              }`}
+            >
+              <span>{statusCounts.needsAttentionHintCount} يحتاج متابعة</span>
+            </button>
+          )}
+        </div>
+
+        {/* Row 3: Active Removable Filter Chips + «عرض X من Y» */}
+        {activeFilterChips.length > 0 && (
+          <div className="flex items-center flex-wrap gap-1.5 pt-1 border-t border-slate-100">
+            {activeFilterChips.map((chip) => (
+              <span
+                key={chip.id}
+                className="inline-flex items-center gap-1 pl-1.5 pr-2.5 py-1 rounded-lg bg-teal-50 text-teal-900 border border-teal-200/80 text-[11px] font-bold"
+              >
+                <span>{chip.label}</span>
+                <button
+                  type="button"
+                  onClick={chip.onRemove}
+                  className="p-0.5 rounded hover:bg-teal-100 text-teal-700 cursor-pointer"
+                  aria-label={`حذف فلتر ${chip.label}`}
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </span>
+            ))}
+
+            <button
+              type="button"
+              onClick={clearAllFilters}
+              className="text-[11px] font-extrabold text-rose-700 hover:text-rose-800 px-2 py-1 rounded-lg hover:bg-rose-50 cursor-pointer"
+            >
+              مسح الكل
+            </button>
           </div>
         )}
       </div>
 
-      {/* Top 3 Podium */}
-      {showPodium && (
-        <div className="space-y-2 pt-0.5">
-          <div className="flex items-center justify-between px-1">
-            <span className="text-xs font-black text-slate-800 flex items-center gap-1.5">
-              <Trophy className="w-4 h-4 text-amber-500" />
-              <span>المراكز الثلاثة الأولى</span>
-            </span>
-          </div>
-
-          <div className="grid grid-cols-3 gap-2 w-full items-stretch">
-            {[1, 0, 2].map((podiumIdx) => {
-              const entry = podiumAnalysis.entries[podiumIdx];
-              const student = entry.student;
-              const circle = circles.find((c) => c.id === student.circleId);
-              const teacherName = getCircleTeacherName(circle);
-              const isGold = podiumIdx === 0;
-              const medal = podiumIdx === 0 ? '🥇' : podiumIdx === 1 ? '🥈' : '🥉';
-
-              return (
-                <div
-                  key={student.id}
-                  role="button"
-                  tabIndex={0}
-                  onClick={() => handleOpenStudentModal(student)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault();
-                      handleOpenStudentModal(student);
-                    }
-                  }}
-                  className={`rounded-xl p-2.5 text-center flex flex-col items-center justify-between cursor-pointer transition-all min-h-[124px] ${
-                    isGold
-                      ? 'bg-gradient-to-b from-amber-50/80 to-white border-2 border-amber-300 hover:border-amber-400 shadow-2xs'
-                      : 'bg-white border border-slate-200/90 hover:border-teal-400 shadow-2xs'
-                  }`}
-                >
-                  <div className="flex items-center justify-center gap-1 mb-1">
-                    <span className="text-xl leading-none">{medal}</span>
-                    {entry.isTied && (
-                      <span className="px-1.5 py-0.5 rounded-md bg-amber-100 text-amber-900 border border-amber-200 text-[10px] font-black leading-none">
-                        تعادل
-                      </span>
-                    )}
-                  </div>
-
-                  <span className="text-xs font-extrabold text-slate-900 line-clamp-2 text-center leading-snug w-full">
-                    {student.name}
-                  </span>
-
-                  {hasMissingStudentData(student) && (
-                    <span
-                      className="inline-flex items-center justify-center gap-0.5 text-[10px] font-semibold text-amber-700 mt-0.5"
-                      title="بيانات الطالب ناقصة"
-                    >
-                      <AlertCircle className="w-3 h-3 text-amber-600 shrink-0" />
-                      <span>بيانات ناقصة</span>
-                    </span>
-                  )}
-
-                  {teacherName && (
-                    <span className="text-[11px] text-slate-700 font-bold truncate w-full mt-0.5">
-                      {teacherName}
-                    </span>
-                  )}
-                  <span
-                    className={`text-[10px] text-slate-400 font-medium truncate w-full ${
-                      !teacherName ? 'mt-0.5' : ''
-                    }`}
-                  >
-                    {circle?.name || 'عامة'}
-                  </span>
-
-                  <span
-                    className={`text-[11px] font-black tabular-nums mt-1.5 ${
-                      isGold ? 'text-amber-900' : 'text-teal-800'
-                    }`}
-                  >
-                    {getPodiumMetricLabel(student)}
-                  </span>
-                </div>
-              );
-            })}
+      {/* Mobile Bottom Sheet for «تصفية» */}
+      {filterPanelOpen && (
+        <div
+          className="md:hidden fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-end justify-center animate-fade-in"
+          onClick={() => setFilterPanelOpen(false)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="خيارات التصفية"
+            onClick={(e) => e.stopPropagation()}
+            className="w-full bg-white rounded-t-3xl border-t border-slate-200 shadow-2xl px-4 pt-3 pb-6 max-h-[88vh] overflow-y-auto"
+          >
+            <div className="w-10 h-1 rounded-full bg-slate-300 mx-auto mb-3" />
+            <div className="flex items-center justify-between pb-3 mb-3 border-b border-slate-100">
+              <h3 className="text-sm font-black text-slate-900">
+                تصفية وترتيب القائمة
+              </h3>
+              <button
+                type="button"
+                onClick={() => setFilterPanelOpen(false)}
+                className="w-9 h-9 rounded-xl text-slate-400 hover:text-slate-600 hover:bg-slate-100 flex items-center justify-center cursor-pointer"
+                aria-label="إغلاق"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            {renderFilterPanelBody()}
           </div>
         </div>
       )}
 
-      {/* Student List: Empty State, Desktop Table with Sort Arrows, Mobile 2-Line Cards + Sort Bar */}
+      {/* Compact 3-Card Podium in One Row (Name + Points) */}
+      {showPodium && (
+        <div className="grid grid-cols-3 gap-2 w-full items-stretch">
+          {[1, 0, 2].map((podiumIdx) => {
+            const entry = podiumAnalysis.entries[podiumIdx];
+            const student = entry.student;
+            const isGold = podiumIdx === 0;
+            const medal = podiumIdx === 0 ? '🥇' : podiumIdx === 1 ? '🥈' : '🥉';
+            const incomplete = hasMissingStudentData(student);
+            const missingTip = incomplete ? getMissingStudentDataTooltip(student) : '';
+            const stats = getStudentMetrics(student.id);
+
+            return (
+              <div
+                key={student.id}
+                role="button"
+                tabIndex={0}
+                onClick={() => handleOpenStudentModal(student)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    handleOpenStudentModal(student);
+                  }
+                }}
+                className={`rounded-xl px-2.5 py-2.5 text-center flex flex-col items-center justify-between gap-1 cursor-pointer transition-colors ${
+                  isGold
+                    ? 'bg-amber-50/60 border border-amber-300 hover:border-amber-400'
+                    : 'bg-white border border-slate-200/90 hover:border-teal-300'
+                }`}
+              >
+                <div className="flex items-center justify-center gap-1">
+                  <span className="text-base leading-none">{medal}</span>
+                  {entry.rankLabel.endsWith('=') && (
+                    <span className="text-[10px] font-black text-amber-800 tabular-nums">
+                      {entry.rankLabel}
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex items-center justify-center gap-1 w-full min-w-0">
+                  <span className="text-xs font-extrabold text-slate-900 truncate">
+                    {student.name}
+                  </span>
+                  {incomplete && (
+                    <button
+                      type="button"
+                      onClick={(e) => handleShowMissingHint(e, student)}
+                      title={missingTip}
+                      aria-label={missingTip}
+                      className="text-amber-600 hover:text-amber-800 shrink-0 cursor-pointer"
+                    >
+                      <AlertCircle className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+
+                <span
+                  className={`text-xs font-black tabular-nums ${
+                    isGold ? 'text-amber-900' : 'text-teal-800'
+                  }`}
+                >
+                  {advanced.sortBy === 'attendance'
+                    ? `حضور ${stats.effectivePresent} من ${stats.countedSessions}`
+                    : `${student.currentPoints} نقطة`}
+                </span>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Results Count Line: «عرض X من Y» */}
+      <div className="flex items-center justify-between gap-2 px-0.5">
+        <span className="text-xs font-bold text-slate-500 tabular-nums">
+          عرض <strong className="text-slate-900 font-black">{rankedStudents.length}</strong> من{' '}
+          <strong className="text-slate-700 font-extrabold">{activeStudents.length}</strong>
+          {advanced.period !== 'all' ? ` · ${periodBounds.label}` : ''}
+        </span>
+      </div>
+
+      {/* Student List: Empty State, Desktop Table, Mobile 2-Line Cards */}
       {rankedStudents.length === 0 ? (
         <div className="bg-white rounded-2xl p-8 text-center border border-slate-200 space-y-3">
-          <p className="text-sm font-black text-slate-800">لا نتائج مطابقة للتصفية الحالية</p>
-          <p className="text-xs text-slate-500 font-medium">
-            جرّب تغيير البحث أو اختيار حلقة أخرى لعرض الطلاب.
-          </p>
+          <div className="w-11 h-11 rounded-2xl bg-slate-100 text-slate-400 flex items-center justify-center mx-auto">
+            <SearchX className="w-5 h-5" />
+          </div>
+          <div className="space-y-1">
+            <p className="text-sm font-black text-slate-800">لا نتائج مطابقة</p>
+            <p className="text-xs text-slate-500 font-medium">
+              جرّب تعديل معايير البحث أو مسح الفلاتر النشطة.
+            </p>
+          </div>
           {hasAnyActiveFilter && (
             <button
               type="button"
               onClick={clearAllFilters}
-              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs font-bold transition-colors cursor-pointer"
+              className="inline-flex items-center gap-1.5 min-h-[40px] px-4 py-2 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs font-bold transition-colors cursor-pointer"
             >
               <RotateCcw className="w-3.5 h-3.5" />
-              <span>مسح الكل</span>
+              <span>مسح جميع الفلاتر</span>
             </button>
           )}
         </div>
       ) : (
-        <div className="space-y-2.5">
-          {/* Header with Total Count + Mobile Quick Sort Arrows */}
-          <div className="flex flex-wrap items-center justify-between gap-2 px-1 pt-1">
-            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
-              <span className="text-xs sm:text-[13px] font-black text-slate-700 tabular-nums">
-                قائمة الطلاب ({rankedStudents.length})
-              </span>
-            </div>
-
-            {showPodium && (
-              <span className="hidden md:inline text-[11px] text-slate-500 font-medium">
-                {listStudents.length > 0
-                  ? 'المراكز 1–3 معروضة في المنصة أعلاه'
-                  : 'الطلاب الثلاثة معروضون في المنصة أعلاه'}
-              </span>
-            )}
-
-            {/* Mobile Quick Sort Bar (mirrors desktop clickable table column arrows) */}
-            {rankedStudents.length > 0 && (
-              <div className="flex md:hidden flex-wrap items-center gap-1.5">
-                {(
-                  [
-                    { field: 'name' as SortBy, label: 'اسم الطالب' },
-                    { field: 'circle' as SortBy, label: 'المعلم والحلقة' },
-                    { field: 'attendance' as SortBy, label: 'حضور' },
-                    { field: 'absences' as SortBy, label: 'غياب' },
-                    { field: 'points' as SortBy, label: 'نقاط' },
-                  ] as const
-                ).map(({ field, label }) => {
-                  const active = sortBy === field;
-                  return (
-                    <button
-                      key={field}
-                      type="button"
-                      onClick={() => handleSortColumn(field)}
-                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-[11px] font-bold transition-colors cursor-pointer ${
-                        active
-                          ? 'bg-teal-50 text-teal-900 border-teal-300'
-                          : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
-                      }`}
-                    >
-                      <span>{label}</span>
-                      {renderSortIcon(field)}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-
+        <div className="space-y-2">
           {listStudents.length > 0 && (
             <>
-              {/* Desktop Data Table with Clickable Sort Arrows */}
+              {/* Desktop Data Table (Sort arrow ONLY on active column) */}
               <div className="hidden md:block bg-white rounded-2xl border border-slate-200/90 shadow-2xs overflow-hidden">
                 <table className="w-full text-right border-collapse">
                   <thead>
@@ -749,14 +1750,13 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({ students
                           type="button"
                           onClick={() => handleSortColumn('name')}
                           className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg transition-colors cursor-pointer ${
-                            sortBy === 'name'
+                            advanced.sortBy === 'name'
                               ? 'text-teal-800 bg-teal-50/90'
                               : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
                           }`}
-                          title="ترتيب حسب اسم الطالب"
                         >
                           <span>اسم الطالب</span>
-                          {renderSortIcon('name')}
+                          {renderActiveSortIcon('name')}
                         </button>
                       </th>
                       <th className="py-2 px-3">
@@ -764,44 +1764,41 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({ students
                           type="button"
                           onClick={() => handleSortColumn('circle')}
                           className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg transition-colors cursor-pointer ${
-                            sortBy === 'circle'
+                            advanced.sortBy === 'circle'
                               ? 'text-teal-800 bg-teal-50/90'
                               : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
                           }`}
-                          title="ترتيب حسب المعلم والحلقة"
                         >
                           <span>المعلم والحلقة</span>
-                          {renderSortIcon('circle')}
+                          {renderActiveSortIcon('circle')}
                         </button>
                       </th>
-                      <th className="py-2 px-3 w-24 text-center">
+                      <th className="py-2 px-3 w-44 text-center">
                         <button
                           type="button"
                           onClick={() => handleSortColumn('attendance')}
                           className={`inline-flex items-center justify-center gap-1 px-2 py-1 rounded-lg transition-colors cursor-pointer ${
-                            sortBy === 'attendance'
+                            advanced.sortBy === 'attendance'
                               ? 'text-teal-800 bg-teal-50/90'
                               : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
                           }`}
-                          title="ترتيب حسب الحضور"
                         >
-                          <span>حضور</span>
-                          {renderSortIcon('attendance')}
+                          <span>الحضور</span>
+                          {renderActiveSortIcon('attendance')}
                         </button>
                       </th>
-                      <th className="py-2 px-3 w-24 text-center">
+                      <th className="py-2 px-3 w-20 text-center">
                         <button
                           type="button"
                           onClick={() => handleSortColumn('absences')}
                           className={`inline-flex items-center justify-center gap-1 px-2 py-1 rounded-lg transition-colors cursor-pointer ${
-                            sortBy === 'absences'
+                            advanced.sortBy === 'absences'
                               ? 'text-teal-800 bg-teal-50/90'
                               : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
                           }`}
-                          title="ترتيب حسب الغياب"
                         >
-                          <span>غياب</span>
-                          {renderSortIcon('absences')}
+                          <span>الغياب</span>
+                          {renderActiveSortIcon('absences')}
                         </button>
                       </th>
                       <th className="py-2 px-3 w-24 text-left">
@@ -809,28 +1806,32 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({ students
                           type="button"
                           onClick={() => handleSortColumn('points')}
                           className={`inline-flex items-center justify-end gap-1 px-2 py-1 rounded-lg transition-colors cursor-pointer ${
-                            sortBy === 'points'
+                            advanced.sortBy === 'points'
                               ? 'text-teal-800 bg-teal-50/90'
                               : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
                           }`}
-                          title="ترتيب حسب النقاط"
                         >
-                          <span>نقاط</span>
-                          {renderSortIcon('points')}
+                          <span>النقاط</span>
+                          {renderActiveSortIcon('points')}
                         </button>
                       </th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 text-xs">
                     {paginatedStudents.map((student, index) => {
-                      const currentRank = rankOffset + index;
-                      const circle = circles.find((c) => c.id === student.circleId);
-                      const teacherName = getCircleTeacherName(circle);
-                      const flag = getStudentFlag(student);
+                      const rankInfo = rankDisplayList[listOffset + index];
+                      const circleInfo = circleInfoMap.get(student.circleId);
+                      const teacherName = circleInfo?.teacherName || '';
+                      const circleName = circleInfo?.name || 'عامة';
                       const incomplete = hasMissingStudentData(student);
-                      const stats =
-                        studentStatsMap.get(student.id) ||
-                        repository.getStudentAttendanceStats(student.id);
+                      const missingTip = incomplete
+                        ? getMissingStudentDataTooltip(student)
+                        : '';
+                      const stats = getStudentMetrics(student.id);
+                      const statusTip =
+                        stats.tier === 'new'
+                          ? `جديد (${stats.countedSessions} من ${settings.minSessionsForClassification} جلسات للتصنيف)`
+                          : `${stats.statusMeta.label} (${stats.attendanceRate}%)`;
 
                       return (
                         <tr
@@ -844,37 +1845,38 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({ students
                               handleOpenStudentModal(student);
                             }
                           }}
-                          className={`cursor-pointer transition-colors hover:bg-teal-50/50 ${
-                            stats.absentDays >= 3
-                              ? 'bg-rose-50/25'
-                              : flag.isFlagged
-                              ? 'bg-amber-50/20'
-                              : ''
-                          }`}
+                          className="cursor-pointer transition-colors hover:bg-teal-50/40"
                         >
                           <td className="py-2.5 px-3 text-center font-black text-slate-600 tabular-nums">
-                            #{currentRank}
+                            {rankInfo?.label || listOffset + index + 1}
                           </td>
                           <td className="py-2.5 px-3">
                             <div className="flex items-center gap-2 flex-wrap">
-                              <span className="font-bold text-slate-900">{student.name}</span>
-                              {incomplete && (
+                              <span
+                                className={`w-2.5 h-2.5 rounded-full shrink-0 ${stats.statusMeta.dotClass}`}
+                                title={statusTip}
+                              />
+                              <span className="font-bold text-slate-900">
+                                {student.name}
+                              </span>
+                              {stats.tier === 'new' && (
                                 <span
-                                  className="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-700 shrink-0"
-                                  title="بيانات الطالب ناقصة"
+                                  className="text-[10px] font-bold text-slate-500 bg-slate-100 border border-slate-200/80 px-1.5 py-0.5 rounded-md"
+                                  title={statusTip}
+                                >
+                                  جديد
+                                </span>
+                              )}
+                              {incomplete && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => handleShowMissingHint(e, student)}
+                                  className="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-700 hover:text-amber-900 shrink-0 cursor-pointer"
+                                  title={missingTip}
                                 >
                                   <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
                                   <span>بيانات ناقصة</span>
-                                </span>
-                              )}
-                              {flag.isFlagged && (
-                                <span
-                                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-amber-50 border border-amber-200 text-amber-800 text-[10px] font-bold"
-                                  title={flag.label}
-                                >
-                                  <AlertTriangle className="w-3 h-3 text-amber-600" />
-                                  <span>{flag.badge}</span>
-                                </span>
+                                </button>
                               )}
                             </div>
                           </td>
@@ -891,19 +1893,21 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({ students
                                   : 'text-xs font-semibold text-slate-700 leading-snug'
                               }
                             >
-                              {circle?.name || 'عامة'}
+                              {circleName}
                             </div>
                           </td>
-                          <td className="py-2.5 px-3 text-center font-bold tabular-nums">
-                            {stats.hasRecords ? (
-                              <span className="text-emerald-700">{stats.presentDays}</span>
-                            ) : (
-                              <span className="text-slate-400">—</span>
-                            )}
+                          <td className="py-2.5 px-3 text-center">
+                            {renderAttendanceSummary(stats)}
                           </td>
                           <td className="py-2.5 px-3 text-center font-bold tabular-nums">
                             {stats.hasRecords ? (
-                              <span className={stats.absentDays > 0 ? 'text-rose-600' : 'text-slate-500'}>
+                              <span
+                                className={
+                                  stats.absentDays > 0
+                                    ? 'text-rose-600'
+                                    : 'text-slate-400'
+                                }
+                              >
                                 {stats.absentDays}
                               </span>
                             ) : (
@@ -920,17 +1924,22 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({ students
                 </table>
               </div>
 
-              {/* Mobile 2-Line Cards (shown below md) */}
-              <div className="md:hidden space-y-2">
+              {/* Mobile 2-Line Cards: Line 1 (Rank + Status Dot + Name + Points), Line 2 (Teacher · Circle + حضور X من Y · معتذر E) */}
+              <div className="md:hidden space-y-1.5">
                 {paginatedStudents.map((student, index) => {
-                  const currentRank = rankOffset + index;
-                  const circle = circles.find((c) => c.id === student.circleId);
-                  const teacherName = getCircleTeacherName(circle);
-                  const flag = getStudentFlag(student);
+                  const rankInfo = rankDisplayList[listOffset + index];
+                  const circleInfo = circleInfoMap.get(student.circleId);
+                  const teacherName = circleInfo?.teacherName || '';
+                  const circleName = circleInfo?.name || 'عامة';
                   const incomplete = hasMissingStudentData(student);
-                  const stats =
-                    studentStatsMap.get(student.id) ||
-                    repository.getStudentAttendanceStats(student.id);
+                  const missingTip = incomplete
+                    ? getMissingStudentDataTooltip(student)
+                    : '';
+                  const stats = getStudentMetrics(student.id);
+                  const statusTip =
+                    stats.tier === 'new'
+                      ? `جديد (${stats.countedSessions} من ${settings.minSessionsForClassification} جلسات)`
+                      : `${stats.statusMeta.label} (${stats.attendanceRate}%)`;
 
                   return (
                     <div
@@ -944,73 +1953,64 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({ students
                           handleOpenStudentModal(student);
                         }
                       }}
-                      className={`bg-white rounded-xl px-3 py-2.5 border shadow-2xs transition-colors cursor-pointer space-y-1 select-text ${
-                        stats.absentDays >= 3
-                          ? 'border-rose-200/80 bg-rose-50/15'
-                          : flag.isFlagged
-                          ? 'border-amber-200/80 bg-amber-50/15'
-                          : 'border-slate-200/90 hover:border-teal-300'
-                      }`}
+                      className="bg-white rounded-xl px-3 py-2.5 border border-slate-200/90 hover:border-teal-300 shadow-2xs transition-colors cursor-pointer space-y-1 select-text"
                     >
-                      {/* Line 1: Rank + Student Name + Missing Data / Optional Alert Pill */}
+                      {/* Line 1: Rank + Status Dot + Name (+ New / Missing Data) + Points */}
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center gap-1.5 min-w-0">
-                          <span className="text-[11px] font-black text-slate-500 tabular-nums shrink-0">
-                            #{currentRank}
+                          <span className="text-xs font-black text-slate-500 tabular-nums shrink-0 min-w-[22px]">
+                            {rankInfo?.label || listOffset + index + 1}
                           </span>
-                          <h4 className="text-xs sm:text-[13px] font-bold text-slate-900 truncate">
+                          <span
+                            className={`w-2.5 h-2.5 rounded-full shrink-0 ${stats.statusMeta.dotClass}`}
+                            title={statusTip}
+                          />
+                          <h4 className="text-[13px] font-bold text-slate-900 truncate">
                             {student.name}
                           </h4>
-                          {incomplete && (
-                            <span
-                              className="inline-flex items-center gap-0.5 text-[10px] font-semibold text-amber-700 shrink-0"
-                              title="بيانات ناقصة"
-                            >
-                              <AlertCircle className="w-3 h-3 text-amber-600 shrink-0" />
-                              <span>بيانات ناقصة</span>
+                          {stats.tier === 'new' && (
+                            <span className="text-[10px] font-bold text-slate-500 bg-slate-100 px-1.5 py-0.5 rounded-md shrink-0">
+                              جديد
                             </span>
                           )}
+                          {incomplete && (
+                            <button
+                              type="button"
+                              onClick={(e) => handleShowMissingHint(e, student)}
+                              title={missingTip}
+                              aria-label={missingTip}
+                              className="inline-flex items-center gap-0.5 text-[10px] font-semibold text-amber-700 shrink-0 cursor-pointer"
+                            >
+                              <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                            </button>
+                          )}
                         </div>
-                        {flag.isFlagged && (
-                          <span className="inline-flex items-center gap-1 text-[10px] font-bold text-amber-800 bg-amber-50 border border-amber-200/80 px-1.5 py-0.5 rounded-md shrink-0">
-                            <AlertTriangle className="w-3 h-3 text-amber-600" />
-                            <span>{flag.badge}</span>
-                          </span>
-                        )}
+                        <span className="text-xs font-black text-teal-800 tabular-nums shrink-0">
+                          {student.currentPoints} ن
+                        </span>
                       </div>
 
-                      {/* Line 2: Teacher (primary) & Circle (smaller) + Attendance/Absence + Points */}
-                      <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
-                        <div className="flex flex-wrap items-baseline gap-x-1">
-                          {teacherName && (
-                            <span className="text-[11px] text-slate-800 font-bold">
-                              {teacherName}
-                            </span>
-                          )}
-                          <span
-                            className={
-                              teacherName
-                                ? 'text-[10px] text-slate-500 font-medium'
-                                : 'text-[11px] text-slate-600 font-medium'
-                            }
-                          >
-                            {teacherName ? `· ${circle?.name || 'عامة'}` : circle?.name || 'عامة'}
-                          </span>
-                        </div>
-                        <div className="flex items-center gap-1.5 shrink-0 text-[11px] font-bold tabular-nums mr-auto">
-                          {stats.hasRecords ? (
+                      {/* Line 2: Teacher · Circle + حضور X من Y (· معتذر E) */}
+                      <div className="flex items-center justify-between gap-2 text-[11px]">
+                        <div className="truncate min-w-0">
+                          {teacherName ? (
                             <>
-                              <span className="text-emerald-700">حضور {stats.presentDays}</span>
-                              <span className="text-slate-300">·</span>
-                              <span className={stats.absentDays > 0 ? 'text-rose-600' : 'text-slate-500'}>
-                                غياب {stats.absentDays}
+                              <span className="font-bold text-slate-700">
+                                {teacherName}
+                              </span>
+                              <span className="text-slate-400 font-medium">
+                                {' '}
+                                · {circleName}
                               </span>
                             </>
                           ) : (
-                            <span className="text-slate-400 font-medium">بلا رصد</span>
+                            <span className="font-medium text-slate-600">
+                              {circleName}
+                            </span>
                           )}
-                          <span className="text-slate-300">·</span>
-                          <span className="text-teal-800 font-black">{student.currentPoints} ن</span>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0 tabular-nums">
+                          {renderAttendanceSummary(stats, true)}
                         </div>
                       </div>
                     </div>
@@ -1023,9 +2023,11 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({ students
                 <button
                   type="button"
                   onClick={() => setVisibleCount((prev) => prev + PAGE_SIZE)}
-                  className="w-full py-2.5 rounded-xl bg-white border border-slate-200 text-teal-800 text-xs font-bold hover:bg-slate-50 shadow-2xs flex items-center justify-center gap-1.5 cursor-pointer transition-colors tabular-nums"
+                  className="w-full min-h-[44px] py-2.5 rounded-xl bg-white border border-slate-200 text-teal-800 text-xs font-bold hover:bg-slate-50 shadow-2xs flex items-center justify-center gap-1.5 cursor-pointer transition-colors tabular-nums"
                 >
-                  <span>عرض المزيد ({listStudents.length - visibleCount} طالب متبقٍ)</span>
+                  <span>
+                    عرض المزيد ({listStudents.length - visibleCount} طالب متبقٍ)
+                  </span>
                   <ChevronDown className="w-3.5 h-3.5" />
                 </button>
               )}
@@ -1034,7 +2036,7 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({ students
         </div>
       )}
 
-      {/* Student Detail Modal */}
+      {/* Student Detail Modal (uses the exact same unified attendance function) */}
       {selectedStudent && (
         <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-3 animate-fade-in">
           <div className="bg-white rounded-3xl max-w-lg w-full max-h-[88vh] overflow-y-auto border border-slate-200 shadow-2xl p-5 space-y-4 text-right relative select-text">
@@ -1054,81 +2056,103 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({ students
                 </div>
               </div>
               <button
+                type="button"
                 onClick={() => setSelectedStudent(null)}
                 className="p-1.5 rounded-xl text-slate-400 hover:text-slate-600 hover:bg-slate-100 transition-colors cursor-pointer"
+                aria-label="إغلاق"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
-            {/* Attendance & Points Summary Card (4 columns) */}
+            {/* Attendance & Points Summary Card (Unified Engine) */}
             {(() => {
-              const mStats = repository.getStudentAttendanceStats(selectedStudent.id);
+              const mStats = getStudentMetrics(selectedStudent.id);
               const circle = circles.find((c) => c.id === selectedStudent.circleId);
               const teacherName = getCircleTeacherName(circle);
+              const meta = getAttendanceStatusMetaByTier(
+                mStats.tier,
+                settings.minSessionsForClassification
+              );
 
               return (
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center text-xs font-bold">
-                  {/* عدد أيام الحضور */}
-                  <div className="bg-emerald-50/80 p-2.5 rounded-2xl border border-emerald-200/90">
-                    <span className="text-[10px] text-emerald-800 block font-bold">أيام الحضور</span>
-                    <span className="text-sm font-black text-emerald-950 block mt-0.5 tabular-nums">
-                      {mStats.presentDays > 0 ? `${mStats.presentDays} يوم` : '0'}
-                    </span>
-                    <span className="text-[9px] text-emerald-700 font-medium block">
-                      رصد (2 أو 1)
-                    </span>
-                  </div>
-
-                  {/* النقاط الحالية */}
-                  <div className="bg-amber-50/80 p-2.5 rounded-2xl border border-amber-200/90">
-                    <span className="text-[10px] text-amber-800 block font-bold">رصيد النقاط</span>
-                    <span className="text-sm font-black text-amber-950 block mt-0.5 tabular-nums">
-                      {selectedStudent.currentPoints} نقطة
-                    </span>
-                    <span className="text-[9px] text-amber-700 font-medium block">
-                      إجمالي الرصيد
-                    </span>
-                  </div>
-
-                  {/* عدد أيام الغياب */}
-                  <div className="bg-rose-50/80 p-2.5 rounded-2xl border border-rose-200/90">
-                    <span className="text-[10px] text-rose-800 block font-bold">أيام الغياب</span>
-                    <span className="text-sm font-black text-rose-950 block mt-0.5 tabular-nums">
-                      {mStats.absentDays > 0 ? `${mStats.absentDays} يوم` : '0'}
-                    </span>
-                    <span className="text-[9px] text-rose-700 font-medium block">
-                      رصد (0)
-                    </span>
-                  </div>
-
-                  {/* نسبة الحضور */}
-                  <div className="bg-slate-50 p-2.5 rounded-2xl border border-slate-200">
-                    <span className="text-[10px] text-slate-500 block font-bold">نسبة الانضباط</span>
-                    <span
-                      className={`text-sm font-black block mt-0.5 tabular-nums ${
-                        mStats.hasRecords
-                          ? getAttendanceStatusMeta(mStats.attendanceRate, mStats.hasRecords).textClass
-                          : 'text-slate-400'
-                      }`}
-                    >
-                      {mStats.hasRecords ? `${mStats.attendanceRate}%` : '—'}
-                    </span>
-                    <span className="text-[9px] text-slate-500 font-bold block">
-                      {getAttendanceStatusMeta(mStats.attendanceRate, mStats.hasRecords).label}
-                    </span>
-                    {teacherName && (
-                      <span className="text-[10px] text-slate-700 font-bold block truncate mt-0.5">
-                        {teacherName}
+                <div className="space-y-2">
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center text-xs font-bold">
+                    {/* الحضور X من Y */}
+                    <div className="bg-emerald-50/80 p-2.5 rounded-2xl border border-emerald-200/90">
+                      <span className="text-[10px] text-emerald-800 block font-bold">
+                        الحضور
                       </span>
-                    )}
-                    <span
-                      className={`text-[9px] text-slate-400 font-medium block truncate ${
-                        !teacherName ? 'mt-0.5' : ''
-                      }`}
-                    >
-                      {circle?.name || 'عامة'}
-                    </span>
+                      <span className="text-sm font-black text-emerald-950 block mt-0.5 tabular-nums">
+                        {mStats.effectivePresent} من {mStats.countedSessions}
+                      </span>
+                      <span className="text-[9px] text-emerald-700 font-medium block">
+                        جلسات مرصودة
+                      </span>
+                    </div>
+
+                    {/* النقاط الحالية */}
+                    <div className="bg-amber-50/80 p-2.5 rounded-2xl border border-amber-200/90">
+                      <span className="text-[10px] text-amber-800 block font-bold">
+                        رصيد النقاط
+                      </span>
+                      <span className="text-sm font-black text-amber-950 block mt-0.5 tabular-nums">
+                        {selectedStudent.currentPoints} نقطة
+                      </span>
+                      <span className="text-[9px] text-amber-700 font-medium block">
+                        إجمالي الرصيد
+                      </span>
+                    </div>
+
+                    {/* أيام الغياب (+ معتذر منفصلاً) */}
+                    <div className="bg-rose-50/80 p-2.5 rounded-2xl border border-rose-200/90">
+                      <span className="text-[10px] text-rose-800 block font-bold">
+                        أيام الغياب
+                      </span>
+                      <span className="text-sm font-black text-rose-950 block mt-0.5 tabular-nums">
+                        {mStats.absentDays > 0 ? `${mStats.absentDays} يوم` : '0'}
+                      </span>
+                      <span className="text-[9px] text-rose-700 font-medium block tabular-nums">
+                        {mStats.excusedDays > 0
+                          ? `معتذر: ${mStats.excusedDays}`
+                          : 'دون عذر'}
+                      </span>
+                    </div>
+
+                    {/* نسبة الحضور والتصنيف */}
+                    <div className="bg-slate-50 p-2.5 rounded-2xl border border-slate-200">
+                      <span className="text-[10px] text-slate-500 block font-bold">
+                        الحالة
+                      </span>
+                      <span
+                        className={`text-sm font-black block mt-0.5 tabular-nums ${
+                          mStats.hasRecords ? meta.textClass : 'text-slate-400'
+                        }`}
+                      >
+                        {mStats.tier === 'new'
+                          ? 'جديد'
+                          : mStats.hasRecords
+                          ? `${mStats.attendanceRate}%`
+                          : '—'}
+                      </span>
+                      <span className="text-[9px] text-slate-500 font-bold block">
+                        {mStats.tier === 'new'
+                          ? `< ${settings.minSessionsForClassification} جلسات`
+                          : meta.label}
+                      </span>
+                      {teacherName && (
+                        <span className="text-[10px] text-slate-700 font-bold block truncate mt-0.5">
+                          {teacherName}
+                        </span>
+                      )}
+                      <span
+                        className={`text-[9px] text-slate-400 font-medium block truncate ${
+                          !teacherName ? 'mt-0.5' : ''
+                        }`}
+                      >
+                        {circle?.name || 'عامة'}
+                      </span>
+                    </div>
                   </div>
                 </div>
               );
@@ -1380,14 +2404,14 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({ students
                         <button
                           type="button"
                           onClick={handleClearNoteConfirm}
-                          className="px-2 py-1 bg-rose-600 text-white rounded-lg text-[10px] font-bold"
+                          className="px-2 py-1 bg-rose-600 text-white rounded-lg text-[10px] font-bold cursor-pointer"
                         >
                           نعم
                         </button>
                         <button
                           type="button"
                           onClick={() => setShowClearConfirm(false)}
-                          className="px-2 py-1 bg-slate-200 text-slate-700 rounded-lg text-[10px] font-bold"
+                          className="px-2 py-1 bg-slate-200 text-slate-700 rounded-lg text-[10px] font-bold cursor-pointer"
                         >
                           إلغاء
                         </button>
@@ -1411,6 +2435,7 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({ students
           </div>
         </div>
       )}
+
       {/* Daily Student Points Log Modal (Day Cards) */}
       <StudentPointsLogModal
         student={pointsLogStudent}

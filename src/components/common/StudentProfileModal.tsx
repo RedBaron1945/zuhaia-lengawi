@@ -16,6 +16,10 @@ import {
 } from 'lucide-react';
 import { StudentPointsLogModal } from './StudentPointsLogModal';
 import { calculateAge } from '../../utils/dateUtils';
+import {
+  computeAttendanceStatsInRange,
+  getAttendanceSettings,
+} from '../../utils/attendanceThresholds';
 
 interface StudentProfileModalProps {
   student: Student | null;
@@ -31,7 +35,15 @@ export const StudentProfileModal: React.FC<StudentProfileModalProps> = ({ studen
 
   const circles = repository.getCircles();
   const circle = circles.find((c) => c.id === student.circleId);
-  const attStats = repository.getStudentAttendanceStats(student.id);
+  const settings = getAttendanceSettings();
+  const attStats = computeAttendanceStatsInRange(
+    student.id,
+    repository.getEvaluationsHistory(),
+    repository.getAttendanceHistory(),
+    undefined,
+    undefined,
+    settings
+  );
 
   const maskNationalId = (idStr?: string) => {
     const base = (idStr || '').trim();
@@ -82,15 +94,15 @@ export const StudentProfileModal: React.FC<StudentProfileModalProps> = ({ studen
           </button>
         </div>
 
-        {/* Quick Statistics Banner (3 columns) */}
+        {/* Quick Statistics Banner (3 columns — Unified Attendance Formula) */}
         <div className="grid grid-cols-3 gap-2 text-center text-xs font-bold">
           <div className="bg-emerald-50/80 p-2.5 rounded-2xl border border-emerald-200/90">
-            <span className="text-[10px] text-emerald-800 block font-bold">أيام الحضور</span>
+            <span className="text-[10px] text-emerald-800 block font-bold">الحضور</span>
             <span className="text-sm font-black text-emerald-950 block mt-0.5 tabular-nums">
-              {attStats.presentDays} يوم
+              {attStats.effectivePresent} من {attStats.countedSessions}
             </span>
             <span className="text-[9px] text-emerald-700 font-medium block">
-              رصد (2 أو 1)
+              جلسات مرصودة
             </span>
           </div>
 
@@ -99,18 +111,28 @@ export const StudentProfileModal: React.FC<StudentProfileModalProps> = ({ studen
             <span className="text-sm font-black text-rose-950 block mt-0.5 tabular-nums">
               {attStats.absentDays} يوم
             </span>
-            <span className="text-[9px] text-rose-700 font-medium block">
-              رصد (0)
+            <span className="text-[9px] text-rose-700 font-medium block tabular-nums">
+              {attStats.excusedDays > 0 ? `معتذر: ${attStats.excusedDays}` : 'دون عذر'}
             </span>
           </div>
 
           <div className="bg-slate-50 p-2.5 rounded-2xl border border-slate-200">
-            <span className="text-[10px] text-slate-500 block font-bold">نسبة الانضباط</span>
-            <span className="text-sm font-black text-slate-900 block mt-0.5 tabular-nums">
-              {attStats.hasRecords ? `${attStats.attendanceRate}%` : '—'}
+            <span className="text-[10px] text-slate-500 block font-bold">الحالة</span>
+            <span
+              className={`text-sm font-black block mt-0.5 tabular-nums ${
+                attStats.hasRecords ? attStats.statusMeta.textClass : 'text-slate-400'
+              }`}
+            >
+              {attStats.tier === 'new'
+                ? 'جديد'
+                : attStats.hasRecords
+                ? `${attStats.attendanceRate}%`
+                : '—'}
             </span>
             <span className="text-[9px] text-slate-500 font-medium block truncate">
-              {circle?.name || 'عامة'}
+              {attStats.tier === 'new'
+                ? `< ${settings.minSessionsForClassification} جلسات`
+                : `${attStats.statusMeta.label} · ${circle?.name || 'عامة'}`}
             </span>
           </div>
         </div>

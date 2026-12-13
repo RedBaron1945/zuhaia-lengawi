@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { Reward, Student, RedemptionRequest } from '../../types';
 import { repository } from '../../services/storageService';
 import { ConfirmationModal } from '../common/ConfirmationModal';
+import { RewardVisual } from '../common/RewardVisual';
 import { RedemptionStatusTracker } from './RedemptionStatusTracker';
 import { useToast } from '../../context/ToastContext';
 import { ShoppingBag, ChevronDown, ChevronUp } from 'lucide-react';
@@ -161,9 +162,13 @@ export const RewardsCatalog: React.FC<RewardsCatalogProps> = ({ student, onRedee
                   <div>
                     {/* Reward Top Strip */}
                     <div className="flex items-start justify-between gap-3 mb-2.5">
-                      <div className="w-14 h-14 rounded-2xl bg-amber-50 border border-amber-100/80 flex items-center justify-center text-3xl shadow-xs shrink-0">
-                        <span>{reward.emoji}</span>
-                      </div>
+                      <RewardVisual
+                        imageUrl={reward.imageUrl}
+                        emoji={reward.emoji}
+                        alt={reward.title}
+                        className="w-16 h-16 rounded-2xl shadow-xs"
+                        emojiClassName="text-3xl"
+                      />
                       <div className="flex flex-col items-end">
                         <span className="text-base font-extrabold text-teal-900 tabular-nums flex items-center gap-1">
                           {reward.costPoints}
@@ -227,6 +232,7 @@ export const RewardsCatalog: React.FC<RewardsCatalogProps> = ({ student, onRedee
           cancelText="إلغاء"
           type="reward"
           iconEmoji={selectedReward.emoji}
+          imageUrl={selectedReward.imageUrl}
         />
       )}
 

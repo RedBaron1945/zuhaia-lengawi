@@ -32,8 +32,10 @@ function AppContent() {
 
   return (
     <div key={resetKey} className="min-h-screen bg-slate-50 flex flex-col font-sans text-slate-800 w-full max-w-full">
-      {/* Top Header (shown for non-teacher roles; teacher has unified single-line header) */}
-      {currentUser.role !== 'teacher' && <Header onResetData={handleResetData} />}
+      {/* Top Header (shown for student & admin; teacher & supervisor have unified single-line headers) */}
+      {currentUser.role !== 'teacher' && currentUser.role !== 'supervisor' && (
+        <Header onResetData={handleResetData} />
+      )}
 
       {/* Main Role-Specific View */}
       <main className="flex-1 w-full max-w-full">

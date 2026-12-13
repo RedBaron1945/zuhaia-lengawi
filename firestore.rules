@@ -246,7 +246,7 @@ service cloud.firestore {
         data.available is bool &&
         (!('description' in data) || (data.description is string && data.description.size() <= 3000)) &&
         (!('emoji' in data) || (data.emoji is string && data.emoji.size() <= 32)) &&
-        (!('imageUrl' in data) || data.imageUrl == null || (data.imageUrl is string && data.imageUrl.size() <= 1000));
+        (!('imageUrl' in data) || data.imageUrl == null || (data.imageUrl is string && data.imageUrl.size() <= 60000));
     }
 
     function isValidRedemption(data) {
@@ -269,15 +269,25 @@ service cloud.firestore {
       return data.keys().hasAll(['id', 'studentId', 'circleId', 'partsCount', 'status', 'requestDate']) &&
         data.keys().hasOnly([
           'id', 'studentId', 'studentName', 'circleId', 'circleName', 'teacherId',
-          'teacherName', 'partsCount', 'partsDescription', 'notes', 'status',
-          'requestDate', 'createdAt', 'updatedAt', 'completedAt', 'handledBy', 'cancellationReason'
+          'teacherName', 'partsCount', 'partsDescription', 'examType', 'notes', 'status',
+          'requestDate', 'createdAt', 'updatedAt', 'completedAt',
+          'examResult', 'examResultNote',
+          'nominatedAt', 'nominationDay', 'nominationDate', 'nominationTime',
+          'handledBy', 'cancellationReason'
         ]) &&
         data.id is string && data.id.size() >= 1 && data.id.size() <= 128 &&
         data.studentId is string && data.studentId.size() >= 1 && data.studentId.size() <= 128 &&
         data.circleId is string && data.circleId.size() >= 1 && data.circleId.size() <= 128 &&
         data.partsCount is number && data.partsCount >= 1 && data.partsCount <= 30 &&
-        data.status in ['pending', 'completed', 'cancelled'] &&
+        (!('examType' in data) || data.examType == null || data.examType in ['trial', 'association']) &&
+        data.status in ['pending', 'completed', 'nominated', 'cancelled'] &&
         data.requestDate is string && data.requestDate.size() >= 1 && data.requestDate.size() <= 64 &&
+        (!('examResult' in data) || data.examResult == null || data.examResult in ['passed', 'failed']) &&
+        (!('examResultNote' in data) || data.examResultNote == null || (data.examResultNote is string && data.examResultNote.size() <= 500)) &&
+        (!('nominatedAt' in data) || data.nominatedAt == null || (data.nominatedAt is string && data.nominatedAt.size() <= 64)) &&
+        (!('nominationDay' in data) || data.nominationDay == null || (data.nominationDay is string && data.nominationDay.size() <= 40)) &&
+        (!('nominationDate' in data) || data.nominationDate == null || (data.nominationDate is string && data.nominationDate.size() <= 40)) &&
+        (!('nominationTime' in data) || data.nominationTime == null || (data.nominationTime is string && data.nominationTime.size() <= 40)) &&
         (!('notes' in data) || data.notes == null || (data.notes is string && data.notes.size() <= 1000)) &&
         (!('cancellationReason' in data) || data.cancellationReason == null || (data.cancellationReason is string && data.cancellationReason.size() <= 500));
     }

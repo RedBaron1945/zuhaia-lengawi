@@ -264,7 +264,7 @@ export const SendSupportMessageModal: React.FC<SendSupportMessageModalProps> = (
         recipientNames,
         recipientCount: resolvedRecipientCount,
         senderId: currentUser?.id || 'admin',
-        senderName: currentUser?.name ? `الدعم الفني (${currentUser.name})` : 'الدعم الفني',
+        senderName: 'الدعم الفني',
       });
 
       if (res.success) {

@@ -1,20 +1,32 @@
-import React, { useState, useMemo } from 'react';
-import { ExamNomination, ExamNominationStatus, Student, getBranchByPartsCount } from '../../types';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
+import {
+  ExamNomination,
+  ExamResult,
+  EXAM_RESULT_LABELS,
+  ExamType,
+  EXAM_TYPE_LABELS,
+  Student,
+  EXAM_BRANCHES,
+  formatNominationBranchLabel,
+} from '../../types';
 import { repository } from '../../services/storageService';
 import { useToast } from '../../context/ToastContext';
 import { StudentProfileModal } from '../common/StudentProfileModal';
 import { ConfirmationModal } from '../common/ConfirmationModal';
 import {
-  Award,
   CheckCircle2,
   XCircle,
-  Clock,
   Search,
   User,
   AlertCircle,
   RotateCcw,
   X,
   Trash2,
+  MoreVertical,
+  ArrowDownUp,
+  Check,
+  Pencil,
+  BookOpen,
 } from 'lucide-react';
 
 interface ExamRequestsManagerProps {
@@ -22,14 +34,34 @@ interface ExamRequestsManagerProps {
   onUpdate?: () => void;
 }
 
+type SupervisorExamFilter = 'all' | 'pending' | 'completed' | 'cancelled';
+type DateSortOrder = 'newest' | 'oldest';
+
 export const ExamRequestsManager: React.FC<ExamRequestsManagerProps> = ({
   supervisorName,
   onUpdate,
 }) => {
   const { showToast } = useToast();
-  const [statusFilter, setStatusFilter] = useState<'all' | ExamNominationStatus>('pending');
+  const [statusFilter, setStatusFilter] = useState<SupervisorExamFilter>('pending');
+  const [examTypeFilter, setExamTypeFilter] = useState<'all' | ExamType>('all');
+  const [branchFilter, setBranchFilter] = useState<string>('all');
   const [circleFilter, setCircleFilter] = useState<string>('all');
+  const [dateSort, setDateSort] = useState<DateSortOrder>('newest');
   const [search, setSearch] = useState('');
+
+  // Multi-select for pending cards
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+
+  // Card ⋮ overflow menu
+  const [openMenuId, setOpenMenuId] = useState<string | null>(null);
+  const menuContainerRef = useRef<HTMLDivElement | null>(null);
+
+  // Result modal (supports single OR batch completion)
+  const [resultTargets, setResultTargets] = useState<ExamNomination[]>([]);
+  const [examResultChoice, setExamResultChoice] = useState<ExamResult>('passed');
+  const [examResultNote, setExamResultNote] = useState('');
+
+  // Cancellation, Delete & Student Profile modals
   const [selectedStudent, setSelectedStudent] = useState<Student | null>(null);
   const [cancellationTargetId, setCancellationTargetId] = useState<string | null>(null);
   const [cancellationReason, setCancellationReason] = useState('');
@@ -38,28 +70,45 @@ export const ExamRequestsManager: React.FC<ExamRequestsManagerProps> = ({
   const circles = repository.getCircles();
   const nominations: ExamNomination[] = repository.getExamNominations();
 
-  const handleConfirmDelete = () => {
-    if (!deleteTarget) return;
-    const res = repository.deleteExamNomination(deleteTarget.id, supervisorName || 'المشرف');
-    if (res.success) {
-      showToast(res.message, 'info');
-      setDeleteTarget(null);
-      onUpdate?.();
-    } else {
-      showToast(res.message, 'error');
-    }
+  useEffect(() => {
+    if (!openMenuId) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (
+        menuContainerRef.current &&
+        !menuContainerRef.current.contains(e.target as Node)
+      ) {
+        setOpenMenuId(null);
+      }
+    };
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpenMenuId(null);
+    };
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('keydown', handleKey);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('keydown', handleKey);
+    };
+  }, [openMenuId]);
+
+  // Normalize legacy 'nominated' into 'completed' cleanly
+  const normalizeStatus = (n: ExamNomination): 'pending' | 'completed' | 'cancelled' => {
+    if (n.status === 'pending') return 'pending';
+    if (n.status === 'cancelled') return 'cancelled';
+    return 'completed';
   };
 
-  // Summary counts
+  // Summary counts (3 workflow states + total)
   const counts = useMemo(() => {
     let pending = 0;
     let completed = 0;
     let cancelled = 0;
 
-    nominations.forEach((n: ExamNomination) => {
-      if (n.status === 'pending') pending++;
-      else if (n.status === 'completed') completed++;
-      else if (n.status === 'cancelled') cancelled++;
+    nominations.forEach((n) => {
+      const s = normalizeStatus(n);
+      if (s === 'pending') pending++;
+      else if (s === 'completed') completed++;
+      else if (s === 'cancelled') cancelled++;
     });
 
     return {
@@ -70,27 +119,122 @@ export const ExamRequestsManager: React.FC<ExamRequestsManagerProps> = ({
     };
   }, [nominations]);
 
-  // Filter nominations
-  const filteredNominations = useMemo(() => {
-    return nominations
-      .filter((n: ExamNomination) => (circleFilter === 'all' ? true : n.circleId === circleFilter))
-      .filter((n: ExamNomination) => (statusFilter === 'all' ? true : n.status === statusFilter))
-      .filter((n: ExamNomination) => (search.trim() ? n.studentName.includes(search.trim()) : true))
-      .sort((a: ExamNomination, b: ExamNomination) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-  }, [nominations, circleFilter, statusFilter, search]);
+  // Available branches for branch filter dropdown
+  const branchOptions = useMemo(() => {
+    const set = new Set<string>();
+    EXAM_BRANCHES.forEach((b) => set.add(b.title));
+    nominations.forEach((n) => {
+      const label = formatNominationBranchLabel(n);
+      if (label) set.add(label);
+    });
+    return Array.from(set);
+  }, [nominations]);
 
-  const handleMarkCompleted = (nomination: ExamNomination) => {
-    const res = repository.updateExamNominationStatus({
-      nominationId: nomination.id,
-      status: 'completed',
-      handledBy: supervisorName || 'مدير المجمع',
+  // Filter & sort nominations
+  const filteredNominations = useMemo(() => {
+    const q = search.trim();
+    return nominations
+      .filter((n) => (circleFilter === 'all' ? true : n.circleId === circleFilter))
+      .filter((n) =>
+        statusFilter === 'all' ? true : normalizeStatus(n) === statusFilter
+      )
+      .filter((n) => (examTypeFilter === 'all' ? true : n.examType === examTypeFilter))
+      .filter((n) =>
+        branchFilter === 'all'
+          ? true
+          : formatNominationBranchLabel(n) === branchFilter
+      )
+      .filter((n) => (q ? n.studentName.includes(q) : true))
+      .sort((a, b) => {
+        const tA = new Date(a.createdAt || a.requestDate).getTime();
+        const tB = new Date(b.createdAt || b.requestDate).getTime();
+        return dateSort === 'newest' ? tB - tA : tA - tB;
+      });
+  }, [
+    nominations,
+    circleFilter,
+    statusFilter,
+    examTypeFilter,
+    branchFilter,
+    search,
+    dateSort,
+  ]);
+
+  const selectablePending = useMemo(
+    () => filteredNominations.filter((n) => normalizeStatus(n) === 'pending'),
+    [filteredNominations]
+  );
+
+  // Drop stale selections whenever filtered pending list changes
+  useEffect(() => {
+    const validIds = new Set(selectablePending.map((n) => n.id));
+    setSelectedIds((prev) => {
+      const next = prev.filter((id) => validIds.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [selectablePending]);
+
+  const toggleSelectOne = (id: string) => {
+    setSelectedIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+    );
+  };
+
+  const allPendingSelected =
+    selectablePending.length > 0 && selectedIds.length === selectablePending.length;
+
+  const toggleSelectAllPending = () => {
+    if (allPendingSelected) {
+      setSelectedIds([]);
+    } else {
+      setSelectedIds(selectablePending.map((n) => n.id));
+    }
+  };
+
+  const openResultModalForSingle = (nomination: ExamNomination) => {
+    setOpenMenuId(null);
+    setResultTargets([nomination]);
+    setExamResultChoice(nomination.examResult || 'passed');
+    setExamResultNote(nomination.examResultNote || '');
+  };
+
+  const openResultModalForSelected = () => {
+    const targets = selectablePending.filter((n) => selectedIds.includes(n.id));
+    if (targets.length === 0) return;
+    setResultTargets(targets);
+    setExamResultChoice('passed');
+    setExamResultNote('');
+  };
+
+  const handleConfirmResult = () => {
+    if (resultTargets.length === 0) return;
+    let successCount = 0;
+
+    resultTargets.forEach((nomination) => {
+      const res = repository.updateExamNominationStatus({
+        nominationId: nomination.id,
+        status: 'completed',
+        handledBy: supervisorName || 'مدير المجمع',
+        examResult: examResultChoice,
+        examResultNote: examResultNote.trim() || undefined,
+      });
+      if (res.success) successCount++;
     });
 
-    if (res.success) {
-      showToast(`تم اعتماد الطالب (${nomination.studentName}) كـ «تم الاختبار» بنجاح ✓`, 'success');
+    if (successCount > 0) {
+      const resultText = EXAM_RESULT_LABELS[examResultChoice];
+      showToast(
+        resultTargets.length === 1
+          ? `تم تسجيل نتيجة ${resultTargets[0].studentName} (${resultText})`
+          : `تم تسجيل نتيجة ${successCount} طلاب (${resultText})`,
+        'success'
+      );
+      setResultTargets([]);
+      setExamResultNote('');
+      setSelectedIds([]);
       onUpdate?.();
     } else {
-      showToast(res.message, 'error');
+      showToast('تعذر حفظ نتيجة الاختبار', 'error');
     }
   };
 
@@ -105,9 +249,10 @@ export const ExamRequestsManager: React.FC<ExamRequestsManagerProps> = ({
     });
 
     if (res.success) {
-      showToast('تم إلغاء طلب الاختبار بنجاح', 'info');
+      showToast('تم إلغاء طلب الاختبار', 'info');
       setCancellationTargetId(null);
       setCancellationReason('');
+      setSelectedIds((prev) => prev.filter((id) => id !== cancellationTargetId));
       onUpdate?.();
     } else {
       showToast(res.message, 'error');
@@ -115,6 +260,7 @@ export const ExamRequestsManager: React.FC<ExamRequestsManagerProps> = ({
   };
 
   const handleRevertToPending = (nominationId: string) => {
+    setOpenMenuId(null);
     const res = repository.updateExamNominationStatus({
       nominationId,
       status: 'pending',
@@ -122,14 +268,33 @@ export const ExamRequestsManager: React.FC<ExamRequestsManagerProps> = ({
     });
 
     if (res.success) {
-      showToast('تمت إعادة الطلب إلى قيد الانتظار', 'info');
+      showToast('تمت إعادة الطلب إلى بانتظار الاختبار', 'info');
       onUpdate?.();
     } else {
       showToast(res.message, 'error');
     }
   };
 
-  const handleOpenStudentProfile = (studentId: string, studentNameFallback: string) => {
+  const handleConfirmDelete = () => {
+    if (!deleteTarget) return;
+    const res = repository.deleteExamNomination(
+      deleteTarget.id,
+      supervisorName || 'مدير المجمع'
+    );
+    if (res.success) {
+      showToast(res.message, 'info');
+      setSelectedIds((prev) => prev.filter((id) => id !== deleteTarget.id));
+      setDeleteTarget(null);
+      onUpdate?.();
+    } else {
+      showToast(res.message, 'error');
+    }
+  };
+
+  const handleOpenStudentProfile = (
+    studentId: string,
+    studentNameFallback: string
+  ) => {
     const st = repository.getStudentById(studentId);
     if (st) {
       setSelectedStudent(st);
@@ -138,343 +303,516 @@ export const ExamRequestsManager: React.FC<ExamRequestsManagerProps> = ({
     }
   };
 
+  const summaryTabs: Array<{
+    id: SupervisorExamFilter;
+    label: string;
+    count: number;
+  }> = [
+    { id: 'pending', label: 'بانتظار الاختبار', count: counts.pending },
+    { id: 'completed', label: 'تم الاختبار', count: counts.completed },
+    { id: 'cancelled', label: 'ملغية', count: counts.cancelled },
+    { id: 'all', label: 'الكل', count: counts.total },
+  ];
+
   return (
-    <div className="space-y-3.5">
-      {/* 1. Header & Summary Stats */}
-      <div className="bg-white rounded-2xl p-4 border border-slate-200/90 shadow-2xs space-y-3">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pb-2.5 border-b border-slate-100">
-          <div>
-            <h2 className="text-sm sm:text-base font-black text-slate-900 flex items-center gap-2">
-              <Award className="w-5 h-5 text-amber-500" />
-              <span>طلبات الاختبارات</span>
-            </h2>
-            <p className="text-[11px] text-slate-500 mt-0.5 font-medium">
-              متابعة واعتماد ترشيحات المعلمين لاختبارات الأجزاء القرآنية لطلاب الحلقات
-            </p>
+    <div className="space-y-3">
+      {/* 1. Status Counter Tabs (Clean neutral surface, zero counts gray) */}
+      <div className="grid grid-cols-4 gap-1.5 bg-white p-1.5 rounded-2xl border border-slate-200/90 shadow-2xs">
+        {summaryTabs.map((tab) => {
+          const isActive = statusFilter === tab.id;
+          const isZero = tab.count === 0;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setStatusFilter(tab.id)}
+              className={`py-2 px-1.5 rounded-xl text-center transition-colors cursor-pointer ${
+                isActive
+                  ? 'bg-teal-700 text-white shadow-2xs'
+                  : 'bg-slate-50/80 hover:bg-slate-100 text-slate-700'
+              }`}
+            >
+              <span
+                className={`block text-[10.5px] font-bold truncate ${
+                  isActive ? 'text-teal-50' : 'text-slate-500'
+                }`}
+              >
+                {tab.label}
+              </span>
+              <span
+                className={`block text-base font-black tabular-nums mt-0.5 ${
+                  isActive
+                    ? isZero
+                      ? 'text-teal-200/80'
+                      : 'text-white'
+                    : isZero
+                    ? 'text-slate-400'
+                    : 'text-slate-900'
+                }`}
+              >
+                {tab.count}
+              </span>
+            </button>
+          );
+        })}
+      </div>
+
+      {/* 2. Search, Branch, Exam Type, Circle & Date Sort Bar */}
+      <div className="bg-white rounded-2xl p-2.5 sm:p-3 border border-slate-200/90 shadow-2xs space-y-2">
+        <div className="flex items-center gap-1.5">
+          <div className="relative flex-1 min-w-0">
+            <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="بحث باسم الطالب..."
+              className="w-full pr-9 pl-3 py-1.5 text-xs rounded-xl bg-slate-50 border border-slate-200 focus:bg-white focus:outline-hidden focus:border-teal-600 min-h-[38px]"
+            />
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
-            {counts.pending > 0 ? (
-              <span className="text-xs font-black text-amber-950 bg-amber-100 border border-amber-300 px-3 py-1 rounded-xl shadow-2xs flex items-center gap-1.5 animate-pulse">
-                <span className="w-2 h-2 rounded-full bg-amber-500"></span>
-                <span>{counts.pending} طلبات بانتظار الاختبار</span>
-              </span>
-            ) : (
-              <span className="text-xs font-bold text-slate-500 bg-slate-100 px-3 py-1 rounded-xl">
-                لا توجد طلبات معلقة
-              </span>
-            )}
-          </div>
+          <button
+            type="button"
+            onClick={() =>
+              setDateSort((prev) => (prev === 'newest' ? 'oldest' : 'newest'))
+            }
+            className="min-h-[38px] px-2.5 rounded-xl bg-slate-50 hover:bg-slate-100 border border-slate-200 text-slate-700 text-xs font-bold inline-flex items-center gap-1.5 shrink-0 cursor-pointer transition-colors"
+            title="تبديل ترتيب التاريخ"
+          >
+            <ArrowDownUp className="w-3.5 h-3.5 text-teal-700" />
+            <span>{dateSort === 'newest' ? 'الأحدث' : 'الأقدم'}</span>
+          </button>
         </div>
 
-        {/* 4 Counter Badges */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center text-xs">
-          <button
-            type="button"
-            onClick={() => setStatusFilter('all')}
-            className={`p-2.5 rounded-2xl border transition-all cursor-pointer ${
-              statusFilter === 'all'
-                ? 'bg-teal-800 text-white border-teal-900 font-black shadow-xs'
-                : 'bg-slate-50 hover:bg-slate-100 text-slate-700 border-slate-200'
-            }`}
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
+          <select
+            value={branchFilter}
+            onChange={(e) => setBranchFilter(e.target.value)}
+            aria-label="تصفية حسب الفرع"
+            className="w-full px-2.5 py-1.5 text-xs rounded-xl bg-slate-50 border border-slate-200 text-slate-800 font-bold min-h-[38px] cursor-pointer focus:bg-white focus:outline-hidden focus:border-teal-600"
           >
-            <span className="text-[10px] block opacity-80">إجمالي الطلبات</span>
-            <span className="text-base font-black tabular-nums">{counts.total}</span>
-          </button>
+            <option value="all">كل الفروع</option>
+            {branchOptions.map((branch) => (
+              <option key={branch} value={branch}>
+                {branch}
+              </option>
+            ))}
+          </select>
 
-          <button
-            type="button"
-            onClick={() => setStatusFilter('pending')}
-            className={`p-2.5 rounded-2xl border transition-all cursor-pointer ${
-              statusFilter === 'pending'
-                ? 'bg-amber-500 text-slate-950 border-amber-600 font-black shadow-xs'
-                : 'bg-amber-50/80 hover:bg-amber-100/80 text-amber-950 border-amber-200'
-            }`}
+          <select
+            value={examTypeFilter}
+            onChange={(e) => setExamTypeFilter(e.target.value as 'all' | ExamType)}
+            aria-label="تصفية حسب نوع الاختبار"
+            className="w-full px-2.5 py-1.5 text-xs rounded-xl bg-slate-50 border border-slate-200 text-slate-800 font-bold min-h-[38px] cursor-pointer focus:bg-white focus:outline-hidden focus:border-teal-600"
           >
-            <span className="text-[10px] block opacity-90">بانتظار الاختبار</span>
-            <span className="text-base font-black tabular-nums">{counts.pending}</span>
-          </button>
+            <option value="all">كل أنواع الاختبار</option>
+            <option value="trial">{EXAM_TYPE_LABELS.trial}</option>
+            <option value="association">{EXAM_TYPE_LABELS.association}</option>
+          </select>
 
-          <button
-            type="button"
-            onClick={() => setStatusFilter('completed')}
-            className={`p-2.5 rounded-2xl border transition-all cursor-pointer ${
-              statusFilter === 'completed'
-                ? 'bg-emerald-600 text-white border-emerald-700 font-black shadow-xs'
-                : 'bg-emerald-50/80 hover:bg-emerald-100/80 text-emerald-950 border-emerald-200'
-            }`}
+          <select
+            value={circleFilter}
+            onChange={(e) => setCircleFilter(e.target.value)}
+            aria-label="تصفية حسب الحلقة"
+            className="w-full px-2.5 py-1.5 text-xs rounded-xl bg-slate-50 border border-slate-200 text-slate-800 font-bold min-h-[38px] cursor-pointer focus:bg-white focus:outline-hidden focus:border-teal-600"
           >
-            <span className="text-[10px] block opacity-90">تم الاختبار</span>
-            <span className="text-base font-black tabular-nums">{counts.completed}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setStatusFilter('cancelled')}
-            className={`p-2.5 rounded-2xl border transition-all cursor-pointer ${
-              statusFilter === 'cancelled'
-                ? 'bg-rose-600 text-white border-rose-700 font-black shadow-xs'
-                : 'bg-rose-50/80 hover:bg-rose-100/80 text-rose-950 border-rose-200'
-            }`}
-          >
-            <span className="text-[10px] block opacity-90">ملغية</span>
-            <span className="text-base font-black tabular-nums">{counts.cancelled}</span>
-          </button>
+            <option value="all">جميع الحلقات</option>
+            {circles.map((c) => (
+              <option key={c.id} value={c.id}>
+                {c.teacherName ? `${c.teacherName} · ${c.name}` : c.name}
+              </option>
+            ))}
+          </select>
         </div>
       </div>
 
-      {/* 2. Search & Circle Filter Bar */}
-      <div className="bg-white rounded-2xl p-3 border border-slate-200/90 shadow-2xs flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
-        <div className="relative flex-1">
-          <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
-          <input
-            type="text"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="بحث باسم الطالب..."
-            className="w-full pr-9 pl-3 py-2 text-xs rounded-xl bg-slate-50 border border-slate-200 focus:bg-white focus:outline-hidden focus:border-teal-600 min-h-[38px] shadow-2xs"
-          />
+      {/* 3. Multi-Select Bulk Action Bar (when pending requests exist) */}
+      {selectablePending.length > 0 && (
+        <div className="bg-white rounded-2xl px-3 py-2 border border-slate-200/90 shadow-2xs flex items-center justify-between gap-2 flex-wrap">
+          <label className="inline-flex items-center gap-2 text-xs font-bold text-slate-700 cursor-pointer min-h-[36px]">
+            <input
+              type="checkbox"
+              checked={allPendingSelected}
+              onChange={toggleSelectAllPending}
+              className="w-4 h-4 accent-teal-700 rounded-sm cursor-pointer"
+            />
+            <span>
+              {selectedIds.length > 0
+                ? `تم تحديد ${selectedIds.length} من ${selectablePending.length}`
+                : `تحديد الكل (${selectablePending.length})`}
+            </span>
+          </label>
+
+          {selectedIds.length > 0 && (
+            <button
+              type="button"
+              onClick={openResultModalForSelected}
+              className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-black inline-flex items-center gap-1.5 shadow-2xs cursor-pointer transition-colors"
+            >
+              <CheckCircle2 className="w-4 h-4" />
+              <span>تم اختبار المحدّدين ({selectedIds.length})</span>
+            </button>
+          )}
         </div>
+      )}
 
-        <select
-          value={circleFilter}
-          onChange={(e) => setCircleFilter(e.target.value)}
-          aria-label="تصفية حسب الحلقة"
-          className="sm:w-80 px-3 py-2 text-xs rounded-xl bg-slate-50 border border-slate-200 text-slate-800 font-bold min-h-[38px] shadow-2xs cursor-pointer focus:bg-white focus:outline-hidden focus:border-teal-600 shrink-0"
-        >
-          <option value="all">جميع الحلقات ({circles.length})</option>
-          {circles.map((c) => (
-            <option key={c.id} value={c.id}>
-              {c.teacherName ? `${c.teacherName} · ${c.name}` : c.name}
-            </option>
-          ))}
-        </select>
-      </div>
-
-      {/* 3. Requests List */}
+      {/* 4. Requests List */}
       {filteredNominations.length === 0 ? (
-        <div className="bg-white rounded-2xl p-8 text-center border border-slate-200 text-slate-400 text-xs font-medium space-y-1 shadow-2xs">
-          <p className="font-bold text-slate-600">لا توجد طلبات ترشيح للاختبار تطابق التصفية الحالية.</p>
-          <p className="text-[11px] text-slate-400">
-            عند قيام المعلمين بترشيح طلابهم للاختبار، ستظهر الطلبات هنا مباشرة.
+        <div className="bg-white rounded-2xl p-8 text-center border border-slate-200 text-slate-500 flex flex-col items-center gap-2 shadow-2xs">
+          <BookOpen className="w-7 h-7 text-slate-300" />
+          <p className="text-xs font-bold text-slate-600">
+            لا توجد طلبات اختبار تطابق التصفية الحالية
           </p>
         </div>
       ) : (
-        <div className="space-y-2.5">
-          {filteredNominations.map((nomination: ExamNomination) => {
-            const isPending = nomination.status === 'pending';
-            const isCompleted = nomination.status === 'completed';
-            const isCancelled = nomination.status === 'cancelled';
+        <div className="space-y-2">
+          {filteredNominations.map((nomination) => {
+            const normStatus = normalizeStatus(nomination);
+            const isPending = normStatus === 'pending';
+            const isCompleted = normStatus === 'completed';
+            const isCancelled = normStatus === 'cancelled';
+            const isSelected = selectedIds.includes(nomination.id);
+            const isMenuOpen = openMenuId === nomination.id;
 
             return (
               <div
                 key={nomination.id}
-                className={`bg-white rounded-2xl p-3.5 sm:p-4 border shadow-2xs transition-all space-y-3 ${
-                  isPending
-                    ? 'border-amber-300 bg-amber-50/15'
-                    : isCompleted
-                    ? 'border-emerald-200 bg-emerald-50/10'
-                    : 'border-slate-200 bg-slate-50/40 opacity-80'
+                className={`bg-white rounded-2xl p-3.5 border shadow-2xs transition-colors space-y-2.5 ${
+                  isSelected
+                    ? 'border-teal-500 ring-1 ring-teal-500/20'
+                    : isCancelled
+                    ? 'border-slate-200/80 opacity-85'
+                    : 'border-slate-200/90'
                 }`}
               >
-                {/* Header: Student Info & Status Badge */}
-                <div className="flex items-start justify-between gap-2.5 flex-wrap">
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <div
-                      className={`w-10 h-10 rounded-2xl flex items-center justify-center font-black text-sm shrink-0 border ${
-                        isPending
-                          ? 'bg-amber-100 text-amber-900 border-amber-300'
-                          : isCompleted
-                          ? 'bg-emerald-100 text-emerald-900 border-emerald-300'
-                          : 'bg-slate-100 text-slate-600 border-slate-200'
-                      }`}
-                    >
-                      {isCompleted ? '✓' : isCancelled ? '✕' : '📖'}
-                    </div>
+                {/* Header: Checkbox (if pending) + Student Info + Status Label + ⋮ Menu */}
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex items-start gap-2.5 min-w-0">
+                    {isPending && (
+                      <label className="pt-0.5 flex items-center cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={isSelected}
+                          onChange={() => toggleSelectOne(nomination.id)}
+                          aria-label={`تحديد ${nomination.studentName}`}
+                          className="w-4 h-4 accent-teal-700 rounded-sm cursor-pointer"
+                        />
+                      </label>
+                    )}
 
                     <div className="min-w-0">
-                      {/* Clickable Student Name */}
-                      <div className="flex items-center gap-2 flex-wrap">
+                      <div className="flex items-center gap-1.5 flex-wrap">
                         <button
                           type="button"
                           onClick={() =>
-                            handleOpenStudentProfile(nomination.studentId, nomination.studentName)
+                            handleOpenStudentProfile(
+                              nomination.studentId,
+                              nomination.studentName
+                            )
                           }
-                          className="text-xs sm:text-sm font-black text-slate-900 hover:text-teal-700 hover:underline cursor-pointer transition-colors text-right"
-                          title="انقر لعرض البطاقة الشخصية للطالب وسجله الكامل"
+                          className="text-sm font-black text-slate-900 hover:text-teal-700 hover:underline cursor-pointer text-right"
                         >
                           {nomination.studentName}
                         </button>
+
+                        {/* Compact Result or Cancelled Indicator */}
+                        {isCompleted && nomination.examResult && (
+                          <span
+                            className={`text-[11px] font-extrabold px-2 py-0.5 rounded-lg border ${
+                              nomination.examResult === 'passed'
+                                ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                : 'bg-rose-50 text-rose-800 border-rose-200'
+                            }`}
+                          >
+                            {EXAM_RESULT_LABELS[nomination.examResult]}
+                          </span>
+                        )}
+                        {isCompleted && !nomination.examResult && (
+                          <span className="text-[11px] font-bold text-emerald-700">
+                            · تم الاختبار
+                          </span>
+                        )}
+                        {isCancelled && (
+                          <span className="text-[11px] font-bold text-rose-600">
+                            · ملغي
+                          </span>
+                        )}
                       </div>
 
-                      <p className="truncate mt-0.5 flex flex-wrap items-baseline gap-x-1">
-                        <span className="text-[11px] font-bold text-teal-800">
+                      <p className="text-[11px] text-slate-500 font-medium mt-0.5 truncate">
+                        <span className="font-bold text-slate-700">
                           {nomination.teacherName}
-                        </span>
-                        <span className="text-[10px] text-slate-500 font-medium">
-                          · {nomination.circleName}
-                        </span>
+                        </span>{' '}
+                        · {nomination.circleName}
                       </p>
                     </div>
                   </div>
 
-                  {/* Status Badge and X / Delete button */}
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    {isPending && (
-                      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl text-xs font-black bg-amber-100 text-amber-900 border border-amber-300 shadow-2xs">
-                        <Clock className="w-3.5 h-3.5 text-amber-700" />
-                        <span>بانتظار الاختبار</span>
-                      </span>
-                    )}
-                    {isCompleted && (
-                      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl text-xs font-black bg-emerald-100 text-emerald-900 border border-emerald-300 shadow-2xs">
-                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-700" />
-                        <span>تم الاختبار بنجاح</span>
-                      </span>
-                    )}
-                    {isCancelled && (
-                      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl text-xs font-black bg-rose-100 text-rose-900 border border-rose-300 shadow-2xs">
-                        <XCircle className="w-3.5 h-3.5 text-rose-700" />
-                        <span>ملغي</span>
-                      </span>
-                    )}
-
-                    {/* زر علامة إكس أو حذف من السجل */}
+                  {/* Card ⋮ Menu (Cancel Request, Edit Result, Revert, Delete) */}
+                  <div
+                    className="relative shrink-0"
+                    ref={isMenuOpen ? menuContainerRef : undefined}
+                  >
                     <button
                       type="button"
-                      onClick={() => setDeleteTarget(nomination)}
-                      title="حذف طلب الاختبار من السجل"
-                      aria-label="حذف طلب الاختبار من السجل"
-                      className="w-8 h-8 rounded-xl bg-slate-50 hover:bg-rose-50 text-slate-400 hover:text-rose-600 border border-slate-200/80 hover:border-rose-200 flex items-center justify-center transition-all cursor-pointer shadow-2xs group"
+                      onClick={() =>
+                        setOpenMenuId((prev) =>
+                          prev === nomination.id ? null : nomination.id
+                        )
+                      }
+                      aria-label="خيارات الطلب"
+                      aria-expanded={isMenuOpen}
+                      className="w-9 h-9 rounded-xl text-slate-500 hover:text-slate-800 hover:bg-slate-100 flex items-center justify-center transition-colors cursor-pointer"
                     >
-                      <X className="w-4 h-4 group-hover:scale-110 transition-transform" />
+                      <MoreVertical className="w-4 h-4" />
                     </button>
-                  </div>
-                </div>
 
-                {/* Nomination Details: فرع الاختبار + الملاحظات */}
-                <div className="bg-white p-3 rounded-xl border border-slate-200/80 text-xs text-slate-700 space-y-1.5">
-                  <div className="flex items-center justify-between flex-wrap gap-2">
-                    <div className="flex items-center gap-2">
-                      <span className="font-bold text-slate-500">فرع الاختبار:</span>
-                      <span className="font-black text-amber-950 bg-amber-100/90 border border-amber-300 px-2.5 py-0.5 rounded-lg text-xs sm:text-sm shadow-2xs">
-                        {nomination.partsDescription || getBranchByPartsCount(nomination.partsCount).title}
-                      </span>
-                    </div>
+                    {isMenuOpen && (
+                      <div
+                        role="menu"
+                        className="absolute left-0 mt-1 w-48 bg-white rounded-2xl border border-slate-200 shadow-lg py-1.5 px-1.5 text-right z-30 animate-fade-in"
+                      >
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setOpenMenuId(null);
+                            handleOpenStudentProfile(
+                              nomination.studentId,
+                              nomination.studentName
+                            );
+                          }}
+                          className="w-full min-h-[38px] px-2.5 py-1.5 rounded-xl text-xs font-bold text-slate-700 hover:bg-slate-50 flex items-center gap-2 cursor-pointer"
+                        >
+                          <User className="w-3.5 h-3.5 text-teal-700" />
+                          <span>بطاقة الطالب</span>
+                        </button>
 
-                    <div className="text-[11px] text-slate-400 font-medium">
-                      تاريخ الطلب: {nomination.requestDate}
-                    </div>
-                  </div>
+                        {isCompleted && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => openResultModalForSingle(nomination)}
+                            className="w-full min-h-[38px] px-2.5 py-1.5 rounded-xl text-xs font-bold text-slate-700 hover:bg-slate-50 flex items-center gap-2 cursor-pointer"
+                          >
+                            <Pencil className="w-3.5 h-3.5 text-teal-700" />
+                            <span>تعديل النتيجة</span>
+                          </button>
+                        )}
 
-                  {nomination.partsDescription &&
-                    nomination.partsDescription !== getBranchByPartsCount(nomination.partsCount).title && (
-                      <div className="text-[11px] pt-1 border-t border-slate-100 text-slate-600">
-                        <span className="font-bold text-slate-500">المقرر / السور:</span>{' '}
-                        <span className="font-medium text-slate-900">{nomination.partsDescription}</span>
+                        {!isPending && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => handleRevertToPending(nomination.id)}
+                            className="w-full min-h-[38px] px-2.5 py-1.5 rounded-xl text-xs font-bold text-slate-700 hover:bg-slate-50 flex items-center gap-2 cursor-pointer"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5 text-slate-500" />
+                            <span>إعادة للانتظار</span>
+                          </button>
+                        )}
+
+                        {isPending && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setOpenMenuId(null);
+                              setCancellationTargetId(nomination.id);
+                            }}
+                            className="w-full min-h-[38px] px-2.5 py-1.5 rounded-xl text-xs font-bold text-amber-800 hover:bg-amber-50 flex items-center gap-2 cursor-pointer"
+                          >
+                            <XCircle className="w-3.5 h-3.5 text-amber-700" />
+                            <span>إلغاء الطلب</span>
+                          </button>
+                        )}
+
+                        <div className="my-1 border-t border-slate-100" />
+
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setOpenMenuId(null);
+                            setDeleteTarget(nomination);
+                          }}
+                          className="w-full min-h-[38px] px-2.5 py-1.5 rounded-xl text-xs font-bold text-rose-600 hover:bg-rose-50 flex items-center gap-2 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span>حذف</span>
+                        </button>
                       </div>
                     )}
-
-                  {nomination.notes && (
-                    <div className="text-[11px] pt-1 border-t border-slate-100 text-slate-600">
-                      <span className="font-bold text-slate-500">ملاحظة المعلم:</span>{' '}
-                      <span className="italic">{nomination.notes}</span>
-                    </div>
-                  )}
-
-                  {isCompleted && nomination.completedAt && (
-                    <div className="text-[10px] text-emerald-800 pt-1 border-t border-emerald-100 font-bold flex items-center justify-between">
-                      <span>تم الاختبار والاعتماد بواسطة: {nomination.handledBy || 'مدير المجمع'}</span>
-                      <span>{new Date(nomination.completedAt).toLocaleDateString('ar-SA')}</span>
-                    </div>
-                  )}
-
-                  {isCancelled && nomination.cancellationReason && (
-                    <div className="text-[10px] text-rose-800 pt-1 border-t border-rose-100 font-bold flex items-center justify-between">
-                      <span>سبب الإلغاء: {nomination.cancellationReason}</span>
-                      <span>بواسطة: {nomination.handledBy || 'مدير المجمع'}</span>
-                    </div>
-                  )}
+                  </div>
                 </div>
 
-                {/* Supervisor Action Buttons */}
-                <div className="flex items-center justify-between gap-2 pt-1">
-                  {/* Quick Profile View Trigger */}
-                  <button
-                    type="button"
-                    onClick={() =>
-                      handleOpenStudentProfile(nomination.studentId, nomination.studentName)
-                    }
-                    className="text-xs font-bold text-teal-800 hover:text-teal-950 flex items-center gap-1 cursor-pointer"
-                  >
-                    <User className="w-3.5 h-3.5 text-teal-700" />
-                    <span>عرض بطاقة الطالب وبياناته المسجلة</span>
-                  </button>
-
-                  <div className="flex items-center gap-2">
-                    {isPending && (
+                {/* Metadata Line: Branch · Exam Type · Request Date */}
+                <div className="flex items-center justify-between flex-wrap gap-2 text-xs text-slate-600 pt-1.5 border-t border-slate-100">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className="font-extrabold text-slate-900">
+                      {formatNominationBranchLabel(nomination)}
+                    </span>
+                    {nomination.examType && (
                       <>
-                        {/* Cancel Button */}
-                        <button
-                          type="button"
-                          onClick={() => setCancellationTargetId(nomination.id)}
-                          className="px-3 py-1.5 rounded-xl bg-white hover:bg-rose-50 text-rose-700 border border-rose-200 text-xs font-bold flex items-center gap-1 cursor-pointer transition-colors shadow-2xs"
-                        >
-                          <XCircle className="w-3.5 h-3.5" />
-                          <span>إلغاء الطلب</span>
-                        </button>
-
-                        {/* Mark As Completed Button */}
-                        <button
-                          type="button"
-                          onClick={() => handleMarkCompleted(nomination)}
-                          className="px-4 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black flex items-center gap-1.5 cursor-pointer shadow-xs active:scale-95 transition-all"
-                        >
-                          <CheckCircle2 className="w-4 h-4" />
-                          <span>تم الإختبار</span>
-                        </button>
+                        <span className="text-slate-300">·</span>
+                        <span className="font-bold text-teal-800">
+                          {EXAM_TYPE_LABELS[nomination.examType]}
+                        </span>
                       </>
                     )}
-
-                    {isPending && (
-                      <button
-                        type="button"
-                        onClick={() => setDeleteTarget(nomination)}
-                        className="px-2.5 py-1.5 rounded-xl bg-slate-50 hover:bg-rose-50 text-slate-400 hover:text-rose-600 border border-slate-200/80 hover:border-rose-200 text-xs font-bold flex items-center gap-1 cursor-pointer transition-colors shadow-2xs"
-                        title="حذف هذا الطلب نهائياً من السجل"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                        <span>حذف</span>
-                      </button>
-                    )}
-
-                    {!isPending && (
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => handleRevertToPending(nomination.id)}
-                          className="px-2.5 py-1 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-600 text-[11px] font-bold flex items-center gap-1 cursor-pointer transition-colors"
-                          title="إعادة الطلب لحالة قيد الانتظار"
-                        >
-                          <RotateCcw className="w-3 h-3" />
-                          <span>إعادة للانتظار</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setDeleteTarget(nomination)}
-                          className="px-2.5 py-1 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-[11px] font-bold flex items-center gap-1 cursor-pointer transition-colors"
-                          title="حذف هذا الطلب نهائياً من السجل"
-                        >
-                          <Trash2 className="w-3 h-3" />
-                          <span>حذف من السجل</span>
-                        </button>
-                      </div>
-                    )}
                   </div>
+                  <span className="text-[11px] text-slate-400 font-medium tabular-nums">
+                    {nomination.requestDate}
+                  </span>
                 </div>
+
+                {/* Optional Teacher Notes / Result Note / Cancellation Reason */}
+                {nomination.notes && (
+                  <p className="text-[11px] text-slate-600 bg-slate-50 rounded-xl px-2.5 py-1.5">
+                    <span className="font-bold text-slate-500">ملاحظة المعلم:</span>{' '}
+                    {nomination.notes}
+                  </p>
+                )}
+
+                {isCompleted && nomination.examResultNote && (
+                  <p className="text-[11px] text-slate-700 bg-emerald-50/50 border border-emerald-100 rounded-xl px-2.5 py-1.5">
+                    <span className="font-bold text-emerald-800">ملاحظة الاختبار:</span>{' '}
+                    {nomination.examResultNote}
+                  </p>
+                )}
+
+                {isCancelled && nomination.cancellationReason && (
+                  <p className="text-[11px] text-rose-700 bg-rose-50/50 border border-rose-100 rounded-xl px-2.5 py-1.5">
+                    <span className="font-bold">سبب الإلغاء:</span>{' '}
+                    {nomination.cancellationReason}
+                  </p>
+                )}
+
+                {/* Primary Green Action Button for Pending Requests */}
+                {isPending && (
+                  <div className="pt-1">
+                    <button
+                      type="button"
+                      onClick={() => openResultModalForSingle(nomination)}
+                      className="w-full sm:w-auto min-h-[42px] px-4 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-black inline-flex items-center justify-center gap-1.5 shadow-2xs active:scale-[0.99] transition-all cursor-pointer"
+                    >
+                      <CheckCircle2 className="w-4 h-4" />
+                      <span>تم اختبار الطالب</span>
+                    </button>
+                  </div>
+                )}
               </div>
             );
           })}
+        </div>
+      )}
+
+      {/* Exam Result Recording Modal (Single or Multi-Select) */}
+      {resultTargets.length > 0 && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-3 animate-fade-in select-none">
+          <div className="bg-white rounded-3xl max-w-sm w-full p-5 space-y-4 text-right shadow-2xl border border-slate-200 animate-scale-up">
+            <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-slate-100">
+              <div className="flex items-center gap-2 text-emerald-800 font-black text-sm">
+                <CheckCircle2 className="w-5 h-5 shrink-0 text-emerald-700" />
+                <span>
+                  {resultTargets.length === 1
+                    ? 'تسجيل نتيجة الاختبار'
+                    : `تسجيل نتيجة ${resultTargets.length} طلاب`}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setResultTargets([])}
+                className="w-8 h-8 rounded-xl text-slate-400 hover:text-slate-700 hover:bg-slate-100 flex items-center justify-center cursor-pointer"
+                aria-label="إغلاق"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {resultTargets.length === 1 ? (
+              <div className="bg-slate-50 border border-slate-200/80 rounded-2xl p-3 text-xs space-y-0.5">
+                <div className="font-black text-slate-900">
+                  {resultTargets[0].studentName}
+                </div>
+                <div className="text-slate-600 font-bold">
+                  {formatNominationBranchLabel(resultTargets[0])}
+                  {resultTargets[0].examType
+                    ? ` · ${EXAM_TYPE_LABELS[resultTargets[0].examType]}`
+                    : ''}
+                </div>
+              </div>
+            ) : (
+              <div className="bg-slate-50 border border-slate-200/80 rounded-2xl p-3 text-xs text-slate-700 font-bold">
+                سيتم تطبيق النتيجة المختارة على {resultTargets.length} طلبات محددة.
+              </div>
+            )}
+
+            {/* Result Choice: اجتاز / لم يجتز */}
+            <div className="space-y-1.5">
+              <span className="block text-xs font-extrabold text-slate-700">
+                النتيجة
+              </span>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setExamResultChoice('passed')}
+                  className={`min-h-[44px] rounded-xl border text-xs font-black flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                    examResultChoice === 'passed'
+                      ? 'bg-emerald-700 text-white border-emerald-800 shadow-2xs'
+                      : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                  }`}
+                >
+                  <Check className="w-4 h-4" />
+                  <span>اجتاز</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setExamResultChoice('failed')}
+                  className={`min-h-[44px] rounded-xl border text-xs font-black flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                    examResultChoice === 'failed'
+                      ? 'bg-rose-600 text-white border-rose-700 shadow-2xs'
+                      : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                  }`}
+                >
+                  <X className="w-4 h-4" />
+                  <span>لم يجتز</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Optional Note */}
+            <div className="space-y-1.5">
+              <label className="block text-xs font-extrabold text-slate-700">
+                ملاحظة (اختياري)
+              </label>
+              <textarea
+                value={examResultNote}
+                onChange={(e) => setExamResultNote(e.target.value)}
+                placeholder="مثال: تلاوة متقنة، أو يحتاج مراجعة أواخر الجزء..."
+                maxLength={500}
+                className="w-full p-2.5 text-xs rounded-xl bg-slate-50 border border-slate-200 focus:bg-white focus:outline-hidden focus:border-emerald-600 min-h-[72px]"
+              />
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setResultTargets([])}
+                className="min-h-[40px] px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold cursor-pointer"
+              >
+                تراجع
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmResult}
+                className="min-h-[40px] px-4 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-black cursor-pointer shadow-xs active:scale-95"
+              >
+                حفظ النتيجة
+              </button>
+            </div>
+          </div>
         </div>
       )}
 
@@ -484,18 +822,14 @@ export const ExamRequestsManager: React.FC<ExamRequestsManagerProps> = ({
           <div className="bg-white rounded-3xl max-w-sm w-full p-5 space-y-4 text-right shadow-2xl border border-slate-200 animate-scale-up">
             <div className="flex items-center gap-2 text-rose-700 font-black text-sm">
               <AlertCircle className="w-5 h-5 shrink-0" />
-              <span>تأكيد إلغاء ترشيح الاختبار</span>
+              <span>تأكيد إلغاء طلب الاختبار</span>
             </div>
-
-            <p className="text-xs text-slate-600 leading-relaxed font-medium">
-              هل أنت متأكد من إلغاء هذا الطلب؟ يمكنك كتابة سبب الإلغاء ليظهر في السجل:
-            </p>
 
             <textarea
               value={cancellationReason}
               onChange={(e) => setCancellationReason(e.target.value)}
-              placeholder="سبب الإلغاء (مثال: عدم اكتمال الحفظ، تأجيل الموعد)..."
-              className="w-full p-2.5 text-xs rounded-xl bg-slate-50 border border-slate-200 focus:bg-white focus:outline-hidden focus:border-rose-500 min-h-[60px]"
+              placeholder="سبب الإلغاء (اختياري)..."
+              className="w-full p-2.5 text-xs rounded-xl bg-slate-50 border border-slate-200 focus:bg-white focus:outline-hidden focus:border-rose-500 min-h-[64px]"
             />
 
             <div className="flex items-center justify-end gap-2 pt-1">
@@ -505,14 +839,14 @@ export const ExamRequestsManager: React.FC<ExamRequestsManagerProps> = ({
                   setCancellationTargetId(null);
                   setCancellationReason('');
                 }}
-                className="px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold cursor-pointer"
+                className="min-h-[40px] px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold cursor-pointer"
               >
                 تراجع
               </button>
               <button
                 type="button"
                 onClick={handleConfirmCancel}
-                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-black cursor-pointer shadow-xs active:scale-95"
+                className="min-h-[40px] px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-black cursor-pointer shadow-xs active:scale-95"
               >
                 تأكيد الإلغاء
               </button>
@@ -521,21 +855,21 @@ export const ExamRequestsManager: React.FC<ExamRequestsManagerProps> = ({
         </div>
       )}
 
-      {/* Delete Confirmation Modal for Exam Requests */}
+      {/* Delete Confirmation Modal */}
       {deleteTarget && (
         <ConfirmationModal
           isOpen={!!deleteTarget}
           onClose={() => setDeleteTarget(null)}
           onConfirm={handleConfirmDelete}
-          title="حذف طلب الاختبار من السجل"
-          message={`هل أنت متأكد من رغبتك في حذف طلب اختبار الطالب (${deleteTarget.studentName}) - ${deleteTarget.partsCount} ${deleteTarget.partsCount === 1 ? 'جزء' : 'أجزاء'} نهائياً من سجل طلبات الاختبارات؟`}
-          confirmText="نعم، حذف من السجل"
+          title="حذف طلب الاختبار"
+          message={`هل أنت متأكد من حذف طلب اختبار الطالب (${deleteTarget.studentName}) - ${formatNominationBranchLabel(deleteTarget)} نهائياً من السجل؟`}
+          confirmText="نعم، حذف"
           cancelText="إلغاء"
           type="danger"
         />
       )}
 
-      {/* Student Profile Modal on Clicking Student Name */}
+      {/* Student Profile Modal */}
       {selectedStudent && (
         <StudentProfileModal
           student={selectedStudent}

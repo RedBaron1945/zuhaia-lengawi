@@ -28,11 +28,15 @@ import {
   UserX,
   Award,
   Layers,
+  X,
+  RotateCcw,
+  RefreshCw,
 } from 'lucide-react';
 import logoZuhaia from '../../assets/logo-zuhaia-transparent.png';
 import { FirestoreStatusBadge } from '../common/FirestoreStatusBadge';
 import { ExamNominationModal } from './ExamNominationModal';
 import { SupportInboxButton } from '../support/SupportInboxButton';
+import { useFirestoreSyncStatus } from '../../hooks/useFirestoreSyncStatus';
 
 interface TeacherViewProps {
   currentUser: User;
@@ -51,18 +55,126 @@ type StudentCriterionDraft = {
 interface CriterionRowDef {
   key: CriterionType;
   label: string;
+  description: string;
   fullVal: any; // 'early' or 2
   partialVal: any; // 'late' or 1
   zeroVal: any; // 'absent' or 0
 }
 
 const CRITERIA_ROWS: CriterionRowDef[] = [
-  { key: 'attendance', label: 'الحضور', fullVal: 'early', partialVal: 'late', zeroVal: 'absent' },
-  { key: 'memorization', label: 'الحفظ', fullVal: 2, partialVal: 1, zeroVal: 0 },
-  { key: 'revision', label: 'المراجعة', fullVal: 2, partialVal: 1, zeroVal: 0 },
-  { key: 'discipline', label: 'الانضباط', fullVal: 2, partialVal: 1, zeroVal: 0 },
-  { key: 'uniform', label: 'الزي', fullVal: 2, partialVal: 1, zeroVal: 0 },
+  {
+    key: 'attendance',
+    label: 'الحضور',
+    description: '2: حضور مبكر · 1: حضور متأخر · 0: غائب',
+    fullVal: 'early',
+    partialVal: 'late',
+    zeroVal: 'absent',
+  },
+  {
+    key: 'memorization',
+    label: 'الحفظ',
+    description: '2: حفظ متقن كامل · 1: حفظ جزئي · 0: لم يحفظ',
+    fullVal: 2,
+    partialVal: 1,
+    zeroVal: 0,
+  },
+  {
+    key: 'revision',
+    label: 'المراجعة',
+    description: '2: مراجعة متقنة كاملة · 1: مراجعة جزئية · 0: لم يراجع',
+    fullVal: 2,
+    partialVal: 1,
+    zeroVal: 0,
+  },
+  {
+    key: 'discipline',
+    label: 'الانضباط',
+    description: '2: منضبط وهادئ · 1: متوسط · 0: غير منضبط',
+    fullVal: 2,
+    partialVal: 1,
+    zeroVal: 0,
+  },
+  {
+    key: 'uniform',
+    label: 'الزي',
+    description: '2: ملتزم بالزي كاملاً · 1: ملاحظة بسيطة · 0: غير ملتزم',
+    fullVal: 2,
+    partialVal: 1,
+    zeroVal: 0,
+  },
 ];
+
+function isStudentAbsentDraft(d?: StudentCriterionDraft): boolean {
+  if (!d) return false;
+  return (
+    d.attendance === 'absent' &&
+    d.memorization === 0 &&
+    d.revision === 0 &&
+    d.discipline === 0 &&
+    d.uniform === 0
+  );
+}
+
+function getStudentScoreTotal(d?: StudentCriterionDraft): number {
+  if (!d) return 0;
+  let score = 0;
+  if (d.attendance === 'early') score += 2;
+  else if (d.attendance === 'late') score += 1;
+  if (typeof d.memorization === 'number') score += d.memorization;
+  if (typeof d.revision === 'number') score += d.revision;
+  if (typeof d.discipline === 'number') score += d.discipline;
+  if (typeof d.uniform === 'number') score += d.uniform;
+  return score;
+}
+
+function getMissingCriteria(d?: StudentCriterionDraft): CriterionRowDef[] {
+  if (!d) return CRITERIA_ROWS;
+  return CRITERIA_ROWS.filter((row) => d[row.key] === null || d[row.key] === undefined);
+}
+
+const TEACHER_UNSYNCED_EVALS_KEY = 'zuhaia_teacher_unsynced_evals_v1';
+
+interface PendingStudentSync {
+  studentId: string;
+  circleId: string;
+  date: string;
+  teacherName: string;
+  teacherId?: string;
+  draft: StudentCriterionDraft;
+}
+
+function loadUnsyncedQueue(): Map<string, PendingStudentSync> {
+  const map = new Map<string, PendingStudentSync>();
+  try {
+    const raw = localStorage.getItem(TEACHER_UNSYNCED_EVALS_KEY);
+    if (!raw) return map;
+    const parsed = JSON.parse(raw) as Record<string, PendingStudentSync>;
+    Object.entries(parsed).forEach(([key, entry]) => {
+      if (entry && entry.studentId && entry.date && entry.draft) {
+        map.set(key, entry);
+      }
+    });
+  } catch {
+    // ignore corrupted local cache
+  }
+  return map;
+}
+
+function saveUnsyncedQueue(map: Map<string, PendingStudentSync>): void {
+  try {
+    if (map.size === 0) {
+      localStorage.removeItem(TEACHER_UNSYNCED_EVALS_KEY);
+      return;
+    }
+    const obj: Record<string, PendingStudentSync> = {};
+    map.forEach((val, key) => {
+      obj[key] = val;
+    });
+    localStorage.setItem(TEACHER_UNSYNCED_EVALS_KEY, JSON.stringify(obj));
+  } catch {
+    // ignore quota errors
+  }
+}
 
 function formatArabicStudentsCount(count: number): string {
   const mod100 = count % 100;
@@ -211,10 +323,77 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
 
   const [activeTab, setActiveTab] = useState<'daily' | 'weekly_summary' | 'students_list'>('daily');
   const [searchQuery, setSearchQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'incomplete' | 'absent'>('all');
 
   // Cards are collapsed (null) by default. The selected student card can be folded anytime by tapping it again.
   const [expandedStudentId, setExpandedStudentId] = useState<string | null>(null);
   const [showNominationModal, setShowNominationModal] = useState(false);
+
+  // Live sync status, 8-second undo banner, save indicator & criterion tooltip
+  const syncInfo = useFirestoreSyncStatus();
+  const syncStatusRef = useRef(syncInfo.status);
+  syncStatusRef.current = syncInfo.status;
+
+  const [undoBanner, setUndoBanner] = useState<{
+    message: string;
+    previousDrafts: Record<string, StudentCriterionDraft>;
+    targetStudentId?: string;
+    secondsLeft: number;
+  } | null>(null);
+  const unsyncedQueueRef = useRef<Map<string, PendingStudentSync>>(loadUnsyncedQueue());
+  const recentSyncedEntriesRef = useRef<Map<string, { entry: PendingStudentSync; at: number }>>(new Map());
+  const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'failed'>(() =>
+    unsyncedQueueRef.current.size > 0 ? 'failed' : 'idle'
+  );
+
+  const headerMenuRef = useRef<HTMLDivElement>(null);
+  const undoIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const autoAdvanceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const cardRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const criterionRowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+
+  const clearUndoTimer = useCallback(() => {
+    if (undoIntervalRef.current) {
+      clearInterval(undoIntervalRef.current);
+      undoIntervalRef.current = null;
+    }
+  }, []);
+
+  const dismissUndoBanner = useCallback(() => {
+    clearUndoTimer();
+    setUndoBanner(null);
+  }, [clearUndoTimer]);
+
+  // Close header dropdown menu on outside click or Escape
+  useEffect(() => {
+    const handlePointerDownOutside = (e: MouseEvent | TouchEvent) => {
+      const target = e.target as Node;
+      if (showHeaderMenu && headerMenuRef.current && !headerMenuRef.current.contains(target)) {
+        setShowHeaderMenu(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setShowHeaderMenu(false);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDownOutside);
+    document.addEventListener('touchstart', handlePointerDownOutside);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDownOutside);
+      document.removeEventListener('touchstart', handlePointerDownOutside);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [showHeaderMenu]);
+
+  // Cleanup UI timers on unmount
+  useEffect(() => {
+    return () => {
+      clearUndoTimer();
+      if (autoAdvanceTimerRef.current) clearTimeout(autoAdvanceTimerRef.current);
+    };
+  }, [clearUndoTimer]);
 
 
   // Sync circle if currentUser changes
@@ -266,11 +445,6 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
     }
     setSelectedDate(date);
   };
-
-  // Filter students by search
-  const circleStudents: Student[] = searchQuery.trim()
-    ? allCircleStudents.filter((s: Student) => s.name.toLowerCase().includes(searchQuery.trim().toLowerCase()))
-    : allCircleStudents;
 
   const currentStudentIds = new Set(allCircleStudents.map((s: Student) => s.id));
 
@@ -358,6 +532,15 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
         };
       }
     });
+
+    // Preserve any locally-queued offline/failed edits on top
+    const circleSet = new Set(circleIds);
+    unsyncedQueueRef.current.forEach((queued) => {
+      if (circleSet.has(queued.circleId) && queued.date === date && result[queued.studentId]) {
+        result[queued.studentId] = { ...queued.draft };
+      }
+    });
+
     return result;
   };
 
@@ -370,25 +553,23 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
   const isLocalActionRef = useRef(false);
 
   // Per-student 1200ms debounced sync buffer so 5 criterion taps flush as 1 Firestore cycle
-  interface PendingStudentSync {
-    studentId: string;
-    circleId: string;
-    date: string;
-    teacherName: string;
-    teacherId?: string;
-    draft: StudentCriterionDraft;
-  }
   const EVAL_SYNC_DEBOUNCE_MS = 1200;
   const pendingSyncTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const pendingStudentSyncsRef = useRef<Map<string, PendingStudentSync>>(new Map());
 
-  const persistSingleStudentDraft = (entry: PendingStudentSync) => {
+  const isConnectionOfflineOrErrored = useCallback(() => {
+    const browserOffline = typeof navigator !== 'undefined' && !navigator.onLine;
+    return browserOffline || syncStatusRef.current === 'offline' || syncStatusRef.current === 'error';
+  }, []);
+
+  const persistSingleStudentDraft = useCallback((entry: PendingStudentSync): boolean => {
     try {
       localStorage.removeItem(`teacher_daily_draft_${entry.circleId}_${entry.date}`);
     } catch {
       // ignore
     }
 
+    const syncKey = `${entry.circleId}::${entry.date}::${entry.studentId}`;
     const d = entry.draft;
     const hasAny =
       (d.attendance !== null && d.attendance !== undefined) ||
@@ -397,28 +578,46 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
       (d.discipline !== null && d.discipline !== undefined) ||
       (d.uniform !== null && d.uniform !== undefined);
 
-    if (hasAny) {
-      repository.saveDailyEvaluation({
-        studentId: entry.studentId,
-        circleId: entry.circleId,
-        date: entry.date,
-        dayName: getArabicDayName(entry.date),
-        attendance: d.attendance ?? null,
-        disciplineScore: typeof d.discipline === 'number' ? d.discipline : null,
-        uniformScore: typeof d.uniform === 'number' ? d.uniform : null,
-        memorizationScore: typeof d.memorization === 'number' ? d.memorization : null,
-        revisionScore: typeof d.revision === 'number' ? d.revision : null,
-        teacherName: entry.teacherName,
-        teacherId: entry.teacherId,
-      });
-    } else {
-      repository.deleteDailyEvaluation({
-        studentId: entry.studentId,
-        date: entry.date,
-        teacherName: entry.teacherName,
-      });
+    let localOk = true;
+    try {
+      if (hasAny) {
+        const res = repository.saveDailyEvaluation({
+          studentId: entry.studentId,
+          circleId: entry.circleId,
+          date: entry.date,
+          dayName: getArabicDayName(entry.date),
+          attendance: d.attendance ?? null,
+          disciplineScore: typeof d.discipline === 'number' ? d.discipline : null,
+          uniformScore: typeof d.uniform === 'number' ? d.uniform : null,
+          memorizationScore: typeof d.memorization === 'number' ? d.memorization : null,
+          revisionScore: typeof d.revision === 'number' ? d.revision : null,
+          teacherName: entry.teacherName,
+          teacherId: entry.teacherId,
+        });
+        localOk = res.success;
+      } else {
+        const res = repository.deleteDailyEvaluation({
+          studentId: entry.studentId,
+          date: entry.date,
+          teacherName: entry.teacherName,
+        });
+        localOk = res.success;
+      }
+    } catch {
+      localOk = false;
     }
-  };
+
+    if (!localOk || isConnectionOfflineOrErrored()) {
+      unsyncedQueueRef.current.set(syncKey, entry);
+      saveUnsyncedQueue(unsyncedQueueRef.current);
+      return false;
+    }
+
+    unsyncedQueueRef.current.delete(syncKey);
+    saveUnsyncedQueue(unsyncedQueueRef.current);
+    recentSyncedEntriesRef.current.set(syncKey, { entry, at: Date.now() });
+    return true;
+  }, [isConnectionOfflineOrErrored]);
 
   const flushPendingSyncs = useCallback(() => {
     pendingSyncTimersRef.current.forEach((timerId) => clearTimeout(timerId));
@@ -429,9 +628,111 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
     pendingStudentSyncsRef.current.clear();
 
     isLocalActionRef.current = true;
-    entries.forEach((entry) => persistSingleStudentDraft(entry));
+    let allSynced = true;
+    entries.forEach((entry) => {
+      if (!persistSingleStudentDraft(entry)) {
+        allSynced = false;
+      }
+    });
+    setSaveStatus(allSynced && unsyncedQueueRef.current.size === 0 ? 'saved' : 'failed');
     setTick((t) => t + 1);
-  }, []);
+  }, [persistSingleStudentDraft]);
+
+  const retryUnsyncedEntries = useCallback(
+    (manual = false) => {
+      const browserOffline = typeof navigator !== 'undefined' && !navigator.onLine;
+      if (browserOffline) {
+        setSaveStatus('failed');
+        if (manual) {
+          showToast('لا يوجد اتصال حالياً — تعديلاتك محفوظة محلياً وستُزامن تلقائياً عند عودة الاتصال', 'info');
+        }
+        return;
+      }
+
+      // First flush any pending debounced edits
+      pendingSyncTimersRef.current.forEach((timerId) => clearTimeout(timerId));
+      pendingSyncTimersRef.current.clear();
+      pendingStudentSyncsRef.current.forEach((entry, key) => {
+        unsyncedQueueRef.current.set(key, entry);
+      });
+      pendingStudentSyncsRef.current.clear();
+
+      if (unsyncedQueueRef.current.size === 0) {
+        setSaveStatus('saved');
+        return;
+      }
+
+      setSaveStatus('saving');
+      const entries = Array.from(unsyncedQueueRef.current.values());
+      // Temporarily allow retry even if syncStatusRef was 'error' (user explicitly retrying while online)
+      const prevStatus = syncStatusRef.current;
+      if (prevStatus === 'error') {
+        syncStatusRef.current = 'connected';
+      }
+
+      isLocalActionRef.current = true;
+      let allSynced = true;
+      entries.forEach((entry) => {
+        if (!persistSingleStudentDraft(entry)) {
+          allSynced = false;
+        }
+      });
+
+      if (allSynced && unsyncedQueueRef.current.size === 0) {
+        setSaveStatus('saved');
+        setTick((t) => t + 1);
+      } else {
+        setSaveStatus('failed');
+      }
+    },
+    [persistSingleStudentDraft, showToast]
+  );
+
+  // Detect Firestore sync errors or disconnect shortly after local writes, and auto-sync upon reconnect
+  useEffect(() => {
+    const now = Date.now();
+    if (syncInfo.status === 'offline' || syncInfo.status === 'error') {
+      let movedAny = false;
+      recentSyncedEntriesRef.current.forEach(({ entry, at }, key) => {
+        if (now - at <= 15000) {
+          unsyncedQueueRef.current.set(key, entry);
+          movedAny = true;
+        }
+      });
+      if (movedAny) {
+        saveUnsyncedQueue(unsyncedQueueRef.current);
+      }
+      if (unsyncedQueueRef.current.size > 0 || pendingStudentSyncsRef.current.size > 0 || movedAny) {
+        setSaveStatus('failed');
+      }
+    } else if (syncInfo.status === 'connected' && syncInfo.isOnline) {
+      if (unsyncedQueueRef.current.size > 0) {
+        retryUnsyncedEntries(false);
+      }
+    }
+  }, [syncInfo.status, syncInfo.isOnline, retryUnsyncedEntries]);
+
+  // Listen to browser online/offline transitions for immediate local feedback & auto-sync
+  useEffect(() => {
+    const handleOnline = () => {
+      if (unsyncedQueueRef.current.size > 0 || pendingStudentSyncsRef.current.size > 0) {
+        retryUnsyncedEntries(false);
+      }
+    };
+    const handleOffline = () => {
+      if (pendingStudentSyncsRef.current.size > 0) {
+        flushPendingSyncs();
+      } else if (unsyncedQueueRef.current.size > 0) {
+        setSaveStatus('failed');
+      }
+    };
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, [flushPendingSyncs, retryUnsyncedEntries]);
 
   const scheduleStudentSync = (studentId: string, studentDraft: StudentCriterionDraft) => {
     const studentCircleId =
@@ -444,14 +745,27 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
       clearTimeout(existingTimer);
     }
 
-    pendingStudentSyncsRef.current.set(syncKey, {
+    const entry: PendingStudentSync = {
       studentId,
       circleId: studentCircleId,
       date: selectedDate,
       teacherName: targetCircleObj.teacherName,
       teacherId: targetCircleObj.teacherId,
       draft: studentDraft,
-    });
+    };
+
+    // If already offline, persist locally right away and surface the retry indicator immediately
+    if (isConnectionOfflineOrErrored()) {
+      pendingStudentSyncsRef.current.delete(syncKey);
+      isLocalActionRef.current = true;
+      persistSingleStudentDraft(entry);
+      setSaveStatus('failed');
+      setTick((t) => t + 1);
+      return;
+    }
+
+    setSaveStatus('saving');
+    pendingStudentSyncsRef.current.set(syncKey, entry);
 
     const timer = setTimeout(() => {
       pendingSyncTimersRef.current.delete(syncKey);
@@ -460,7 +774,12 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
       if (!pending) return;
 
       isLocalActionRef.current = true;
-      persistSingleStudentDraft(pending);
+      const synced = persistSingleStudentDraft(pending);
+      if (!synced || unsyncedQueueRef.current.size > 0) {
+        setSaveStatus('failed');
+      } else if (pendingStudentSyncsRef.current.size === 0) {
+        setSaveStatus('saved');
+      }
       setTick((t) => t + 1);
     }, EVAL_SYNC_DEBOUNCE_MS);
 
@@ -500,6 +819,13 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
         .filter((s: Student) => freshCircleIdsSet.has(s.circleId) && s.active !== false);
       setDraftEvaluations(getInitialDrafts(selectedDate, freshStudents, freshCircleIds));
       setExpandedStudentId(null);
+      setStatusFilter('all');
+      setSaveStatus(unsyncedQueueRef.current.size > 0 ? 'failed' : 'idle');
+      dismissUndoBanner();
+      if (autoAdvanceTimerRef.current) {
+        clearTimeout(autoAdvanceTimerRef.current);
+        autoAdvanceTimerRef.current = null;
+      }
     } else if (!isLocalActionRef.current) {
       // Re-sync from external change (e.g. Firestore remote snapshot), preserving any unsynced buffered local taps
       const freshStudents = repository
@@ -514,7 +840,30 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
       setDraftEvaluations(nextDrafts);
     }
     isLocalActionRef.current = false;
-  }, [selectedDate, activeCircleKey, tick]);
+  }, [selectedDate, activeCircleKey, tick, dismissUndoBanner]);
+
+  // Open expanded card directly onto the student's first missing criterion
+  useEffect(() => {
+    if (!expandedStudentId) return;
+    const missing = getMissingCriteria(draftEvaluations[expandedStudentId]);
+    const firstMissingKey = missing[0]?.key;
+    const rafId = requestAnimationFrame(() => {
+      if (firstMissingKey) {
+        const rowEl = criterionRowRefs.current.get(`${expandedStudentId}::${firstMissingKey}`);
+        if (rowEl) {
+          rowEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          return;
+        }
+      }
+      const cardEl = cardRefs.current.get(expandedStudentId);
+      if (cardEl) {
+        cardEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      }
+    });
+    return () => cancelAnimationFrame(rafId);
+    // Scroll only when the expanded student changes, not on every button tap inside the same card
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [expandedStudentId]);
 
   // Helper: count recorded criteria for a student
   const getStudentRecordedCount = (studentId: string, drafts: Record<string, StudentCriterionDraft> = draftEvaluations) => {
@@ -530,20 +879,42 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
   };
 
   // Reflect buffered drafts immediately in DateNavigator & Calendar counts for selectedDate
-  {
-    let bufferedCompleted = 0;
-    let bufferedRecorded = 0;
-    allCircleStudents.forEach((s) => {
-      const cnt = getStudentRecordedCount(s.id, draftEvaluations);
-      if (cnt > 0) bufferedRecorded++;
-      if (cnt === 5) bufferedCompleted++;
+  let bufferedCompletedToday = 0;
+  let bufferedRecordedToday = 0;
+  let incompleteTodayCount = 0;
+  let absentTodayCount = 0;
+
+  allCircleStudents.forEach((s) => {
+    const d = draftEvaluations[s.id];
+    const cnt = getStudentRecordedCount(s.id, draftEvaluations);
+    if (cnt > 0) bufferedRecordedToday++;
+    if (cnt === 5) bufferedCompletedToday++;
+    else incompleteTodayCount++;
+    if (isStudentAbsentDraft(d)) absentTodayCount++;
+  });
+
+  dayEvaluationCounts[selectedDate] = {
+    completed: bufferedCompletedToday,
+    recorded: bufferedRecordedToday,
+    total: allCircleStudents.length,
+  };
+
+  // Filtered list of students for the daily recording tab (search + status filter chip)
+  const circleStudents: Student[] = useMemo(() => {
+    const normalizedSearch = searchQuery.trim().toLowerCase();
+    return allCircleStudents.filter((s: Student) => {
+      if (normalizedSearch && !s.name.toLowerCase().includes(normalizedSearch)) {
+        return false;
+      }
+      if (statusFilter === 'incomplete') {
+        return getStudentRecordedCount(s.id, draftEvaluations) < 5;
+      }
+      if (statusFilter === 'absent') {
+        return isStudentAbsentDraft(draftEvaluations[s.id]);
+      }
+      return true;
     });
-    dayEvaluationCounts[selectedDate] = {
-      completed: bufferedCompleted,
-      recorded: bufferedRecorded,
-      total: allCircleStudents.length,
-    };
-  }
+  }, [allCircleStudents, searchQuery, statusFilter, draftEvaluations]);
 
   // Immediate bulk/single-student persistence (flushes pending debounce timers first)
   const autoSyncToStorage = (
@@ -570,12 +941,13 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
       ? allCircleStudents.filter((s) => s.id === targetStudentId)
       : allCircleStudents;
 
+    let allSynced = true;
     studentsToProcess.forEach((student) => {
       const d = updatedDrafts[student.id];
       if (!d) return;
       const targetCircleObj =
         activeTeacherCircles.find((c) => c.id === student.circleId) || selectedCircle;
-      persistSingleStudentDraft({
+      const ok = persistSingleStudentDraft({
         studentId: student.id,
         circleId: student.circleId || selectedCircle.id,
         date: selectedDate,
@@ -583,8 +955,10 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
         teacherId: targetCircleObj.teacherId,
         draft: d,
       });
+      if (!ok) allSynced = false;
     });
 
+    setSaveStatus(allSynced && unsyncedQueueRef.current.size === 0 ? 'saved' : 'failed');
     setTick((t) => t + 1);
   };
 
@@ -611,85 +985,82 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
     scheduleStudentSync(studentId, clearedDraft);
   };
 
-  // Dedicated double-click handler on any criterion button: unconditionally resets that item to null
-  const handleDoubleClickCriterion = (studentId: string, key: CriterionType) => {
-    if (!isSelectedDateRecordable) return;
-
-    const current = draftEvaluations[studentId] || {
-      attendance: null,
-      memorization: null,
-      revision: null,
-      discipline: null,
-      uniform: null,
-    };
-
-    const updatedStudent: StudentCriterionDraft = {
-      ...current,
-      [key]: null,
-    };
-
-    const updated: Record<string, StudentCriterionDraft> = {
-      ...draftEvaluations,
-      [studentId]: updatedStudent,
-    };
-
-    setDraftEvaluations(updated);
-    scheduleStudentSync(studentId, updatedStudent);
-  };
-
-  // Button «الكل كامل ✅» at the top - with two clicks/second click, it undoes/resets for all!
-  const handleFillAllFullScore = () => {
-    if (!isSelectedDateRecordable) {
-      showToast(getLockedDateToastMessage(selectedDate, todayISO), 'error');
-      return;
-    }
-
-    // Check if already all students are full score: if so, second click resets / undoes!
-    const allAreFull = allCircleStudents.length > 0 && allCircleStudents.every((s) => {
-      const d = draftEvaluations[s.id];
-      return (
-        d &&
-        d.attendance === 'early' &&
-        d.memorization === 2 &&
-        d.revision === 2 &&
-        d.discipline === 2 &&
-        d.uniform === 2
-      );
+  // Start an 8-second undo banner with snapshot for bulk actions or single-student absence
+  const startUndoBanner = (
+    message: string,
+    previousDrafts: Record<string, StudentCriterionDraft>,
+    targetStudentId?: string
+  ) => {
+    clearUndoTimer();
+    const snapshot: Record<string, StudentCriterionDraft> = {};
+    Object.entries(previousDrafts).forEach(([id, draft]) => {
+      snapshot[id] = { ...draft };
     });
 
-    if (allAreFull) {
-      const updated: Record<string, StudentCriterionDraft> = { ...draftEvaluations };
-      allCircleStudents.forEach((s) => {
-        updated[s.id] = {
-          attendance: null,
-          memorization: null,
-          revision: null,
-          discipline: null,
-          uniform: null,
-        };
+    setUndoBanner({ message, previousDrafts: snapshot, targetStudentId, secondsLeft: 8 });
+
+    undoIntervalRef.current = setInterval(() => {
+      setUndoBanner((prev) => {
+        if (!prev) {
+          clearUndoTimer();
+          return null;
+        }
+        if (prev.secondsLeft <= 1) {
+          clearUndoTimer();
+          return null;
+        }
+        return { ...prev, secondsLeft: prev.secondsLeft - 1 };
       });
-      setDraftEvaluations(updated);
-      autoSyncToStorage(updated);
+    }, 1000);
+  };
+
+  const handleUndoBulkAction = () => {
+    if (!undoBanner) return;
+    const { previousDrafts, targetStudentId } = undoBanner;
+    dismissUndoBanner();
+
+    if (targetStudentId) {
+      const priorStudentDraft = previousDrafts[targetStudentId] || {
+        attendance: null,
+        memorization: null,
+        revision: null,
+        discipline: null,
+        uniform: null,
+      };
+      const restored: Record<string, StudentCriterionDraft> = {
+        ...draftEvaluations,
+        [targetStudentId]: priorStudentDraft,
+      };
+      setDraftEvaluations(restored);
+      autoSyncToStorage(restored, targetStudentId);
+      setExpandedStudentId(targetStudentId);
       return;
     }
 
-    const updated: Record<string, StudentCriterionDraft> = { ...draftEvaluations };
-    allCircleStudents.forEach((s) => {
-      updated[s.id] = {
-        attendance: 'early',
-        memorization: 2,
-        revision: 2,
-        discipline: 2,
-        uniform: 2,
-      };
-    });
-
-    setDraftEvaluations(updated);
-    autoSyncToStorage(updated);
+    setDraftEvaluations(previousDrafts);
+    autoSyncToStorage(previousDrafts);
   };
 
-  // Direct selection of 2 / 1 / 0 buttons with toggle-to-unselect capability
-  // Clicking the selected button a second time (نقرتين) unselects it and resets to null!
+  // Auto-collapse completed card and open the next student card smoothly
+  const scheduleAutoAdvance = (completedStudentId: string) => {
+    if (autoAdvanceTimerRef.current) {
+      clearTimeout(autoAdvanceTimerRef.current);
+      autoAdvanceTimerRef.current = null;
+    }
+
+    const currentIdx = circleStudents.findIndex((s) => s.id === completedStudentId);
+    const nextStudent =
+      currentIdx >= 0 && currentIdx + 1 < circleStudents.length
+        ? circleStudents[currentIdx + 1]
+        : null;
+
+    autoAdvanceTimerRef.current = setTimeout(() => {
+      autoAdvanceTimerRef.current = null;
+      setExpandedStudentId(nextStudent ? nextStudent.id : null);
+    }, 220);
+  };
+
+  // Direct selection of 2 / 1 / 0 buttons — tapping the selected value unselects it
   const handleSelectCriterionValue = (
     studentId: string,
     key: CriterionType,
@@ -708,8 +1079,8 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
       uniform: null,
     };
 
+    const prevCount = getStudentRecordedCount(studentId, draftEvaluations);
     const isAlreadySelected = current[key] === targetVal;
-    // With two clicks / clicking the selected button again, it resets it to null!
     const nextVal = isAlreadySelected ? null : targetVal;
 
     const updatedStudent: StudentCriterionDraft = {
@@ -722,12 +1093,17 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
       [studentId]: updatedStudent,
     };
 
+    const nextCount = getStudentRecordedCount(studentId, updated);
+
     setDraftEvaluations(updated);
     scheduleStudentSync(studentId, updatedStudent);
+
+    if (prevCount < 5 && nextCount === 5 && expandedStudentId === studentId) {
+      scheduleAutoAdvance(studentId);
+    }
   };
 
-  // Text button «غائب» sets all 5 items to 0 (absent / 0 / 0 / 0 / 0)
-  // If already absent, clicking it again (second click) undoes the absence!
+  // Mark student absent (sets all 5 criteria to absent/0) with 8-second Undo; second click clears
   const handleMarkStudentAbsent = (studentId: string, studentName: string) => {
     if (!isSelectedDateRecordable) {
       showToast(getLockedDateToastMessage(selectedDate, todayISO), 'error');
@@ -735,19 +1111,12 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
     }
 
     const current = draftEvaluations[studentId];
-    const isAlreadyAbsent =
-      current?.attendance === 'absent' &&
-      current?.memorization === 0 &&
-      current?.revision === 0 &&
-      current?.discipline === 0 &&
-      current?.uniform === 0;
-
-    if (isAlreadyAbsent) {
-      // Second click: UNDO absence!
+    if (isStudentAbsentDraft(current)) {
       handleClearStudentEvaluation(studentId, studentName);
       return;
     }
 
+    const previousSnapshot = { ...draftEvaluations };
     const absentDraft: StudentCriterionDraft = {
       attendance: 'absent',
       memorization: 0,
@@ -763,10 +1132,14 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
 
     setDraftEvaluations(updated);
     scheduleStudentSync(studentId, absentDraft);
+    startUndoBanner(`تم تسجيل ${studentName} غائباً`, previousSnapshot, studentId);
+
+    if (expandedStudentId === studentId) {
+      scheduleAutoAdvance(studentId);
+    }
   };
 
-  // Quick button inside card: set student full score (2 for all)
-  // If already full score, clicking it again (second click) undoes full score!
+  // Quick button inside card: set student full score (2 for all); second click undoes
   const handleSetStudentAllTop = (studentId: string, studentName: string) => {
     if (!isSelectedDateRecordable) {
       showToast(getLockedDateToastMessage(selectedDate, todayISO), 'error');
@@ -782,7 +1155,6 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
       current?.uniform === 2;
 
     if (isAlreadyFull) {
-      // Second click: UNDO full score!
       handleClearStudentEvaluation(studentId, studentName);
       return;
     }
@@ -802,6 +1174,10 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
 
     setDraftEvaluations(updated);
     scheduleStudentSync(studentId, fullDraft);
+
+    if (expandedStudentId === studentId) {
+      scheduleAutoAdvance(studentId);
+    }
   };
 
   // Recording window & lock status for selected date
@@ -821,39 +1197,22 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
     setSelectedDate(targetDate);
   };
 
-  const allAreFull = useMemo(() => {
-    return (
-      allCircleStudents.length > 0 &&
-      allCircleStudents.every((s) => {
-        const d = draftEvaluations[s.id];
-        return (
-          d &&
-          d.attendance === 'early' &&
-          d.memorization === 2 &&
-          d.revision === 2 &&
-          d.discipline === 2 &&
-          d.uniform === 2
-        );
-      })
-    );
-  }, [allCircleStudents, draftEvaluations]);
-
   return (
     <div className="pb-10 max-w-3xl mx-auto px-3 sm:px-4 pt-2.5 space-y-3 text-right overflow-visible">
       {/* Merged Card containing Circle Info AND Date Controls */}
       <div className="bg-white rounded-3xl border border-slate-200/90 p-3.5 shadow-xs space-y-3">
-        {/* Top: Circle Info + Teacher Name + Menu */}
-        <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-slate-100">
-          <div className="flex items-center gap-2.5 min-w-0">
+        {/* Top: Circle Info + Teacher Name (wrapping, never truncated) + Disconnected Badge + Inbox + Menu */}
+        <div className="flex items-start justify-between gap-2 pb-2.5 border-b border-slate-100">
+          <div className="flex items-start gap-2.5 min-w-0 flex-1">
             <img
               src={logoZuhaia}
               alt="شعار المسجد"
-              className="h-8 w-auto object-contain shrink-0"
+              className="h-8 w-auto object-contain shrink-0 mt-0.5"
               loading="eager"
             />
-            <div className="flex flex-col min-w-0">
-              <div className="flex items-center gap-2 flex-wrap">
-                <span className="font-extrabold text-base text-slate-900 truncate">
+            <div className="flex flex-col min-w-0 flex-1">
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <span className="font-extrabold text-[15px] sm:text-base text-slate-900 break-words leading-snug">
                   {activeTeacherCircles.length > 1
                     ? activeTeacherCircles.map((c) => c.name).join(' · ')
                     : selectedCircle.name}
@@ -862,94 +1221,107 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
                   {allCircleStudents.length} {formatArabicStudentsCount(allCircleStudents.length)}
                 </span>
               </div>
-              <span className="text-xs font-bold text-slate-500 truncate mt-0.5">
+              <span className="text-xs font-bold text-slate-500 break-words leading-snug mt-0.5">
                 المعلم: {selectedCircle.teacherName}
               </span>
             </div>
           </div>
 
-          {/* Top Actions: Live Firestore Status Badge + Support Inbox + Menu */}
+          {/* Top Actions: Disconnected-only Status Badge + Support Inbox + Menu */}
           <div className="flex items-center gap-1.5 shrink-0">
             <FirestoreStatusBadge compact />
             <SupportInboxButton className="bg-slate-50 border border-slate-200" />
 
-            {/* Menu button */}
-            <div className="relative shrink-0">
+            {/* Header ⋮ Menu */}
+            <div ref={headerMenuRef} className="relative shrink-0">
               <button
                 type="button"
-                onClick={() => setShowHeaderMenu(!showHeaderMenu)}
+                onClick={() => setShowHeaderMenu((prev) => !prev)}
                 className="w-10 h-10 min-w-[40px] min-h-[40px] rounded-xl bg-slate-50 hover:bg-slate-100 text-slate-600 flex items-center justify-center border border-slate-200 transition-colors cursor-pointer"
                 title="القائمة"
                 aria-label="القائمة"
+                aria-expanded={showHeaderMenu}
               >
                 <MoreVertical className="w-4 h-4" />
               </button>
 
-            {showHeaderMenu && (
-              <div className="absolute left-0 top-full mt-2 w-52 bg-white rounded-2xl shadow-xl border border-slate-200 p-2 z-50 animate-fade-in text-xs space-y-1">
-                {isPrivileged && (
-                  <div className="pb-1 mb-1 border-b border-slate-100">
-                    <span className="px-2.5 py-1 text-[11px] font-extrabold text-slate-400 block">تبديل الحلقة</span>
-                    {circles.map((c) => (
-                      <button
-                        key={c.id}
-                        type="button"
-                        onClick={() => {
-                          flushPendingSyncs();
-                          setSelectedCircleId(c.id);
-                          switchTeacherCircle(c.id);
-                          setShowHeaderMenu(false);
-                          showToast(`تم التبديل إلى ${c.name}`, 'info');
-                        }}
-                        className={`w-full text-right px-2.5 py-2 rounded-xl font-bold text-xs flex items-center justify-between cursor-pointer min-h-[38px] ${
-                          c.id === selectedCircleId ? 'bg-teal-50 text-teal-950 font-black' : 'hover:bg-slate-50 text-slate-700'
-                        }`}
-                      >
-                        <span>{c.name}</span>
-                        {c.id === selectedCircleId && <Check className="w-4 h-4 text-teal-800" />}
-                      </button>
-                    ))}
-                    <div className="pt-1 mt-1 border-t border-slate-100 flex gap-1">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          flushPendingSyncs();
-                          setShowHeaderMenu(false);
-                          switchUser('supervisor');
-                        }}
-                        className="flex-1 text-center py-1 bg-slate-100 hover:bg-slate-200 rounded-xl text-[11px] font-extrabold text-slate-800 min-h-[34px]"
-                      >
-                        واجهة المشرف
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          flushPendingSyncs();
-                          setShowHeaderMenu(false);
-                          switchUser('admin');
-                        }}
-                        className="flex-1 text-center py-1 bg-slate-100 hover:bg-slate-200 rounded-xl text-[11px] font-extrabold text-slate-800 min-h-[34px]"
-                      >
-                        الإدارة
-                      </button>
-                    </div>
-                  </div>
-                )}
+              {showHeaderMenu && (
+                <div className="absolute left-0 top-full mt-2 w-56 bg-white rounded-2xl shadow-xl border border-slate-200 p-2 z-50 animate-fade-in text-xs space-y-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowHeaderMenu(false);
+                      setShowNominationModal(true);
+                    }}
+                    className="w-full text-right px-3 py-2 rounded-xl text-amber-900 hover:bg-amber-50 font-extrabold text-xs flex items-center gap-2 cursor-pointer transition-colors min-h-[40px]"
+                  >
+                    <Award className="w-4 h-4 text-amber-600 shrink-0" />
+                    <span>ترشيح للاختبار</span>
+                  </button>
 
-                <button
-                  type="button"
-                  onClick={() => {
-                    flushPendingSyncs();
-                    setShowHeaderMenu(false);
-                    logout();
-                  }}
-                  className="w-full text-right px-3 py-2 rounded-xl text-rose-800 hover:bg-rose-50 font-extrabold text-xs flex items-center gap-2 cursor-pointer transition-colors min-h-[38px]"
-                >
-                  <LogOut className="w-4 h-4 text-rose-700" />
-                  <span>تسجيل خروج</span>
-                </button>
-              </div>
-            )}
+                  {isPrivileged && (
+                    <div className="pt-1 mt-1 pb-1 mb-1 border-y border-slate-100">
+                      <span className="px-2.5 py-1 text-[11px] font-extrabold text-slate-400 block">تبديل الحلقة</span>
+                      {circles.map((c) => (
+                        <button
+                          key={c.id}
+                          type="button"
+                          onClick={() => {
+                            flushPendingSyncs();
+                            setSelectedCircleId(c.id);
+                            switchTeacherCircle(c.id);
+                            setShowHeaderMenu(false);
+                            showToast(`تم التبديل إلى ${c.name}`, 'info');
+                          }}
+                          className={`w-full text-right px-2.5 py-2 rounded-xl font-bold text-xs flex items-center justify-between cursor-pointer min-h-[38px] ${
+                            c.id === selectedCircleId ? 'bg-teal-50 text-teal-950 font-black' : 'hover:bg-slate-50 text-slate-700'
+                          }`}
+                        >
+                          <span className="break-words">{c.name}</span>
+                          {c.id === selectedCircleId && <Check className="w-4 h-4 text-teal-800 shrink-0" />}
+                        </button>
+                      ))}
+                      <div className="pt-1 mt-1 border-t border-slate-100 flex gap-1">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            flushPendingSyncs();
+                            setShowHeaderMenu(false);
+                            switchUser('supervisor');
+                          }}
+                          className="flex-1 text-center py-1 bg-slate-100 hover:bg-slate-200 rounded-xl text-[11px] font-extrabold text-slate-800 min-h-[34px] cursor-pointer"
+                        >
+                          واجهة المشرف
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            flushPendingSyncs();
+                            setShowHeaderMenu(false);
+                            switchUser('admin');
+                          }}
+                          className="flex-1 text-center py-1 bg-slate-100 hover:bg-slate-200 rounded-xl text-[11px] font-extrabold text-slate-800 min-h-[34px] cursor-pointer"
+                        >
+                          الإدارة
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      flushPendingSyncs();
+                      setShowHeaderMenu(false);
+                      logout();
+                    }}
+                    className="w-full text-right px-3 py-2 rounded-xl text-rose-800 hover:bg-rose-50 font-extrabold text-xs flex items-center gap-2 cursor-pointer transition-colors min-h-[40px]"
+                  >
+                    <LogOut className="w-4 h-4 text-rose-700 shrink-0" />
+                    <span>تسجيل خروج</span>
+                  </button>
+                </div>
+              )}
             </div>
           </div>
         </div>
@@ -967,72 +1339,59 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
         />
       </div>
 
-      {/* Main Navigation Tabs: «اليوم» · «الأسبوع» · «الطلاب» + «ترشيح للاختبار» */}
-      <div className="flex flex-col sm:flex-row sm:items-center gap-2">
-        <div className="bg-slate-200/90 p-1 rounded-2xl grid grid-cols-3 gap-1 flex-1">
-          <button
-            type="button"
-            onClick={() => {
-              flushPendingSyncs();
-              setActiveTab('daily');
-            }}
-            className={`py-2 px-1.5 rounded-xl text-xs sm:text-sm font-extrabold transition-all min-h-[40px] flex items-center justify-center gap-1 whitespace-nowrap cursor-pointer ${
-              activeTab === 'daily'
-                ? 'bg-white text-teal-950 shadow-2xs font-black'
-                : 'text-slate-700 hover:text-slate-900'
-            }`}
-          >
-            <CheckCheck className="w-4 h-4 text-teal-800 shrink-0" />
-            <span>اليوم</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              flushPendingSyncs();
-              setActiveTab('weekly_summary');
-            }}
-            className={`py-2 px-1.5 rounded-xl text-xs sm:text-sm font-extrabold transition-all min-h-[40px] cursor-pointer flex items-center justify-center whitespace-nowrap ${
-              activeTab === 'weekly_summary'
-                ? 'bg-white text-teal-950 shadow-2xs font-black'
-                : 'text-slate-700 hover:text-slate-900'
-            }`}
-          >
-            <span>الأسبوع</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              flushPendingSyncs();
-              setActiveTab('students_list');
-            }}
-            className={`py-2 px-1.5 rounded-xl text-xs sm:text-sm font-extrabold transition-all min-h-[40px] cursor-pointer flex items-center justify-center whitespace-nowrap tabular-nums ${
-              activeTab === 'students_list'
-                ? 'bg-white text-teal-950 shadow-2xs font-black'
-                : 'text-slate-700 hover:text-slate-900'
-            }`}
-          >
-            <span>الطلاب ({allCircleStudents.length})</span>
-          </button>
-        </div>
-
-        {/* زر ترشيح للاختبار بلون هادئ */}
+      {/* Main Navigation Tabs: «اليوم» · «الأسبوع» · «الطلاب» */}
+      <div className="bg-slate-200/90 p-1 rounded-2xl grid grid-cols-3 gap-1">
         <button
           type="button"
-          onClick={() => setShowNominationModal(true)}
-          className="px-3.5 py-2 rounded-2xl text-xs sm:text-sm font-bold transition-all min-h-[40px] cursor-pointer flex items-center justify-center gap-1.5 bg-amber-50/90 hover:bg-amber-100/90 text-amber-900 border border-amber-200/90 shadow-2xs shrink-0 active:scale-95"
-          title="ترشيح الطلاب لاختبار الأجزاء القرآنية"
+          onClick={() => {
+            flushPendingSyncs();
+            setActiveTab('daily');
+          }}
+          className={`py-2 px-1.5 rounded-xl text-xs sm:text-sm font-extrabold transition-all min-h-[40px] flex items-center justify-center gap-1 whitespace-nowrap cursor-pointer ${
+            activeTab === 'daily'
+              ? 'bg-white text-teal-950 shadow-2xs font-black'
+              : 'text-slate-700 hover:text-slate-900'
+          }`}
         >
-          <Award className="w-4 h-4 text-amber-700 shrink-0" />
-          <span>ترشيح للاختبار</span>
+          <CheckCheck className="w-4 h-4 text-teal-800 shrink-0" />
+          <span>اليوم</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            flushPendingSyncs();
+            setActiveTab('weekly_summary');
+          }}
+          className={`py-2 px-1.5 rounded-xl text-xs sm:text-sm font-extrabold transition-all min-h-[40px] cursor-pointer flex items-center justify-center whitespace-nowrap ${
+            activeTab === 'weekly_summary'
+              ? 'bg-white text-teal-950 shadow-2xs font-black'
+              : 'text-slate-700 hover:text-slate-900'
+          }`}
+        >
+          <span>الأسبوع</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            flushPendingSyncs();
+            setActiveTab('students_list');
+          }}
+          className={`py-2 px-1.5 rounded-xl text-xs sm:text-sm font-extrabold transition-all min-h-[40px] cursor-pointer flex items-center justify-center whitespace-nowrap tabular-nums ${
+            activeTab === 'students_list'
+              ? 'bg-white text-teal-950 shadow-2xs font-black'
+              : 'text-slate-700 hover:text-slate-900'
+          }`}
+        >
+          <span>الطلاب ({allCircleStudents.length})</span>
         </button>
       </div>
 
-      {/* Content View 1: رصد اليوم — مطوية بشكل افتراضي مع أزرار 2 · 1 · 0 */}
+      {/* Content View 1: رصد اليوم */}
       {activeTab === 'daily' && (
         <div className="space-y-2.5 pb-6">
-          {/* تنبيه في حال كان اليوم مغلقاً (قبل بدء الرصد، أو قادم، أو خارج أيام الحلقات) */}
+          {/* تنبيه في حال كان اليوم مغلقاً */}
           {!isSelectedDateRecordable && (
             <div className="bg-amber-50 border border-amber-300 rounded-2xl p-3 sm:p-3.5 text-xs text-amber-950 font-bold flex items-center justify-between gap-3 shadow-2xs">
               <div className="flex items-center gap-2 min-w-0">
@@ -1057,229 +1416,351 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
             </div>
           )}
 
-          {/* Top Bar: زر «الكل كامل» بنفس تصميم زر «ترشيح للاختبار» */}
-          <div className="flex flex-col sm:flex-row sm:items-center gap-2">
-            <button
-              type="button"
-              onClick={handleFillAllFullScore}
-              disabled={!isSelectedDateRecordable}
-              className={`px-3.5 py-2 rounded-2xl text-xs sm:text-sm font-bold transition-all min-h-[40px] flex items-center justify-center gap-1.5 border shadow-2xs shrink-0 active:scale-95 ${
-                allAreFull
-                  ? 'bg-teal-100 hover:bg-teal-200/80 text-teal-950 border-teal-300'
-                  : 'bg-teal-50/90 hover:bg-teal-100/90 text-teal-900 border-teal-200/90'
-              } ${!isSelectedDateRecordable ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'}`}
-              title={
-                isSelectedDateRecordable
-                  ? allAreFull
-                    ? 'انقر مرة ثانية للتراجع عن رصد جميع الطلاب وإفراغ السجل'
-                    : 'تعبئة الدرجة الكاملة (2) لكافة الطلاب — انقر مرة أخرى للتراجع'
-                  : getLockedDateToastMessage(selectedDate, todayISO)
-              }
-            >
-              <CheckCheck className="w-4 h-4 text-teal-700 shrink-0" />
-              <span>الكل كامل</span>
-            </button>
-          </div>
-
-
-          {allCircleStudents.length >= 10 && (
-            <div className="relative w-full">
+          {/* Single Toolbar Row: Search Input + «ترشيح للاختبار» */}
+          <div className="flex items-center gap-2">
+            <div className="relative flex-1 min-w-0">
               <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder="بحث باسم الطالب..."
-                className="w-full pr-9 pl-3 py-2 text-[16px] leading-snug rounded-xl border border-slate-200 bg-white focus:border-teal-600 focus:outline-hidden min-h-[42px]"
-                style={{ fontFamily: 'inherit' }}
+                className="w-full pr-9 pl-8 py-2 text-[16px] leading-snug rounded-xl border border-slate-200 bg-white focus:border-teal-600 focus:outline-hidden h-[42px]"
               />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery('')}
+                  className="absolute left-2 top-1/2 -translate-y-1/2 w-6 h-6 rounded-full text-slate-400 hover:text-slate-700 hover:bg-slate-100 flex items-center justify-center cursor-pointer"
+                  aria-label="مسح البحث"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
             </div>
-          )}
 
-          {/* قائمة بطاقات الطلاب: مطوية بشكل افتراضي مع إمكانية طي الطالب المحدد بنقرة عليه */}
+            <button
+              type="button"
+              onClick={() => setShowNominationModal(true)}
+              className="h-[42px] px-3 rounded-xl border border-amber-200/90 bg-amber-50 hover:bg-amber-100 text-amber-900 text-xs font-extrabold flex items-center gap-1.5 shadow-2xs shrink-0 whitespace-nowrap cursor-pointer active:scale-95 transition-all"
+              title="ترشيح الطلاب لاختبار الأجزاء القرآنية"
+            >
+              <Award className="w-4 h-4 text-amber-700 shrink-0" />
+              <span>ترشيح للاختبار</span>
+            </button>
+          </div>
+
+          {/* Sticky Counter + Fixed Save Status + Filter Chips Bar */}
+          <div className="sticky top-0 z-30 -mx-3 sm:-mx-4 px-3 sm:px-4 py-2 bg-slate-50/95 backdrop-blur-md border-b border-slate-200/90 space-y-2">
+            {/* Row 1: Pure-Info Recording Counter + Fixed-Position Save Status */}
+            <div className="flex items-center justify-between gap-2 min-h-[28px]">
+              <span
+                className={`inline-flex items-center gap-1.5 text-xs font-extrabold tabular-nums ${
+                  allCircleStudents.length > 0 && bufferedCompletedToday === allCircleStudents.length
+                    ? 'text-emerald-800'
+                    : 'text-slate-700'
+                }`}
+              >
+                {allCircleStudents.length > 0 && bufferedCompletedToday === allCircleStudents.length && (
+                  <Check className="w-3.5 h-3.5 text-emerald-700 stroke-[3] shrink-0" />
+                )}
+                <span>
+                  {allCircleStudents.length > 0 && bufferedCompletedToday === allCircleStudents.length
+                    ? `اكتمل رصد ${bufferedCompletedToday} من ${allCircleStudents.length} ${formatArabicStudentsCount(allCircleStudents.length)}`
+                    : `رُصد ${bufferedCompletedToday} من ${allCircleStudents.length} ${formatArabicStudentsCount(allCircleStudents.length)}`}
+                </span>
+              </span>
+
+              {/* Show retry action only when sync fails */}
+              {saveStatus === 'failed' && (
+                <button
+                  type="button"
+                  onClick={() => retryUnsyncedEntries(true)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-[11px] font-black cursor-pointer active:scale-95 transition-all shrink-0"
+                  title="تعديلاتك محفوظة محلياً — انقر لإعادة المحاولة"
+                >
+                  <RefreshCw className="w-3 h-3 shrink-0" />
+                  <span>لم يُحفظ · إعادة المحاولة</span>
+                </button>
+              )}
+            </div>
+
+            {/* Row 2: Filter Chips (الكل / ناقص / غائب) */}
+            <div className="flex items-center gap-1.5 flex-wrap" role="tablist" aria-label="تصفية الطلاب">
+              <button
+                type="button"
+                onClick={() => setStatusFilter('all')}
+                className={`px-3 py-1.5 min-h-[34px] rounded-xl text-xs font-extrabold border transition-all cursor-pointer tabular-nums ${
+                  statusFilter === 'all'
+                    ? 'bg-teal-700 text-white border-teal-700 shadow-2xs'
+                    : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                }`}
+              >
+                الكل ({allCircleStudents.length})
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setStatusFilter((prev) => (prev === 'incomplete' ? 'all' : 'incomplete'))}
+                className={`px-3 py-1.5 min-h-[34px] rounded-xl text-xs font-extrabold border transition-all cursor-pointer tabular-nums ${
+                  statusFilter === 'incomplete'
+                    ? 'bg-amber-500 text-slate-950 border-amber-500 shadow-2xs'
+                    : 'bg-white text-slate-700 border-slate-200 hover:bg-amber-50/70'
+                }`}
+              >
+                ناقص ({incompleteTodayCount})
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setStatusFilter((prev) => (prev === 'absent' ? 'all' : 'absent'))}
+                className={`px-3 py-1.5 min-h-[34px] rounded-xl text-xs font-extrabold border transition-all cursor-pointer tabular-nums ${
+                  statusFilter === 'absent'
+                    ? 'bg-rose-600 text-white border-rose-600 shadow-2xs'
+                    : 'bg-white text-slate-700 border-slate-200 hover:bg-rose-50/70'
+                }`}
+              >
+                غائب ({absentTodayCount})
+              </button>
+            </div>
+          </div>
+
+          {/* Student List */}
           {(() => {
             const renderStudentCard = (student: Student, idx: number) => {
               const isExpanded = expandedStudentId === student.id;
               const studentDraft = draftEvaluations[student.id];
-              const recordedCount = getStudentRecordedCount(student.id);
+              const missingCriteria = getMissingCriteria(studentDraft);
+              const recordedCount = 5 - missingCriteria.length;
               const isComplete = recordedCount === 5;
+              const isAbsent = isStudentAbsentDraft(studentDraft);
+              const isFullScore =
+                studentDraft?.attendance === 'early' &&
+                studentDraft?.memorization === 2 &&
+                studentDraft?.revision === 2 &&
+                studentDraft?.discipline === 2 &&
+                studentDraft?.uniform === 2;
+              const scoreTotal = getStudentScoreTotal(studentDraft);
+              const firstMissingKey = missingCriteria[0]?.key ?? null;
+              const missingBadgeLabel =
+                missingCriteria.length === 1
+                  ? `ناقص: ${missingCriteria[0].label}`
+                  : `ناقص ${missingCriteria.length}`;
 
               return (
                 <div
                   key={student.id}
+                  ref={(el) => {
+                    if (el) cardRefs.current.set(student.id, el);
+                    else cardRefs.current.delete(student.id);
+                  }}
                   className={`bg-white rounded-2xl border transition-all shadow-2xs overflow-hidden ${
                     isExpanded
                       ? 'border-teal-600 ring-2 ring-teal-600/10'
                       : 'border-slate-200/90 hover:border-slate-300'
                   }`}
                 >
-                  {/* رأس البطاقة: سطر واحد (الاسم + «اكتمل 5/5» أو «بقي N» + زر «غائب» نصي + سهم الفتح/الطي) */}
+                  {/* Unified Row & Expanded Card Header */}
                   <div
-                    onClick={() => setExpandedStudentId(isExpanded ? null : student.id)}
-                    onDoubleClick={(e) => {
-                      e.stopPropagation();
-                      handleClearStudentEvaluation(student.id, student.name);
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => {
+                      if (autoAdvanceTimerRef.current) {
+                        clearTimeout(autoAdvanceTimerRef.current);
+                        autoAdvanceTimerRef.current = null;
+                      }
+                      setExpandedStudentId(isExpanded ? null : student.id);
                     }}
-                    className="px-3 py-2 sm:px-3.5 sm:py-2.5 flex items-center justify-between gap-2 cursor-pointer select-none bg-white hover:bg-slate-50/70 transition-colors"
-                    title={isExpanded ? 'انقر لطي البطاقة (نقرتين للتراجع عن الرصد)' : 'انقر لفتح بطاقة الطالب (نقرتين للتراجع عن الرصد)'}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        setExpandedStudentId(isExpanded ? null : student.id);
+                      }
+                    }}
+                    className="px-3 py-2.5 sm:px-3.5 min-h-[48px] flex items-center justify-between gap-2 cursor-pointer select-none bg-white hover:bg-slate-50/70 transition-colors"
                   >
-                    {/* Name and index */}
-                    <div className="flex items-start sm:items-center gap-2 min-w-0 flex-1">
-                      <span className="w-5 h-5 rounded-md bg-slate-100 text-slate-700 text-[11px] font-black flex items-center justify-center shrink-0 border border-slate-200 mt-0.5 sm:mt-0 tabular-nums">
+                    {/* Index + Unbroken Non-Truncated Student Name */}
+                    <div className="flex items-center gap-2 min-w-0 flex-1">
+                      <span className="text-[11px] font-bold text-slate-400 shrink-0 min-w-[18px] text-center tabular-nums">
                         {idx + 1}
                       </span>
-                      <span className="font-extrabold text-sm sm:text-base text-slate-900 break-words leading-tight sm:leading-snug">
+                      <span className="font-extrabold text-[13.5px] sm:text-sm text-slate-900 leading-snug break-words">
                         {student.name}
                       </span>
                     </div>
 
-                    {/* Status + Quick Undo + Text Absence Button + Chevron */}
-                    <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-                      {/* الحالة المكتوبة: «اكتمل 5/5» أو «بقي N» */}
-                      {isComplete ? (
-                        <span className="text-[11px] font-black px-2.5 py-0.5 rounded-xl bg-emerald-50 text-emerald-800 border border-emerald-300 tabular-nums">
-                          اكتمل 5/5 ✓
+                    {/* Unified Status Indicator (identical semantics when collapsed & expanded) */}
+                    <div className="flex items-center gap-2 shrink-0">
+                      {isAbsent ? (
+                        <span className="text-[11px] font-black px-2.5 py-0.5 rounded-full bg-rose-50 text-rose-700 border border-rose-200">
+                          غائب
+                        </span>
+                      ) : isComplete ? (
+                        <span className="inline-flex items-center gap-1 text-xs font-black text-emerald-700 tabular-nums">
+                          <span>{scoreTotal}/10</span>
+                          <Check className="w-3.5 h-3.5 stroke-[3]" />
                         </span>
                       ) : recordedCount > 0 ? (
-                        <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-xl bg-amber-50 text-amber-900 border border-amber-300 tabular-nums">
-                          رُصد {recordedCount}/5
+                        <div className="inline-flex items-center gap-1.5">
+                          <span className="text-[11px] font-black px-2.5 py-0.5 rounded-full bg-amber-50 text-amber-900 border border-amber-300 tabular-nums">
+                            {missingBadgeLabel}
+                          </span>
+                          {isExpanded && (
+                            <span className="text-xs font-black text-slate-700 tabular-nums">
+                              {scoreTotal}/10
+                            </span>
+                          )}
+                        </div>
+                      ) : isExpanded ? (
+                        <span className="text-xs font-black text-slate-500 tabular-nums">
+                          {scoreTotal}/10
                         </span>
                       ) : (
-                        <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-xl bg-slate-100 text-slate-600 border border-slate-200">
-                          لم يُرصد
-                        </span>
+                        <span
+                          className="w-3.5 h-3.5 rounded-full border-2 border-slate-300 bg-slate-100 inline-block"
+                          aria-label="لم يُرصد"
+                          title="لم يُرصد"
+                        />
                       )}
 
-                      {/* زر «غائب» نصياً يضبط كل البنود على 0 أو يتراجع إذا كان غائباً بالفعل */}
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleMarkStudentAbsent(student.id, student.name);
-                        }}
-                        className={`px-2.5 py-1 rounded-xl text-xs font-black flex items-center gap-1 cursor-pointer transition-all active:scale-95 ${
-                          studentDraft?.attendance === 'absent' && studentDraft?.memorization === 0
-                            ? 'text-white bg-rose-600 hover:bg-rose-700 border border-rose-600 shadow-xs'
-                            : 'text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200'
-                        }`}
-                        title="تسجيل الطالب غائباً (أو انقر نقرتين للتراجع)"
-                      >
-                        <UserX className="w-3.5 h-3.5" />
-                        <span>غائب</span>
-                      </button>
-
-                      {/* السهم للإشارة لفتح/طي البطاقة */}
-                      <div className="w-6 h-6 rounded-lg bg-slate-100 flex items-center justify-center text-slate-600">
+                      <span className="text-slate-400 flex items-center justify-center">
                         {isExpanded ? (
                           <ChevronUp className="w-4 h-4 stroke-[2.5]" />
                         ) : (
                           <ChevronDown className="w-4 h-4 stroke-[2.5]" />
                         )}
-                      </div>
+                      </span>
                     </div>
                   </div>
 
-                  {/* محتوى البطاقة المفتوحة: خمسة أسطر للبنود، وكل سطر بثلاثة أزرار واضحة: 2   1   0 */}
+                  {/* Expanded Card Body */}
                   {isExpanded && (
-                    <div className="p-3 sm:p-3.5 border-t border-slate-100 bg-slate-50/40 space-y-2 animate-fade-in">
-                      {CRITERIA_ROWS.map((row) => {
-                        const currentVal = studentDraft ? studentDraft[row.key] : null;
+                    <div className="p-3 sm:p-3.5 border-t border-slate-100 bg-slate-50/50 space-y-2.5 animate-fade-in">
+                      {/* High-Contrast Rubric Legend Line */}
+                      <div className="flex items-center justify-center gap-2 py-2 px-3 rounded-xl bg-slate-200/80 border border-slate-300/80 text-xs font-black text-slate-900">
+                        <span>
+                          <span className="text-emerald-700">2</span> كامل
+                        </span>
+                        <span className="text-slate-400">·</span>
+                        <span>
+                          <span className="text-amber-700">1</span> جزئي
+                        </span>
+                        <span className="text-slate-400">·</span>
+                        <span>
+                          <span className="text-neutral-600">0</span> لا شيء
+                        </span>
+                      </div>
 
-                        return (
-                          <div
-                            key={row.key}
-                            className="flex items-center justify-between gap-2 py-1.5 border-b border-slate-200/60 last:border-b-0"
-                          >
-                            {/* اسم البند كاملاً */}
-                            <span className="font-extrabold text-xs sm:text-sm text-slate-800 shrink-0 min-w-[60px] sm:min-w-[70px]">
-                              {row.label}
-                            </span>
+                      {/* 5 Criteria Rows */}
+                      <div className="space-y-1">
+                        {CRITERIA_ROWS.map((row) => {
+                          const currentVal = studentDraft ? studentDraft[row.key] : null;
+                          const isUnrecordedCriterion = currentVal === null || currentVal === undefined;
+                          const isFirstMissing = isUnrecordedCriterion && firstMissingKey === row.key;
+                          const rowRefKey = `${student.id}::${row.key}`;
 
-                            {/* أزرار 2  1  0 مباشرة */}
-                            <div className="grid grid-cols-3 gap-2 flex-1 max-w-[210px] sm:max-w-[240px]">
-                              {/* 1. القيمة 2 */}
-                              <button
-                                type="button"
-                                style={{ touchAction: 'manipulation' }}
-                                onClick={() => handleSelectCriterionValue(student.id, row.key, row.fullVal)}
-                                onDoubleClick={(e) => {
-                                  e.stopPropagation();
-                                  handleDoubleClickCriterion(student.id, row.key);
-                                }}
-                                className={`h-[38px] rounded-xl text-sm font-black border transition-all flex items-center justify-center cursor-pointer select-none active:scale-95 ${
-                                  currentVal === row.fullVal
-                                    ? 'bg-emerald-700 text-white border-emerald-700 shadow-xs ring-2 ring-emerald-500/30'
-                                    : 'bg-slate-100 hover:bg-slate-200/80 text-slate-700 border-slate-200'
-                                }`}
-                                title="2 (كاملة) — انقر مرة ثانية أو نقرتين للتراجع عن الرصد"
-                              >
-                                2
-                              </button>
+                          return (
+                            <div
+                              key={row.key}
+                              ref={(el) => {
+                                if (el) criterionRowRefs.current.set(rowRefKey, el);
+                                else criterionRowRefs.current.delete(rowRefKey);
+                              }}
+                              className={`py-1.5 border-b border-slate-200/60 last:border-b-0 space-y-1.5 transition-colors ${
+                                isFirstMissing ? 'bg-amber-50/70 rounded-xl px-2 -mx-2 border-b-0' : ''
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-1.5">
+                                {/* Criterion Label + Unrecorded Marker */}
+                                <div className="flex items-center gap-1.5 flex-wrap min-w-0 flex-1">
+                                  <span className="font-extrabold text-xs sm:text-sm text-slate-900 leading-tight">
+                                    {row.label}
+                                  </span>
+                                  {isUnrecordedCriterion && (
+                                    <span className="inline-flex items-center gap-1 text-[10px] font-extrabold text-amber-800 bg-amber-100/90 border border-amber-300/80 px-1.5 py-0.5 rounded-md leading-none">
+                                      <span className="w-1.5 h-1.5 rounded-full bg-amber-500 shrink-0" />
+                                      <span>لم يُرصد</span>
+                                    </span>
+                                  )}
+                                </div>
 
-                              {/* 2. القيمة 1 */}
-                              <button
-                                type="button"
-                                style={{ touchAction: 'manipulation' }}
-                                onClick={() => handleSelectCriterionValue(student.id, row.key, row.partialVal)}
-                                onDoubleClick={(e) => {
-                                  e.stopPropagation();
-                                  handleDoubleClickCriterion(student.id, row.key);
-                                }}
-                                className={`h-[38px] rounded-xl text-sm font-black border transition-all flex items-center justify-center cursor-pointer select-none active:scale-95 ${
-                                  currentVal === row.partialVal
-                                    ? 'bg-amber-500 text-slate-950 border-amber-500 shadow-xs ring-2 ring-amber-400/30'
-                                    : 'bg-slate-100 hover:bg-slate-200/80 text-slate-700 border-slate-200'
-                                }`}
-                                title="1 (جزئية) — انقر مرة ثانية أو نقرتين للتراجع عن الرصد"
-                              >
-                                1
-                              </button>
+                                {/* 2 / 1 / 0 Buttons (2: Green, 1: Yellow, 0: Medium Neutral Grey) */}
+                                <div className="grid grid-cols-3 gap-2 w-[184px] sm:w-[224px] shrink-0">
+                                  {/* 2 — Green */}
+                                  <button
+                                    type="button"
+                                    onClick={() => handleSelectCriterionValue(student.id, row.key, row.fullVal)}
+                                    className={`h-[40px] rounded-xl text-sm font-black border transition-all flex items-center justify-center cursor-pointer select-none touch-manipulation active:scale-95 tabular-nums ${
+                                      currentVal === row.fullVal
+                                        ? 'bg-emerald-600 text-white border-emerald-600 shadow-xs ring-2 ring-emerald-500/25'
+                                        : 'bg-white hover:bg-slate-100 text-slate-700 border-slate-200'
+                                    }`}
+                                    aria-pressed={currentVal === row.fullVal}
+                                  >
+                                    2
+                                  </button>
 
-                              {/* 3. القيمة 0 */}
-                              <button
-                                type="button"
-                                style={{ touchAction: 'manipulation' }}
-                                onClick={() => handleSelectCriterionValue(student.id, row.key, row.zeroVal)}
-                                onDoubleClick={(e) => {
-                                  e.stopPropagation();
-                                  handleDoubleClickCriterion(student.id, row.key);
-                                }}
-                                className={`h-[38px] rounded-xl text-sm font-black border transition-all flex items-center justify-center cursor-pointer select-none active:scale-95 ${
-                                  currentVal === row.zeroVal
-                                    ? 'bg-rose-600 text-white border-rose-600 shadow-xs ring-2 ring-rose-500/30'
-                                    : 'bg-slate-100 hover:bg-slate-200/80 text-slate-700 border-slate-200'
-                                }`}
-                                title="0 (لا شيء) — انقر مرة ثانية أو نقرتين للتراجع عن الرصد"
-                              >
-                                0
-                              </button>
+                                  {/* 1 — Yellow */}
+                                  <button
+                                    type="button"
+                                    onClick={() => handleSelectCriterionValue(student.id, row.key, row.partialVal)}
+                                    className={`h-[40px] rounded-xl text-sm font-black border transition-all flex items-center justify-center cursor-pointer select-none touch-manipulation active:scale-95 tabular-nums ${
+                                      currentVal === row.partialVal
+                                        ? 'bg-amber-400 text-slate-950 border-amber-500 shadow-xs ring-2 ring-amber-400/30'
+                                        : 'bg-white hover:bg-slate-100 text-slate-700 border-slate-200'
+                                    }`}
+                                    aria-pressed={currentVal === row.partialVal}
+                                  >
+                                    1
+                                  </button>
+
+                                  {/* 0 — Medium Neutral Grey with White Text */}
+                                  <button
+                                    type="button"
+                                    onClick={() => handleSelectCriterionValue(student.id, row.key, row.zeroVal)}
+                                    className={`h-[40px] rounded-xl text-sm font-black border transition-all flex items-center justify-center cursor-pointer select-none touch-manipulation active:scale-95 tabular-nums ${
+                                      currentVal === row.zeroVal
+                                        ? 'bg-neutral-500 text-white border-neutral-500 shadow-xs ring-2 ring-neutral-400/30'
+                                        : 'bg-white hover:bg-slate-100 text-slate-700 border-slate-200'
+                                    }`}
+                                    aria-pressed={currentVal === row.zeroVal}
+                                  >
+                                    0
+                                  </button>
+                                </div>
+                              </div>
                             </div>
-                          </div>
-                        );
-                      })}
+                          );
+                        })}
+                      </div>
 
-                      {/* شريط الإجراءات السريعة أسفل البطاقة المفتوحة */}
-                      <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-200/80 flex-wrap">
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <button
-                            type="button"
-                            onClick={() => handleSetStudentAllTop(student.id, student.name)}
-                            className="px-3 py-1.5 rounded-xl text-xs font-black bg-teal-50 hover:bg-teal-100 text-teal-900 border border-teal-300 flex items-center gap-1.5 cursor-pointer shadow-2xs active:scale-95 transition-all"
-                            title="تعيين الدرجة الكاملة لكافة البنود (انقر مرة ثانية للتراجع)"
-                          >
-                            <span>الدرجة الكاملة (2 للكل)</span>
-                          </button>
+                      {/* Action Hierarchy: Solid Green Primary «الدرجة الكاملة» + White/Red-Outlined «تسجيل غائب» */}
+                      <div className="grid grid-cols-2 gap-2 pt-2 border-t border-slate-200/80">
+                        <button
+                          type="button"
+                          onClick={() => handleSetStudentAllTop(student.id, student.name)}
+                          className={`h-[40px] px-3 rounded-xl text-xs font-black border flex items-center justify-center gap-1.5 cursor-pointer shadow-xs active:scale-95 transition-all ${
+                            isFullScore
+                              ? 'bg-emerald-700 hover:bg-emerald-800 text-white border-emerald-700 ring-2 ring-emerald-500/30'
+                              : 'bg-emerald-600 hover:bg-emerald-700 text-white border-emerald-600'
+                          }`}
+                        >
+                          <Check className="w-3.5 h-3.5 stroke-[2.5]" />
+                          <span>الدرجة الكاملة</span>
+                        </button>
 
-                          <button
-                            type="button"
-                            onClick={() => handleMarkStudentAbsent(student.id, student.name)}
-                            className="px-3 py-1.5 rounded-xl text-xs font-black text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-300 flex items-center gap-1.5 cursor-pointer shadow-2xs active:scale-95 transition-all"
-                            title="تسجيل غائب لجميع البنود (انقر مرة ثانية للتراجع)"
-                          >
-                            <UserX className="w-3.5 h-3.5" />
-                            <span>تسجيل غائب (0 للكل)</span>
-                          </button>
-                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleMarkStudentAbsent(student.id, student.name)}
+                          className={`h-[40px] px-3 rounded-xl text-xs font-black border flex items-center justify-center gap-1.5 cursor-pointer shadow-2xs active:scale-95 transition-all ${
+                            isAbsent
+                              ? 'bg-rose-50 hover:bg-rose-100 text-rose-800 border-rose-500 ring-2 ring-rose-300/40'
+                              : 'bg-white hover:bg-rose-50 text-rose-700 border-rose-400'
+                          }`}
+                        >
+                          <UserX className="w-3.5 h-3.5" />
+                          <span>تسجيل غائب</span>
+                        </button>
                       </div>
                     </div>
                   )}
@@ -1289,8 +1770,28 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
 
             if (circleStudents.length === 0) {
               return (
-                <div className="bg-white rounded-2xl p-6 text-center border border-slate-200 text-xs text-slate-500 font-bold">
-                  {searchQuery ? `لا توجد نتائج مطابقة لـ "${searchQuery}"` : 'لا يوجد طلاب مسجلون بالحلقة حالياً'}
+                <div className="bg-white rounded-2xl p-6 text-center border border-slate-200 text-xs text-slate-500 font-bold space-y-2">
+                  <div>
+                    {searchQuery
+                      ? `لا توجد نتائج مطابقة لـ "${searchQuery}"`
+                      : statusFilter === 'incomplete'
+                      ? 'أحسنت! تم اكتمال رصد جميع الطلاب لهذا اليوم'
+                      : statusFilter === 'absent'
+                      ? 'لا يوجد طلاب غائبون لهذا اليوم'
+                      : 'لا يوجد طلاب مسجلون بالحلقة حالياً'}
+                  </div>
+                  {(statusFilter !== 'all' || searchQuery) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setStatusFilter('all');
+                        setSearchQuery('');
+                      }}
+                      className="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-extrabold text-xs cursor-pointer"
+                    >
+                      عرض الكل
+                    </button>
+                  )}
                 </div>
               );
             }
@@ -1302,14 +1803,14 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
                   students: circleStudents.filter((s) => s.circleId === c.id),
                   allInCircle: allCircleStudents.filter((s) => s.circleId === c.id),
                 }))
-                .filter((sec) => sec.students.length > 0 || !searchQuery.trim());
+                .filter((sec) => sec.students.length > 0 || (!searchQuery.trim() && statusFilter === 'all'));
 
               return (
                 <div className="space-y-2">
                   {sections.map((sec, secIdx) => {
                     const isFirst = secIdx === 0;
                     const recordedInCircle = sec.allInCircle.filter(
-                      (s) => getStudentRecordedCount(s.id, draftEvaluations) > 0
+                      (s) => getStudentRecordedCount(s.id, draftEvaluations) === 5
                     ).length;
 
                     return (
@@ -1330,7 +1831,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
                                 isFirst ? 'text-teal-700' : 'text-indigo-700'
                               }`}
                             />
-                            <span className="font-black text-sm truncate">{sec.circle.name}</span>
+                            <span className="font-black text-sm break-words leading-snug">{sec.circle.name}</span>
                           </div>
                           <div className="flex items-center gap-2 shrink-0 text-[11px] font-extrabold tabular-nums">
                             <span
@@ -1364,7 +1865,6 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
               </div>
             );
           })()}
-
         </div>
       )}
 
@@ -1384,12 +1884,12 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
         />
       )}
 
-      {/* Content View 3: قائمة الطلاب */}
+      {/* Content View 3: قائمة الطلاب + زر ترشيح للاختبار */}
       {activeTab === 'students_list' && (
         <div className="bg-white rounded-3xl p-4 border border-slate-200/90 shadow-xs space-y-3">
           {activeTeacherCircles.length > 1 ? (
             <div className="space-y-4">
-              <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-100">
+              <div className="pb-2 border-b border-slate-100">
                 <h3 className="text-sm font-extrabold text-slate-900">
                   ترتيب طلاب المعلم نقطيًا
                 </h3>
@@ -1415,7 +1915,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
                             isFirst ? 'text-teal-700' : 'text-indigo-700'
                           }`}
                         />
-                        <span className="font-black text-xs sm:text-sm truncate">
+                        <span className="font-black text-xs sm:text-sm break-words leading-snug">
                           ترتيب طلاب {circle.name} نقطيًا
                         </span>
                       </div>
@@ -1446,7 +1946,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
             </div>
           ) : (
             <>
-              <h3 className="text-sm font-extrabold text-slate-900">
+              <h3 className="text-sm font-extrabold text-slate-900 break-words leading-snug">
                 ترتيب طلاب {selectedCircle.name} نقطيًا
               </h3>
               <div className="space-y-2">
@@ -1483,6 +1983,25 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
           circle={selectedCircle}
           circles={activeTeacherCircles}
         />
+      )}
+
+      {/* Floating 8-Second Undo Banner (visible at any scroll position for «تسجيل غائب») */}
+      {undoBanner && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-4 left-3 right-3 max-w-xl mx-auto z-40 bg-slate-900 text-white rounded-2xl px-3.5 py-2.5 flex items-center justify-between gap-2.5 shadow-xl border border-slate-700/80 animate-fade-in"
+        >
+          <span className="text-xs font-bold leading-snug break-words">{undoBanner.message}</span>
+          <button
+            type="button"
+            onClick={handleUndoBulkAction}
+            className="px-3 py-1.5 min-h-[38px] rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-black text-xs flex items-center gap-1.5 shrink-0 cursor-pointer active:scale-95 transition-all tabular-nums"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            <span>تراجع ({undoBanner.secondsLeft})</span>
+          </button>
+        </div>
       )}
     </div>
   );

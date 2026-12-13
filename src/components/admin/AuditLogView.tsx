@@ -4,6 +4,7 @@ import { AuditLog, User } from '../../types';
 import { Search, Trash2, X, RefreshCw, RotateCcw, Lock } from 'lucide-react';
 import { formatHijriDateTime } from '../../utils/dateUtils';
 import { ConfirmationModal } from '../common/ConfirmationModal';
+import { formatOfficialActorName } from '../../utils/pointUtils';
 import { useToast } from '../../context/ToastContext';
 
 interface AuditLogViewProps {
@@ -80,8 +81,8 @@ export const AuditLogView: React.FC<AuditLogViewProps> = ({ currentUser }) => {
   const handleConfirmReverse = () => {
     if (!reverseTarget) return;
     const { log, studentId, studentName, reverseAmount } = reverseTarget;
-    const actorName = currentUser?.name || 'الدعم الفني';
     const actorRole = currentUser?.role || 'admin';
+    const actorName = actorRole === 'admin' ? 'الدعم الفني' : currentUser?.name || 'الدعم الفني';
     const actorId = currentUser?.id || actorName;
 
     const res = repository.addPointTransaction({
@@ -89,7 +90,7 @@ export const AuditLogView: React.FC<AuditLogViewProps> = ({ currentUser }) => {
       amount: reverseAmount,
       type: 'admin_correction',
       reason: `تصحيح عكسي لعملية سابقة (${reverseAmount >= 0 ? `+${reverseAmount}` : reverseAmount})`,
-      note: `عكس سجل: ${log.action} (${log.actorName})`,
+      note: `عكس سجل: ${log.action} (${formatOfficialActorName(log.actorName, log.actorRole)})`,
       actorId,
       createdBy: actorName,
       createdByRole: actorRole,
@@ -191,7 +192,7 @@ export const AuditLogView: React.FC<AuditLogViewProps> = ({ currentUser }) => {
                     <div className="flex items-center gap-2 flex-wrap">
                       <span className="text-xs font-black text-slate-900">{log.action}</span>
                       <span className="text-[10px] px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 font-bold">
-                        {log.actorName}
+                        {formatOfficialActorName(log.actorName, log.actorRole)}
                       </span>
                     </div>
                     <span className="text-[10px] text-slate-400 tabular-nums shrink-0">
@@ -199,7 +200,7 @@ export const AuditLogView: React.FC<AuditLogViewProps> = ({ currentUser }) => {
                     </span>
                   </div>
                   <p className="text-xs text-slate-600 leading-relaxed font-medium break-words">
-                    {log.details}
+                    {(log.details || '').replace(/المهندس\s*بسيل/g, 'الدعم الفني')}
                   </p>
                 </div>
 
@@ -270,7 +271,7 @@ export const AuditLogView: React.FC<AuditLogViewProps> = ({ currentUser }) => {
           onClose={() => setDeleteTargetLog(null)}
           onConfirm={handleConfirmDeleteSingle}
           title="تأكيد حذف السجل"
-          message={`هل أنت متأكد من حذف سجل "${deleteTargetLog.action}" (${deleteTargetLog.details}) الذي تم بواسطة (${deleteTargetLog.actorName}) نهائياً؟`}
+          message={`هل أنت متأكد من حذف سجل "${deleteTargetLog.action}" (${(deleteTargetLog.details || '').replace(/المهندس\s*بسيل/g, 'الدعم الفني')}) الذي تم بواسطة (${formatOfficialActorName(deleteTargetLog.actorName, deleteTargetLog.actorRole)}) نهائياً؟`}
           confirmText="نعم، حذف السجل"
           cancelText="إلغاء"
           type="danger"

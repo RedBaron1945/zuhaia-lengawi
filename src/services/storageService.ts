@@ -14,6 +14,8 @@ import {
   StudentAttendanceStats,
   ExamNomination,
   ExamNominationStatus,
+  ExamType,
+  EXAM_TYPE_LABELS,
   SupportTicket,
   SupportTicketPriority,
   SupportTicketReply,
@@ -206,23 +208,86 @@ const notifySubscribers = () => {
   }, 0);
 };
 
-// Helpers for localStorage
+// In-memory cache over localStorage to avoid repeated synchronous JSON.parse on large collections
+const memoryCache = new Map<string, any>();
+const storageVersion = new Map<string, number>();
+
+interface AttendanceStatsCacheEntry {
+  evalVer: number;
+  attVer: number;
+  dayKey: string;
+  map: Map<string, StudentAttendanceStats>;
+}
+const attendanceStatsCache = new Map<'week' | 'month' | 'all', AttendanceStatsCacheEntry>();
+
+const EMPTY_ATTENDANCE_STATS: StudentAttendanceStats = {
+  presentDays: 0,
+  absentDays: 0,
+  excusedDays: 0,
+  totalSessions: 0,
+  attendanceRate: 0,
+  hasRecords: false,
+  streakDays: 0,
+  maxStreakDays: 0,
+  consecutiveAbsences: 0,
+};
+
+const bumpStorageKey = (key: string) => {
+  storageVersion.set(key, (storageVersion.get(key) || 0) + 1);
+  if (key === STORAGE_KEYS.EVALUATIONS || key === STORAGE_KEYS.ATTENDANCE) {
+    attendanceStatsCache.clear();
+  }
+};
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('storage', (e) => {
+    if (e.key) {
+      memoryCache.delete(e.key);
+      bumpStorageKey(e.key);
+    } else {
+      memoryCache.clear();
+      attendanceStatsCache.clear();
+    }
+  });
+}
+
+// Helpers for localStorage with fast in-memory read-through cache
 function loadItem<T>(key: string, defaultValue: T): T {
   try {
+    if (memoryCache.has(key)) {
+      const cached = memoryCache.get(key);
+      return (Array.isArray(cached) ? [...cached] : cached) as T;
+    }
     const raw = localStorage.getItem(key);
-    if (!raw) return defaultValue;
-    return JSON.parse(raw);
+    if (!raw) {
+      return (Array.isArray(defaultValue) ? [...defaultValue] : defaultValue) as T;
+    }
+    const parsed = JSON.parse(raw);
+    memoryCache.set(key, parsed);
+    return (Array.isArray(parsed) ? [...parsed] : parsed) as T;
   } catch (e) {
     console.error(`Failed to load ${key} from storage:`, e);
-    return defaultValue;
+    return (Array.isArray(defaultValue) ? [...defaultValue] : defaultValue) as T;
   }
 }
 
 function saveItem<T>(key: string, data: T): void {
   try {
     localStorage.setItem(key, JSON.stringify(data));
+    memoryCache.set(key, Array.isArray(data) ? [...data] : data);
+    bumpStorageKey(key);
   } catch (e) {
     console.error(`Failed to save ${key} to storage:`, e);
+  }
+}
+
+function removeItem(key: string): void {
+  try {
+    localStorage.removeItem(key);
+    memoryCache.delete(key);
+    bumpStorageKey(key);
+  } catch (e) {
+    console.error(`Failed to remove ${key} from storage:`, e);
   }
 }
 
@@ -707,6 +772,7 @@ export interface IRepository {
       teacherName: string;
       partsCount: number;
       partsDescription?: string;
+      examType?: ExamType;
       notes?: string;
     }>
   ): { success: boolean; message: string; count: number };
@@ -714,7 +780,12 @@ export interface IRepository {
     nominationId: string;
     status: ExamNominationStatus;
     handledBy: string;
+    examResult?: 'passed' | 'failed';
+    examResultNote?: string;
     cancellationReason?: string;
+    nominationDay?: string;
+    nominationDate?: string;
+    nominationTime?: string;
   }): { success: boolean; message: string };
   deleteExamNomination(nominationId: string, handledBy?: string): { success: boolean; message: string };
 
@@ -814,14 +885,14 @@ class FirestoreConnectedRepository implements IRepository {
   private clearScopedRuntimeCaches() {
     if (typeof localStorage === 'undefined') return;
     try {
-      localStorage.removeItem(STORAGE_KEYS.EVALUATIONS);
-      localStorage.removeItem(STORAGE_KEYS.TRANSACTIONS);
-      localStorage.removeItem(STORAGE_KEYS.REDEMPTIONS);
-      localStorage.removeItem(STORAGE_KEYS.EXAM_NOMINATIONS);
-      localStorage.removeItem(STORAGE_KEYS.SUPPORT_TICKETS);
-      localStorage.removeItem(STORAGE_KEYS.SUPPORT_MESSAGES);
-      localStorage.removeItem(STORAGE_KEYS.SUPPORT_MESSAGE_READS);
-      localStorage.removeItem(STORAGE_KEYS.AUDIT_LOGS);
+      removeItem(STORAGE_KEYS.EVALUATIONS);
+      removeItem(STORAGE_KEYS.TRANSACTIONS);
+      removeItem(STORAGE_KEYS.REDEMPTIONS);
+      removeItem(STORAGE_KEYS.EXAM_NOMINATIONS);
+      removeItem(STORAGE_KEYS.SUPPORT_TICKETS);
+      removeItem(STORAGE_KEYS.SUPPORT_MESSAGES);
+      removeItem(STORAGE_KEYS.SUPPORT_MESSAGE_READS);
+      removeItem(STORAGE_KEYS.AUDIT_LOGS);
       const meta = this.getStaticCacheMeta();
       if (meta.audit_logs) {
         delete meta.audit_logs;
@@ -2316,7 +2387,7 @@ class FirestoreConnectedRepository implements IRepository {
       );
     }
 
-    if (role === 'student' || role === 'admin') {
+    if (role === 'student' || role === 'supervisor' || role === 'admin') {
       tasks.push(
         this.fetchStaticCollectionCached<Reward>({
           colName: 'rewards',
@@ -4505,6 +4576,11 @@ class FirestoreConnectedRepository implements IRepository {
 
     const balanceAfter = Math.max(0, balanceBefore + params.amount);
 
+    const officialCreatedBy =
+      params.createdByRole === 'admin' || (params.createdBy || '').includes('بسيل')
+        ? 'الدعم الفني'
+        : params.createdBy;
+
     const newTx: PointTransaction = {
       id: `tx_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
       studentId: student.id,
@@ -4513,7 +4589,7 @@ class FirestoreConnectedRepository implements IRepository {
       type: params.type,
       reason: params.reason,
       date: new Date().toISOString().split('T')[0],
-      createdBy: params.createdBy,
+      createdBy: officialCreatedBy,
       createdByRole: params.createdByRole,
       idempotencyKey: params.idempotencyKey,
     };
@@ -4545,12 +4621,12 @@ class FirestoreConnectedRepository implements IRepository {
         `الرصيد: ${balanceBefore} ← ${balanceAfter}`,
         `السبب: ${params.reason}`,
         ...(cleanNote ? [`ملاحظة: ${cleanNote}`] : []),
-        `المسؤول: ${params.createdBy}`,
+        `المسؤول: ${officialCreatedBy}`,
       ];
 
       this.addAuditLog({
-        actorId: params.actorId || params.createdBy,
-        actorName: params.createdBy,
+        actorId: params.actorId || officialCreatedBy,
+        actorName: officialCreatedBy,
         actorRole: params.createdByRole,
         action: actionTitle,
         details: detailParts.join(' | '),
@@ -4686,121 +4762,142 @@ class FirestoreConnectedRepository implements IRepository {
     return records;
   }
 
-  getStudentAttendanceStats(studentId: string, period?: 'week' | 'month' | 'all'): StudentAttendanceStats {
-    const evals = loadItem<EvaluationRecord[]>(STORAGE_KEYS.EVALUATIONS, INITIAL_EVALUATIONS).filter(
-      (e) => !isEvaluationBeforeStart(e)
-    );
-    const attendance = loadItem<AttendanceRecord[]>(STORAGE_KEYS.ATTENDANCE, []).filter(
-      (a) => !isAttendanceBeforeStart(a)
-    );
+  private getAttendanceStatsMapForPeriod(
+    period: 'week' | 'month' | 'all'
+  ): Map<string, StudentAttendanceStats> {
+    const evalVer = storageVersion.get(STORAGE_KEYS.EVALUATIONS) || 0;
+    const attVer = storageVersion.get(STORAGE_KEYS.ATTENDANCE) || 0;
+    const dayKey = period === 'all' ? 'all' : new Date().toISOString().split('T')[0];
 
-    let studentEvals = evals.filter((e) => e.studentId === studentId);
-    let studentAttendance = attendance.filter((r) => r.studentId === studentId);
+    const cached = attendanceStatsCache.get(period);
+    if (cached && cached.evalVer === evalVer && cached.attVer === attVer && cached.dayKey === dayKey) {
+      return cached.map;
+    }
 
-    // Apply period filtering if specified
-    if (period && period !== 'all') {
+    let effectiveMin: string | null = null;
+    if (period !== 'all') {
       const now = new Date();
       let minDate = '';
       if (period === 'week') {
         const d = new Date(now);
-        // Start of current week (Sunday)
         d.setDate(d.getDate() - d.getDay());
         minDate = d.toISOString().split('T')[0];
       } else if (period === 'month') {
         const d = new Date(now.getFullYear(), now.getMonth(), 1);
         minDate = d.toISOString().split('T')[0];
       }
-      const effectiveMin = minDate && minDate > RECORDING_START_DATE ? minDate : RECORDING_START_DATE;
-      studentEvals = studentEvals.filter((e) => e.date >= effectiveMin);
-      studentAttendance = studentAttendance.filter((a) => a.date >= effectiveMin);
+      effectiveMin = minDate && minDate > RECORDING_START_DATE ? minDate : RECORDING_START_DATE;
     }
 
-    // Map each distinct date to status
-    const dateStatusMap = new Map<string, 'present' | 'absent' | 'excused'>();
+    const evals = loadItem<EvaluationRecord[]>(STORAGE_KEYS.EVALUATIONS, INITIAL_EVALUATIONS);
+    const attendance = loadItem<AttendanceRecord[]>(STORAGE_KEYS.ATTENDANCE, []);
 
-    // Daily evaluations from teachers (standard rubric: 2 or 1 = present, 0 = absent)
-    studentEvals.forEach((e) => {
-      if (e.date) {
-        const att = e.attendance;
-        const attPts = typeof e.attendancePoints === 'number' ? e.attendancePoints : undefined;
-        const isPresent =
-          att === 'early' ||
-          att === 'late' ||
-          attPts === 2 ||
-          attPts === 1 ||
-          (att as any) === 2 ||
-          (att as any) === 1 ||
-          (att as any) === '2' ||
-          (att as any) === '1';
-        const isAbsent =
-          att === 'absent' ||
-          attPts === 0 ||
-          (att as any) === 0 ||
-          (att as any) === '0';
+    const byStudent = new Map<string, Map<string, 'present' | 'absent' | 'excused'>>();
 
-        if (isPresent) {
-          dateStatusMap.set(e.date, 'present');
-        } else if (isAbsent) {
-          dateStatusMap.set(e.date, 'absent');
-        }
+    for (let i = 0; i < evals.length; i++) {
+      const e = evals[i];
+      if (!e || !e.studentId || !e.date || isEvaluationBeforeStart(e)) continue;
+      if (effectiveMin && e.date < effectiveMin) continue;
+
+      const att = e.attendance;
+      const attPts = typeof e.attendancePoints === 'number' ? e.attendancePoints : undefined;
+      const isPresent =
+        att === 'early' ||
+        att === 'late' ||
+        attPts === 2 ||
+        attPts === 1 ||
+        (att as any) === 2 ||
+        (att as any) === 1 ||
+        (att as any) === '2' ||
+        (att as any) === '1';
+      const isAbsent =
+        att === 'absent' ||
+        attPts === 0 ||
+        (att as any) === 0 ||
+        (att as any) === '0';
+
+      if (!isPresent && !isAbsent) continue;
+
+      let dateStatusMap = byStudent.get(e.studentId);
+      if (!dateStatusMap) {
+        dateStatusMap = new Map<string, 'present' | 'absent' | 'excused'>();
+        byStudent.set(e.studentId, dateStatusMap);
       }
-    });
+      dateStatusMap.set(e.date, isPresent ? 'present' : 'absent');
+    }
 
-    // Dedicated attendance sessions (if not already captured on that date)
-    studentAttendance.forEach((a) => {
-      if (a.date && !dateStatusMap.has(a.date)) {
+    for (let i = 0; i < attendance.length; i++) {
+      const a = attendance[i];
+      if (!a || !a.studentId || !a.date || isAttendanceBeforeStart(a)) continue;
+      if (effectiveMin && a.date < effectiveMin) continue;
+
+      let dateStatusMap = byStudent.get(a.studentId);
+      if (!dateStatusMap) {
+        dateStatusMap = new Map<string, 'present' | 'absent' | 'excused'>();
+        byStudent.set(a.studentId, dateStatusMap);
+      }
+      if (!dateStatusMap.has(a.date)) {
         dateStatusMap.set(a.date, a.status);
       }
-    });
+    }
 
-    let presentDays = 0;
-    let absentDays = 0;
-    let excusedDays = 0;
+    const statsMap = new Map<string, StudentAttendanceStats>();
 
-    dateStatusMap.forEach((status) => {
-      if (status === 'present') presentDays++;
-      else if (status === 'absent') absentDays++;
-      else if (status === 'excused') excusedDays++;
-    });
+    byStudent.forEach((dateStatusMap, sid) => {
+      let presentDays = 0;
+      let absentDays = 0;
+      let excusedDays = 0;
 
-    const totalSessions = presentDays + absentDays;
-    const hasRecords = totalSessions > 0;
-    const attendanceRate = hasRecords ? Math.round((presentDays / totalSessions) * 100) : 0;
+      dateStatusMap.forEach((status) => {
+        if (status === 'present') presentDays++;
+        else if (status === 'absent') absentDays++;
+        else if (status === 'excused') excusedDays++;
+      });
 
-    // Calculate accurate streaks from chronological entries
-    const sortedEntries = Array.from(dateStatusMap.entries()).sort((a, b) => a[0].localeCompare(b[0]));
-    let currentStreak = 0;
-    let maxStreak = 0;
-    let currentConsecutiveAbsences = 0;
+      const totalSessions = presentDays + absentDays;
+      const hasRecords = totalSessions > 0;
+      const attendanceRate = hasRecords ? Math.round((presentDays / totalSessions) * 100) : 0;
 
-    sortedEntries.forEach(([_, status]) => {
-      if (status === 'present') {
-        currentStreak++;
-        currentConsecutiveAbsences = 0;
-        if (currentStreak > maxStreak) {
-          maxStreak = currentStreak;
+      const sortedEntries = Array.from(dateStatusMap.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+      let currentStreak = 0;
+      let maxStreak = 0;
+      let currentConsecutiveAbsences = 0;
+
+      for (let i = 0; i < sortedEntries.length; i++) {
+        const status = sortedEntries[i][1];
+        if (status === 'present') {
+          currentStreak++;
+          currentConsecutiveAbsences = 0;
+          if (currentStreak > maxStreak) {
+            maxStreak = currentStreak;
+          }
+        } else if (status === 'absent') {
+          currentStreak = 0;
+          currentConsecutiveAbsences++;
         }
-      } else if (status === 'absent') {
-        currentStreak = 0;
-        currentConsecutiveAbsences++;
       }
+
+      statsMap.set(sid, {
+        presentDays,
+        absentDays,
+        excusedDays,
+        totalSessions,
+        attendanceRate,
+        hasRecords,
+        streakDays: hasRecords ? currentStreak : 0,
+        maxStreakDays: hasRecords ? maxStreak : 0,
+        consecutiveAbsences: hasRecords ? currentConsecutiveAbsences : 0,
+      });
     });
 
-    const streakDays = hasRecords ? currentStreak : 0;
-    const maxStreakDays = hasRecords ? maxStreak : 0;
-    const consecutiveAbsences = hasRecords ? currentConsecutiveAbsences : 0;
+    attendanceStatsCache.set(period, { evalVer, attVer, dayKey, map: statsMap });
+    return statsMap;
+  }
 
-    return {
-      presentDays,
-      absentDays,
-      excusedDays,
-      totalSessions,
-      attendanceRate,
-      hasRecords,
-      streakDays,
-      maxStreakDays,
-      consecutiveAbsences,
-    };
+  getStudentAttendanceStats(studentId: string, period?: 'week' | 'month' | 'all'): StudentAttendanceStats {
+    const statsMap = this.getAttendanceStatsMapForPeriod(period || 'all');
+    const found = statsMap.get(studentId);
+    return found ? { ...found } : { ...EMPTY_ATTENDANCE_STATS };
   }
 
   public reconcileStudentAttendance(): void {
@@ -5317,7 +5414,12 @@ class FirestoreConnectedRepository implements IRepository {
     };
 
     if (typeof reward.imageUrl === 'string' && reward.imageUrl.trim()) {
-      normalized.imageUrl = reward.imageUrl.trim().slice(0, 1000);
+      const trimmedImageUrl = reward.imageUrl.trim();
+      if (trimmedImageUrl.length <= 60000) {
+        normalized.imageUrl = trimmedImageUrl;
+      } else if (!trimmedImageUrl.startsWith('data:')) {
+        normalized.imageUrl = trimmedImageUrl.slice(0, 60000);
+      }
     }
     if (typeof reward.category === 'string' && reward.category.trim()) {
       normalized.category = reward.category.trim().slice(0, 100);
@@ -5728,6 +5830,7 @@ class FirestoreConnectedRepository implements IRepository {
       teacherName: string;
       partsCount: number;
       partsDescription?: string;
+      examType?: ExamType;
       notes?: string;
     }>
   ): { success: boolean; message: string; count: number } {
@@ -5752,6 +5855,7 @@ class FirestoreConnectedRepository implements IRepository {
         teacherName: item.teacherName,
         partsCount: Math.max(1, item.partsCount),
         partsDescription: item.partsDescription?.trim() || undefined,
+        ...(item.examType ? { examType: item.examType } : {}),
         notes: item.notes?.trim() || undefined,
         status: 'pending',
         requestDate: today,
@@ -5762,12 +5866,13 @@ class FirestoreConnectedRepository implements IRepository {
       currentList.unshift(newNomination);
       syncToFirestore('exam_nominations', newNomination);
 
+      const examTypeSuffix = item.examType ? ` - ${EXAM_TYPE_LABELS[item.examType]}` : '';
       this.addAuditLog({
         actorId: item.teacherId || 'teacher',
         actorName: item.teacherName || 'معلم الحلقة',
         actorRole: 'teacher',
         action: 'ترشيح للاختبار',
-        details: `ترشيح الطالب ${item.studentName} لاختبار (${item.partsDescription || `${item.partsCount} أجزاء`}) من قِبل ${item.teacherName}`,
+        details: `ترشيح الطالب ${item.studentName} لاختبار (${item.partsDescription || `${item.partsCount} أجزاء`}${examTypeSuffix}) من قِبل ${item.teacherName}`,
         targetType: 'student',
         targetId: item.studentId,
       });
@@ -5787,7 +5892,12 @@ class FirestoreConnectedRepository implements IRepository {
     nominationId: string;
     status: ExamNominationStatus;
     handledBy: string;
+    examResult?: 'passed' | 'failed';
+    examResultNote?: string;
     cancellationReason?: string;
+    nominationDay?: string;
+    nominationDate?: string;
+    nominationTime?: string;
   }): { success: boolean; message: string } {
     const list = this.getExamNominations();
     const idx = list.findIndex((n) => n.id === params.nominationId);
@@ -5801,31 +5911,84 @@ class FirestoreConnectedRepository implements IRepository {
     item.updatedAt = new Date().toISOString();
 
     if (params.status === 'completed') {
-      item.completedAt = new Date().toISOString();
+      item.completedAt = item.completedAt || new Date().toISOString();
+      item.examResult = params.examResult || item.examResult;
+      item.examResultNote = params.examResultNote?.trim() || undefined;
+      item.cancellationReason = undefined;
+    } else if (params.status === 'nominated') {
+      item.completedAt = item.completedAt || new Date().toISOString();
+      item.nominatedAt = new Date().toISOString();
+      item.nominationDay = params.nominationDay?.trim() || undefined;
+      item.nominationDate = params.nominationDate?.trim() || undefined;
+      item.nominationTime = params.nominationTime?.trim() || undefined;
     } else if (params.status === 'cancelled') {
       item.cancellationReason = params.cancellationReason?.trim() || 'تم الإلغاء من المشرف';
+    } else if (params.status === 'pending') {
+      item.examResult = undefined;
+      item.examResultNote = undefined;
+      item.cancellationReason = undefined;
+      item.completedAt = undefined;
     }
 
     list[idx] = item;
     saveItem(STORAGE_KEYS.EXAM_NOMINATIONS, list);
     syncToFirestore('exam_nominations', item);
 
+    const resultArabic =
+      item.examResult === 'passed'
+        ? 'اجتاز'
+        : item.examResult === 'failed'
+        ? 'لم يجتز'
+        : '';
+
+    const actionLabel =
+      params.status === 'nominated'
+        ? 'اعتماد ترشيح الطالب وتحديد الموعد'
+        : params.status === 'completed'
+        ? 'اعتماد نتيجة الاختبار'
+        : params.status === 'pending'
+        ? 'إعادة طلب الاختبار للانتظار'
+        : 'إلغاء ترشيح الاختبار';
+
+    const statusLabel =
+      params.status === 'nominated'
+        ? `تم ترشيحه${
+            item.nominationDay || item.nominationDate || item.nominationTime
+              ? ` (${[item.nominationDay, item.nominationDate, item.nominationTime].filter(Boolean).join(' - ')})`
+              : ''
+          }`
+        : params.status === 'completed'
+        ? `تم الاختبار${resultArabic ? ` (${resultArabic})` : ''}`
+        : params.status === 'pending'
+        ? 'بانتظار الاختبار'
+        : 'ملغي';
+
     this.addAuditLog({
       actorId: params.handledBy,
       actorName: params.handledBy,
       actorRole: 'supervisor',
-      action: params.status === 'completed' ? 'اعتماد إتمام الاختبار' : 'إلغاء ترشيح الاختبار',
-      details: `طلب اختبار الطالب ${item.studentName} (${item.partsDescription || `${item.partsCount} أجزاء`}) - الحالة: ${params.status === 'completed' ? 'تم الاختبار' : 'ملغي'}`,
+      action: actionLabel,
+      details: `طلب اختبار الطالب ${item.studentName} (${item.partsDescription || `${item.partsCount} أجزاء`}) - الحالة: ${statusLabel}`,
       targetType: 'student',
       targetId: item.studentId,
     });
 
     notifySubscribers();
 
-    const statusText = params.status === 'completed' ? 'تم الاختبار بنجاح' : 'تم إلغاء الطلب';
+    const statusText =
+      params.status === 'nominated'
+        ? 'تم ترشيحه'
+        : params.status === 'completed'
+        ? resultArabic
+          ? `تم الاختبار · ${resultArabic}`
+          : 'تم الاختبار'
+        : params.status === 'pending'
+        ? 'بانتظار الاختبار'
+        : 'ملغي';
+
     return {
       success: true,
-      message: `تم تحديث حالة ترشيح الطالب ${item.studentName} إلى (${statusText}) ✓`,
+      message: `تم تحديث حالة طلب الطالب ${item.studentName} إلى (${statusText})`,
     };
   }
 
@@ -5886,8 +6049,15 @@ class FirestoreConnectedRepository implements IRepository {
 
   addAuditLog(log: Omit<AuditLog, 'id' | 'timestamp'>): void {
     const logs = this.getAuditLogs();
+    const officialActorName =
+      log.actorRole === 'admin' || (log.actorName || '').includes('بسيل')
+        ? 'الدعم الفني'
+        : log.actorName;
+    const cleanDetails = (log.details || '').replace(/المهندس\s*بسيل/g, 'الدعم الفني');
     const newLog: AuditLog = {
       ...log,
+      actorName: officialActorName,
+      details: cleanDetails,
       id: `audit_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
       timestamp: new Date().toISOString(),
     };
@@ -6429,7 +6599,12 @@ class FirestoreConnectedRepository implements IRepository {
         : {}),
       recipientCount: Math.max(0, Math.min(10000, params.recipientCount)),
       senderId: (params.senderId || 'admin').slice(0, 128),
-      senderName: (params.senderName || 'الدعم الفني').slice(0, 200),
+      senderName:
+        !params.senderName ||
+        params.senderName.includes('بسيل') ||
+        params.senderName.startsWith('الدعم الفني (')
+          ? 'الدعم الفني'
+          : params.senderName.slice(0, 200),
       createdAt: new Date().toISOString(),
     };
 
@@ -6710,20 +6885,20 @@ class FirestoreConnectedRepository implements IRepository {
   }
 
   resetToDefaults(): void {
-    localStorage.removeItem(STORAGE_KEYS.STUDENTS);
-    localStorage.removeItem(STORAGE_KEYS.CIRCLES);
-    localStorage.removeItem(STORAGE_KEYS.TEACHERS);
-    localStorage.removeItem(STORAGE_KEYS.TRANSACTIONS);
-    localStorage.removeItem(STORAGE_KEYS.REWARDS);
-    localStorage.removeItem(STORAGE_KEYS.REDEMPTIONS);
-    localStorage.removeItem(STORAGE_KEYS.ATTENDANCE);
-    localStorage.removeItem(STORAGE_KEYS.EVALUATIONS);
-    localStorage.removeItem(STORAGE_KEYS.RULES);
-    localStorage.removeItem(STORAGE_KEYS.AUDIT_LOGS);
-    localStorage.removeItem(STORAGE_KEYS.ACHIEVEMENTS);
-    localStorage.removeItem(STORAGE_KEYS.SUPPORT_TICKETS);
-    localStorage.removeItem(STORAGE_KEYS.SUPPORT_MESSAGES);
-    localStorage.removeItem(STORAGE_KEYS.SUPPORT_MESSAGE_READS);
+    removeItem(STORAGE_KEYS.STUDENTS);
+    removeItem(STORAGE_KEYS.CIRCLES);
+    removeItem(STORAGE_KEYS.TEACHERS);
+    removeItem(STORAGE_KEYS.TRANSACTIONS);
+    removeItem(STORAGE_KEYS.REWARDS);
+    removeItem(STORAGE_KEYS.REDEMPTIONS);
+    removeItem(STORAGE_KEYS.ATTENDANCE);
+    removeItem(STORAGE_KEYS.EVALUATIONS);
+    removeItem(STORAGE_KEYS.RULES);
+    removeItem(STORAGE_KEYS.AUDIT_LOGS);
+    removeItem(STORAGE_KEYS.ACHIEVEMENTS);
+    removeItem(STORAGE_KEYS.SUPPORT_TICKETS);
+    removeItem(STORAGE_KEYS.SUPPORT_MESSAGES);
+    removeItem(STORAGE_KEYS.SUPPORT_MESSAGE_READS);
     notifySubscribers();
   }
 }

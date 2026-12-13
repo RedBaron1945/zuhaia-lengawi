@@ -59,6 +59,8 @@ firestore.rules قواعد أمان Firestore
 
 ## إعداد Firebase
 
+رفع صور المكافآت يستخدم Firebase Storage (`src/utils/rewardImage.ts`)، وقواعد Storage تُضبط من لوحة Firebase وليست ضمن هذا المستودع.
+
 إعدادات Firebase للويب في `src/lib/firebase.ts`. مفتاح الويب معرّف عام وليس سرًّا، والحماية الفعلية تأتي من `firestore.rules`. انشر القواعد بعد أي تعديل:
 
 ```bash

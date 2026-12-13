@@ -1,63 +1,53 @@
 import React from 'react';
+import { WifiOff } from 'lucide-react';
 import { useFirestoreSyncStatus } from '../../hooks/useFirestoreSyncStatus';
 
 interface FirestoreStatusBadgeProps {
   compact?: boolean;
+  onlyWhenDisconnected?: boolean;
 }
 
-export const FirestoreStatusBadge: React.FC<FirestoreStatusBadgeProps> = () => {
+export const FirestoreStatusBadge: React.FC<FirestoreStatusBadgeProps> = ({
+  onlyWhenDisconnected = true,
+}) => {
   const { status } = useFirestoreSyncStatus();
 
-  // Color mapping based on status
-  const config = {
-    connected: {
-      dotBg: 'bg-emerald-500',
-      pingBg: 'bg-emerald-400',
-      pillBg: 'bg-emerald-50/80 text-emerald-800 border-emerald-200/90',
-      label: 'متصل',
-    },
-    syncing: {
-      dotBg: 'bg-amber-500',
-      pingBg: 'bg-amber-400',
-      pillBg: 'bg-amber-50/80 text-amber-800 border-amber-200/90',
-      label: 'جاري المزامنة',
-    },
-    offline: {
-      dotBg: 'bg-rose-500',
-      pingBg: 'bg-rose-400',
-      pillBg: 'bg-rose-50/80 text-rose-800 border-rose-200/90',
-      label: 'غير متصل',
-    },
-    error: {
-      dotBg: 'bg-rose-500',
-      pingBg: 'bg-rose-400',
-      pillBg: 'bg-rose-50/80 text-rose-800 border-rose-200/90',
-      label: 'تنبيه اتصال',
-    },
-  }[status];
+  if (onlyWhenDisconnected && status !== 'offline' && status !== 'error') {
+    return null;
+  }
+
+  const label =
+    status === 'offline'
+      ? 'غير متصل'
+      : status === 'error'
+      ? 'انقطع الاتصال'
+      : status === 'syncing'
+      ? 'جارٍ المزامنة'
+      : 'متصل';
+
+  const isDisconnected = status === 'offline' || status === 'error';
 
   return (
-    <div className="relative inline-block text-right">
-      {/* Clean Status Pill Indicator without technical popover */}
+    <div className="relative inline-flex text-right shrink-0">
       <div
-        className={`flex items-center gap-1.5 px-2.5 py-1 rounded-full border shadow-2xs select-none ${config.pillBg}`}
-        title={`حالة الاتصال: ${config.label}`}
+        className={`flex items-center gap-1 px-2 py-1 rounded-lg border select-none ${
+          isDisconnected
+            ? 'bg-rose-50 text-rose-800 border-rose-200'
+            : 'bg-emerald-50 text-emerald-800 border-emerald-200'
+        }`}
+        title={`حالة الاتصال: ${label}`}
+        role="status"
       >
-        {/* Pulsing Beacon Dot */}
-        <span className="relative flex h-2 w-2 shrink-0">
-          {status !== 'offline' && (
-            <span
-              className={`animate-ping absolute inline-flex h-full w-full rounded-full opacity-75 ${config.pingBg}`}
-            />
-          )}
-          <span className={`relative inline-flex rounded-full h-2 w-2 ${config.dotBg}`} />
-        </span>
-
-        {/* Status Text */}
-        <span className="text-[11px] font-bold leading-tight">
-          {config.label}
+        {isDisconnected ? (
+          <WifiOff className="w-3.5 h-3.5 text-rose-600 shrink-0" />
+        ) : (
+          <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" />
+        )}
+        <span className="text-[11px] font-bold leading-tight whitespace-nowrap">
+          {label}
         </span>
       </div>
     </div>
   );
 };
+

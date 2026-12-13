@@ -37,6 +37,7 @@ export interface Student {
   circleId: string;
   currentPoints: number; // Denormalized for Firebase Spark efficiency
   level?: string;
+  memorizedParts?: number;
   streakDays: number;
   attendanceRate: number; // percentage 0-100
   memorizationRating: 'ممتاز' | 'جيد جداً' | 'جيد' | 'يحتاج متابعة';
@@ -236,37 +237,79 @@ export interface StudentAttendanceStats {
   consecutiveAbsences: number;
 }
 
-export type ExamNominationStatus = 'pending' | 'completed' | 'cancelled';
+export type ExamNominationStatus = 'pending' | 'completed' | 'nominated' | 'cancelled';
+export type ExamType = 'trial' | 'association';
+export type ExamResult = 'passed' | 'failed';
+
+export const EXAM_TYPE_LABELS: Record<ExamType, string> = {
+  trial: 'اختبار تجريبي',
+  association: 'اختبار جمعية',
+};
+
+export const EXAM_RESULT_LABELS: Record<ExamResult, string> = {
+  passed: 'اجتاز',
+  failed: 'لم يجتز',
+};
 
 export interface ExamBranchOption {
+  id: string;
   branchNumber: number;
   partsCount: number;
+  branchName: string;
   title: string;
   partsText: string;
+  group?: 'noorania' | 'quran';
 }
 
 export const EXAM_BRANCHES: ExamBranchOption[] = [
-  { branchNumber: 1, partsCount: 1, title: 'الفرع الأول - جزء واحد', partsText: 'جزء واحد' },
-  { branchNumber: 2, partsCount: 2, title: 'الفرع الثاني - جزئين', partsText: 'جزئين' },
-  { branchNumber: 3, partsCount: 3, title: 'الفرع الثالث - 3 أجزاء', partsText: '3 أجزاء' },
-  { branchNumber: 4, partsCount: 5, title: 'الفرع الرابع - 5 أجزاء', partsText: '5 أجزاء' },
-  { branchNumber: 5, partsCount: 10, title: 'الفرع الخامس - 10 أجزاء', partsText: '10 أجزاء' },
-  { branchNumber: 6, partsCount: 13, title: 'الفرع السادس - 13 جزء', partsText: '13 جزء' },
-  { branchNumber: 7, partsCount: 15, title: 'الفرع السابع - 15 جزء', partsText: '15 جزء' },
-  { branchNumber: 8, partsCount: 20, title: 'الفرع الثامن - 20 جزء', partsText: '20 جزء' },
-  { branchNumber: 9, partsCount: 25, title: 'الفرع التاسع - 25 جزء', partsText: '25 جزء' },
-  { branchNumber: 10, partsCount: 30, title: 'الفرع العاشر - 30 جزء', partsText: '30 جزء' },
+  { id: 'noorania_qaida', branchNumber: 0, partsCount: 1, branchName: 'القاعدة النورانية', title: 'القاعدة النورانية', partsText: 'القاعدة النورانية', group: 'noorania' },
+  { id: 'noorania_naba_recitation', branchNumber: 0, partsCount: 1, branchName: 'تلاوة جزء النبأ', title: 'تلاوة جزء النبأ', partsText: 'تلاوة جزء النبأ', group: 'noorania' },
+  { id: 'noorania_duha_to_nas', branchNumber: 0, partsCount: 1, branchName: 'حفظ الضحى للناس', title: 'حفظ الضحى للناس', partsText: 'حفظ الضحى للناس', group: 'noorania' },
+  { id: 'branch_1', branchNumber: 1, partsCount: 1, branchName: 'الفرع الأول', title: 'الفرع الأول (جزء واحد)', partsText: 'جزء واحد', group: 'quran' },
+  { id: 'branch_2', branchNumber: 2, partsCount: 2, branchName: 'الفرع الثاني', title: 'الفرع الثاني (جزءان)', partsText: 'جزءان', group: 'quran' },
+  { id: 'branch_3', branchNumber: 3, partsCount: 3, branchName: 'الفرع الثالث', title: 'الفرع الثالث (3 أجزاء)', partsText: '3 أجزاء', group: 'quran' },
+  { id: 'branch_4', branchNumber: 4, partsCount: 5, branchName: 'الفرع الرابع', title: 'الفرع الرابع (5 أجزاء)', partsText: '5 أجزاء', group: 'quran' },
+  { id: 'branch_5', branchNumber: 5, partsCount: 10, branchName: 'الفرع الخامس', title: 'الفرع الخامس (10 أجزاء)', partsText: '10 أجزاء', group: 'quran' },
+  { id: 'branch_6', branchNumber: 6, partsCount: 13, branchName: 'الفرع السادس', title: 'الفرع السادس (13 جزءاً)', partsText: '13 جزءاً', group: 'quran' },
+  { id: 'branch_7', branchNumber: 7, partsCount: 15, branchName: 'الفرع السابع', title: 'الفرع السابع (15 جزءاً)', partsText: '15 جزءاً', group: 'quran' },
+  { id: 'branch_8', branchNumber: 8, partsCount: 20, branchName: 'الفرع الثامن', title: 'الفرع الثامن (20 جزءاً)', partsText: '20 جزءاً', group: 'quran' },
+  { id: 'branch_9', branchNumber: 9, partsCount: 25, branchName: 'الفرع التاسع', title: 'الفرع التاسع (25 جزءاً)', partsText: '25 جزءاً', group: 'quran' },
+  { id: 'branch_10', branchNumber: 10, partsCount: 30, branchName: 'الفرع العاشر', title: 'الفرع العاشر (30 جزءاً)', partsText: '30 جزءاً', group: 'quran' },
 ];
+
+export const getBranchById = (id: string): ExamBranchOption => {
+  return EXAM_BRANCHES.find((b) => b.id === id) || EXAM_BRANCHES.find((b) => b.id === 'branch_1') || EXAM_BRANCHES[0];
+};
 
 export const getBranchByPartsCount = (count: number): ExamBranchOption => {
   return (
-    EXAM_BRANCHES.find((b) => b.partsCount === count) || {
+    EXAM_BRANCHES.find((b) => b.group !== 'noorania' && b.partsCount === count) || {
+      id: `custom_${count}`,
       branchNumber: 0,
       partsCount: count,
+      branchName: `اختبار ${count} أجزاء`,
       title: `اختبار ${count} أجزاء`,
       partsText: `${count} أجزاء`,
     }
   );
+};
+
+export const formatNominationBranchLabel = (nomination: {
+  partsCount: number;
+  partsDescription?: string;
+}): string => {
+  const desc = nomination.partsDescription?.trim();
+  if (desc) {
+    const exact = EXAM_BRANCHES.find((b) => b.title === desc || b.branchName === desc);
+    if (exact) return exact.title;
+    // Normalize legacy format like "الفرع الثالث - 3 أجزاء" to "الفرع الثالث (3 أجزاء)"
+    const byBranchPrefix = EXAM_BRANCHES.find(
+      (b) => b.group === 'quran' && desc.startsWith(b.branchName)
+    );
+    if (byBranchPrefix) return byBranchPrefix.title;
+    return desc;
+  }
+  return getBranchByPartsCount(nomination.partsCount).title;
 };
 
 export interface ExamNomination {
@@ -278,13 +321,20 @@ export interface ExamNomination {
   teacherId: string;
   teacherName: string;
   partsCount: number; // e.g. 1, 2, 3, 5, 10, 13, 15, 20, 25, 30
-  partsDescription?: string; // e.g., 'الفرع الأول - جزء واحد'
+  partsDescription?: string; // e.g., 'الفرع الأول (جزء واحد)'
+  examType?: ExamType; // 'trial' (اختبار تجريبي) | 'association' (اختبار جمعية)
   notes?: string;
   status: ExamNominationStatus;
   requestDate: string; // YYYY-MM-DD
   createdAt: string; // ISO string
   updatedAt?: string;
   completedAt?: string;
+  examResult?: ExamResult; // 'passed' (اجتاز) | 'failed' (لم يجتز)
+  examResultNote?: string; // ملاحظة اختيارية عند تسجيل نتيجة الاختبار
+  nominatedAt?: string; // ISO string when supervisor records final nomination
+  nominationDay?: string; // اليوم e.g. 'الثلاثاء'
+  nominationDate?: string; // التاريخ e.g. '2026-12-15'
+  nominationTime?: string; // الوقت e.g. '04:30 م'
   handledBy?: string; // e.g. 'مدير المجمع'
   cancellationReason?: string;
 }

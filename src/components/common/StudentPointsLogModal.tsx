@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Student } from '../../types';
 import { repository, subscribeToDataChanges } from '../../services/storageService';
-import { groupTransactionsByDay, DailyPointsGroup } from '../../utils/pointUtils';
+import { groupTransactionsByDay, DailyPointsGroup, formatOfficialActorName } from '../../utils/pointUtils';
 import { formatGregorianArabicDate } from '../../utils/dateUtils';
 import {
   X,
@@ -560,7 +560,9 @@ export const StudentPointsLogModal: React.FC<StudentPointsLogModalProps> = ({
                                     <div className="min-w-0 space-y-0.5">
                                       <div className="text-[11px] font-bold text-slate-500">
                                         {categoryLabel}
-                                        {tx.createdBy ? ` · ${tx.createdBy}` : ''}
+                                        {tx.createdBy
+                                          ? ` · ${formatOfficialActorName(tx.createdBy, tx.createdByRole)}`
+                                          : ''}
                                       </div>
                                       <div className="font-semibold text-slate-800 leading-relaxed break-words">
                                         {tx.reason}

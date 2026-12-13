@@ -162,7 +162,7 @@ export const PointRulesSettings: React.FC<PointRulesSettingsProps> = ({ adminUse
         onClose={() => setConfirmOpen(false)}
         onConfirm={handleConfirmSave}
         title="تأكيد تعديل قواعد النقاط"
-        message={`هل تريد اعتماد القواعد التالية لجميع الحلقات؟\n• الحضور المبكر: ${rules.attendanceEarly ?? 2} نقاط\n• الحفظ: ${rules.memorizationMax ?? 2} نقاط\n• المراجعة: ${rules.revisionMax ?? 2} نقاط\n• الانضباط: ${rules.disciplineMax ?? 2} نقاط\n• الزي: ${rules.uniformMax ?? 2} نقاط\n\nسيتم تسجيل هذا التعديل في سجل التدقيق باسم (${adminUser.name}).`}
+        message={`هل تريد اعتماد القواعد التالية لجميع الحلقات؟\n• الحضور المبكر: ${rules.attendanceEarly ?? 2} نقاط\n• الحفظ: ${rules.memorizationMax ?? 2} نقاط\n• المراجعة: ${rules.revisionMax ?? 2} نقاط\n• الانضباط: ${rules.disciplineMax ?? 2} نقاط\n• الزي: ${rules.uniformMax ?? 2} نقاط\n\nسيتم تسجيل هذا التعديل في سجل التدقيق باسم (${adminUser.role === 'admin' ? 'الدعم الفني' : adminUser.name}).`}
         confirmText="تأكيد وحفظ القواعد"
         cancelText="إلغاء"
         type="primary"

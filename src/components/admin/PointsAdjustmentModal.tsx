@@ -147,7 +147,7 @@ export const PointsAdjustmentModal: React.FC<PointsAdjustmentModalProps> = ({
           reason: payload.studentVisibleReason,
           note: payload.noteText || undefined,
           actorId: adminUser.id,
-          createdBy: adminUser.name,
+          createdBy: adminUser.role === 'admin' ? 'الدعم الفني' : adminUser.name,
           createdByRole: adminUser.role || 'admin',
         });
 
@@ -327,7 +327,11 @@ export const PointsAdjustmentModal: React.FC<PointsAdjustmentModalProps> = ({
                 {formatPointsLabel(successResult.amount)}. الرصيد الآن {successResult.newBalance} ✓
               </p>
               <p className="text-xs text-slate-600">
-                سُجِّلت العملية باسم <span className="font-bold">{adminUser.name}</span> في سجل العمليات وظهرت في سجل الطالب.
+                سُجِّلت العملية باسم{' '}
+                <span className="font-bold">
+                  {adminUser.role === 'admin' ? 'الدعم الفني' : adminUser.name}
+                </span>{' '}
+                في سجل العمليات وظهرت في سجل الطالب.
               </p>
             </div>
 

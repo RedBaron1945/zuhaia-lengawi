@@ -1,9 +1,20 @@
-import React, { useState } from 'react';
+import React, { useState, useMemo, useRef, useEffect } from 'react';
 import { RedemptionRequest } from '../../types';
 import { repository } from '../../services/storageService';
 import { useToast } from '../../context/ToastContext';
-import { Check, X, PackageCheck, Clock3, AlertCircle, Calendar } from 'lucide-react';
+import {
+  Check,
+  X,
+  PackageCheck,
+  AlertCircle,
+  Calendar,
+  Gift,
+  ChevronDown,
+  MoreVertical,
+  Trash2,
+} from 'lucide-react';
 import { ConfirmationModal } from '../common/ConfirmationModal';
+import { RewardVisual } from '../common/RewardVisual';
 import { formatHijriDateTime } from '../../utils/dateUtils';
 
 interface RedemptionManagerProps {
@@ -11,16 +22,89 @@ interface RedemptionManagerProps {
   supervisorName: string;
 }
 
-export const RedemptionManager: React.FC<RedemptionManagerProps> = ({ onUpdate, supervisorName }) => {
-  const [filter, setFilter] = useState<'all' | 'pending' | 'approved' | 'ready' | 'delivered' | 'rejected'>('all');
+type RedemptionFilter =
+  | 'pending'
+  | 'approved'
+  | 'ready'
+  | 'delivered'
+  | 'rejected'
+  | 'all';
+
+export const RedemptionManager: React.FC<RedemptionManagerProps> = ({
+  onUpdate,
+  supervisorName,
+}) => {
+  const [filter, setFilter] = useState<RedemptionFilter>('pending');
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [openCardMenuId, setOpenCardMenuId] = useState<string | null>(null);
+  const moreMenuRef = useRef<HTMLDivElement>(null);
+  const cardMenuRef = useRef<HTMLDivElement>(null);
+
   const [selectedReq, setSelectedReq] = useState<RedemptionRequest | null>(null);
-  const [deleteConfirmReq, setDeleteConfirmReq] = useState<RedemptionRequest | null>(null);
+  const [deleteConfirmReq, setDeleteConfirmReq] =
+    useState<RedemptionRequest | null>(null);
   const [rejectModalOpen, setRejectModalOpen] = useState(false);
-  const [rejectReason, setRejectReason] = useState('نفاد الكوبونات لدى المتجر حالياً');
+  const [rejectReason, setRejectReason] = useState(
+    'نفاد الكوبونات لدى المتجر حالياً'
+  );
   const [refundPoints, setRefundPoints] = useState(true);
   const { showToast } = useToast();
 
-  const requests = repository.getRedemptionRequests({ status: filter === 'all' ? undefined : filter });
+  useEffect(() => {
+    void repository.refreshRewards(false);
+  }, []);
+
+  useEffect(() => {
+    if (!moreMenuOpen) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (
+        moreMenuRef.current &&
+        !moreMenuRef.current.contains(e.target as Node)
+      ) {
+        setMoreMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    return () => document.removeEventListener('mousedown', handleOutside);
+  }, [moreMenuOpen]);
+
+  useEffect(() => {
+    if (!openCardMenuId) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (
+        cardMenuRef.current &&
+        !cardMenuRef.current.contains(e.target as Node)
+      ) {
+        setOpenCardMenuId(null);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    return () => document.removeEventListener('mousedown', handleOutside);
+  }, [openCardMenuId]);
+
+  const allRequests = repository.getRedemptionRequests();
+
+  const statusCounts = useMemo(() => {
+    const counts = {
+      all: allRequests.length,
+      pending: 0,
+      approved: 0,
+      ready: 0,
+      delivered: 0,
+      rejected: 0,
+    };
+    allRequests.forEach((r) => {
+      if (r.status in counts) {
+        counts[r.status]++;
+      }
+    });
+    return counts;
+  }, [allRequests]);
+
+  const requests = useMemo(() => {
+    if (filter === 'all') return allRequests;
+    return allRequests.filter((r) => r.status === filter);
+  }, [allRequests, filter]);
 
   const handleApprove = (req: RedemptionRequest) => {
     const res = repository.updateRedemptionStatus({
@@ -29,8 +113,11 @@ export const RedemptionManager: React.FC<RedemptionManagerProps> = ({ onUpdate, 
       handledBy: supervisorName,
     });
     if (res.success) {
-      showToast(`تمت الموافقة وجاري تجهيز طلب ${req.rewardTitle} للطالب ${req.studentName} ✓`, 'success');
-      if (onUpdate) onUpdate();
+      showToast(
+        `تمت الموافقة وجاري تجهيز طلب ${req.rewardTitle} للطالب ${req.studentName}`,
+        'success'
+      );
+      onUpdate?.();
     }
   };
 
@@ -41,8 +128,11 @@ export const RedemptionManager: React.FC<RedemptionManagerProps> = ({ onUpdate, 
       handledBy: supervisorName,
     });
     if (res.success) {
-      showToast(`تم تحديث طلب ${req.rewardTitle} إلى "جاهز للاستلام" للطالب ${req.studentName} ✓`, 'success');
-      if (onUpdate) onUpdate();
+      showToast(
+        `تم تحديث طلب ${req.rewardTitle} إلى جاهز للاستلام للطالب ${req.studentName}`,
+        'success'
+      );
+      onUpdate?.();
     }
   };
 
@@ -53,8 +143,11 @@ export const RedemptionManager: React.FC<RedemptionManagerProps> = ({ onUpdate, 
       handledBy: supervisorName,
     });
     if (res.success) {
-      showToast(`تم تسليم المكافأة (${req.rewardTitle}) للطالب ${req.studentName} بنجاح 🎉`, 'success');
-      if (onUpdate) onUpdate();
+      showToast(
+        `تم تسليم المكافأة (${req.rewardTitle}) للطالب ${req.studentName}`,
+        'success'
+      );
+      onUpdate?.();
     }
   };
 
@@ -76,226 +169,363 @@ export const RedemptionManager: React.FC<RedemptionManagerProps> = ({ onUpdate, 
 
     if (res.success) {
       showToast(
-        `تم رفض الطلب${refundPoints ? ` وإعادة ${selectedReq.rewardCost} نقطة لرصيد الطالب` : ''}`,
+        `تم رفض الطلب${
+          refundPoints
+            ? ` وإعادة ${selectedReq.rewardCost} نقطة لرصيد الطالب`
+            : ''
+        }`,
         'info'
       );
       setRejectModalOpen(false);
       setSelectedReq(null);
-      if (onUpdate) onUpdate();
+      onUpdate?.();
     }
   };
 
   const handleConfirmDelete = () => {
     if (!deleteConfirmReq) return;
-    const res = repository.deleteRedemptionRequest(deleteConfirmReq.id, supervisorName);
+    const res = repository.deleteRedemptionRequest(
+      deleteConfirmReq.id,
+      supervisorName
+    );
     if (res.success) {
       showToast(res.message, 'info');
       setDeleteConfirmReq(null);
-      if (onUpdate) onUpdate();
+      onUpdate?.();
     }
+  };
+
+  const primaryChips: Array<{ id: RedemptionFilter; label: string; count: number }> = [
+    { id: 'pending', label: 'معلقة', count: statusCounts.pending },
+    { id: 'approved', label: 'جاري التجهيز', count: statusCounts.approved },
+    { id: 'ready', label: 'جاهز للاستلام', count: statusCounts.ready },
+    { id: 'delivered', label: 'مسلّمة', count: statusCounts.delivered },
+  ];
+
+  const isMoreActive = filter === 'rejected' || filter === 'all';
+  const moreLabel =
+    filter === 'rejected'
+      ? 'مرفوضة'
+      : filter === 'all'
+      ? 'الكل'
+      : 'المزيد';
+  const moreActiveCount =
+    filter === 'rejected'
+      ? statusCounts.rejected
+      : filter === 'all'
+      ? statusCounts.all
+      : statusCounts.rejected;
+
+  const emptyMessageByFilter: Record<RedemptionFilter, string> = {
+    pending: 'لا توجد مطالبات معلقة حالياً',
+    approved: 'لا توجد مطالبات قيد التجهيز حالياً',
+    ready: 'لا توجد مطالبات جاهزة للاستلام حالياً',
+    delivered: 'لا توجد مطالبات مسلّمة بعد',
+    rejected: 'لا توجد مطالبات مرفوضة',
+    all: 'لا توجد مطالبات مسجلة حتى الآن',
   };
 
   return (
     <div className="space-y-3">
-      {/* Filter Tabs - Distributed Evenly */}
-      <div className="grid grid-cols-3 sm:grid-cols-6 gap-1 bg-slate-100 p-1 rounded-2xl border border-slate-200/90 w-full text-[11px] font-bold">
-        {[
-          { id: 'all', label: 'الكل' },
-          { id: 'pending', label: 'معلقة' },
-          { id: 'approved', label: 'جاري التجهيز' },
-          { id: 'ready', label: 'جاهز للاستلام' },
-          { id: 'delivered', label: 'مسلّمة' },
-          { id: 'rejected', label: 'مرفوضة' },
-        ].map((tab) => (
+      {/* Status Chips: معلقة · جاري التجهيز · جاهز للاستلام · مسلّمة + المزيد (مرفوضة / الكل) — zero counts hidden */}
+      <div className="flex items-center gap-1.5 flex-wrap bg-white p-2 rounded-2xl border border-slate-200/90 shadow-2xs">
+        {primaryChips.map((chip) => {
+          const active = filter === chip.id;
+          return (
+            <button
+              key={chip.id}
+              type="button"
+              onClick={() => setFilter(chip.id)}
+              className={`min-h-[38px] px-3 py-1.5 rounded-xl text-xs font-extrabold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+                active
+                  ? 'bg-teal-700 text-white shadow-2xs'
+                  : 'bg-slate-50 text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+              }`}
+            >
+              <span>{chip.label}</span>
+              {chip.count > 0 && (
+                <span
+                  className={`tabular-nums text-[11px] font-black ${
+                    active ? 'text-teal-100' : 'text-slate-500'
+                  }`}
+                >
+                  {chip.count}
+                </span>
+              )}
+            </button>
+          );
+        })}
+
+        {/* Overflow «المزيد» containing مرفوضة & الكل */}
+        <div className="relative" ref={moreMenuRef}>
           <button
-            key={tab.id}
-            onClick={() => setFilter(tab.id as any)}
-            className={`py-2 px-1 rounded-xl font-extrabold transition-all text-center cursor-pointer whitespace-nowrap truncate ${
-              filter === tab.id
+            type="button"
+            onClick={() => setMoreMenuOpen((prev) => !prev)}
+            className={`min-h-[38px] px-3 py-1.5 rounded-xl text-xs font-extrabold inline-flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap ${
+              isMoreActive
                 ? 'bg-teal-700 text-white shadow-2xs'
-                : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/50'
+                : 'bg-slate-50 text-slate-600 hover:bg-slate-100 hover:text-slate-900'
             }`}
+            aria-expanded={moreMenuOpen}
+            aria-haspopup="menu"
           >
-            {tab.label}
+            <span>{moreLabel}</span>
+            {moreActiveCount > 0 && (
+              <span
+                className={`tabular-nums text-[11px] font-black ${
+                  isMoreActive ? 'text-teal-100' : 'text-slate-500'
+                }`}
+              >
+                {moreActiveCount}
+              </span>
+            )}
+            <ChevronDown className="w-3.5 h-3.5" />
           </button>
-        ))}
+
+          {moreMenuOpen && (
+            <div
+              role="menu"
+              className="absolute left-0 mt-1.5 w-44 bg-white rounded-2xl border border-slate-200 shadow-lg py-1.5 px-1.5 text-right z-30 animate-fade-in"
+            >
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setFilter('rejected');
+                  setMoreMenuOpen(false);
+                }}
+                className={`w-full min-h-[38px] px-3 py-1.5 rounded-xl text-xs font-bold flex items-center justify-between cursor-pointer ${
+                  filter === 'rejected'
+                    ? 'bg-teal-50 text-teal-900'
+                    : 'text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                <span>مرفوضة</span>
+                {statusCounts.rejected > 0 && (
+                  <span className="tabular-nums text-[11px] font-black text-slate-500">
+                    {statusCounts.rejected}
+                  </span>
+                )}
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setFilter('all');
+                  setMoreMenuOpen(false);
+                }}
+                className={`w-full min-h-[38px] px-3 py-1.5 rounded-xl text-xs font-bold flex items-center justify-between cursor-pointer ${
+                  filter === 'all'
+                    ? 'bg-teal-50 text-teal-900'
+                    : 'text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                <span>الكل</span>
+                {statusCounts.all > 0 && (
+                  <span className="tabular-nums text-[11px] font-black text-slate-500">
+                    {statusCounts.all}
+                  </span>
+                )}
+              </button>
+            </div>
+          )}
+        </div>
       </div>
 
-      {/* Requests List */}
+      {/* Requests List / Clean Single-Line Empty State */}
       {requests.length === 0 ? (
-        <div className="bg-white rounded-2xl p-8 text-center border border-slate-200 text-slate-500">
-          لا توجد مطالبات مكافآت مسجلة في هذا القسم.
+        <div className="bg-white rounded-2xl py-10 px-6 text-center border border-slate-200/90 flex flex-col items-center justify-center gap-2.5 shadow-2xs">
+          <div className="w-11 h-11 rounded-2xl bg-slate-100 text-slate-400 flex items-center justify-center">
+            <Gift className="w-5 h-5" />
+          </div>
+          <p className="text-xs sm:text-sm font-bold text-slate-500">
+            {emptyMessageByFilter[filter]}
+          </p>
         </div>
       ) : (
-        <div className="space-y-3">
-          {requests.map((req) => (
-            <div
-              key={req.id}
-              className="bg-white rounded-2xl p-4 border border-slate-200/90 shadow-xs flex flex-col gap-3 hover:border-teal-200 transition-colors relative"
-            >
-              <div className="flex items-start justify-between gap-2">
-                <div className="flex items-center gap-3 min-w-0">
-                  <div className="w-12 h-12 rounded-2xl bg-amber-50 border border-amber-200/80 flex items-center justify-center text-2xl shrink-0">
-                    <span>{req.rewardEmoji}</span>
+        <div className="space-y-2.5">
+          {requests.map((req) => {
+            const isCardMenuOpen = openCardMenuId === req.id;
+            const reward = repository.getRewardById(req.rewardId);
+            return (
+              <div
+                key={req.id}
+                className="bg-white rounded-2xl p-3.5 sm:p-4 border border-slate-200/90 shadow-2xs flex flex-col gap-3 transition-colors"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <RewardVisual
+                      imageUrl={reward?.imageUrl}
+                      emoji={req.rewardEmoji}
+                      alt={req.rewardTitle}
+                      className="w-12 h-12 rounded-2xl"
+                      emojiClassName="text-xl"
+                    />
+                    <div className="min-w-0">
+                      <h4 className="text-sm font-black text-slate-900 truncate">
+                        {req.studentName}
+                      </h4>
+                      <div className="flex items-center gap-1.5 flex-wrap text-xs mt-0.5">
+                        <span className="font-black text-teal-800 tabular-nums">
+                          {req.rewardCost} نقطة
+                        </span>
+                        <span className="text-slate-300">·</span>
+                        <span className="font-bold text-slate-700 truncate">
+                          {req.rewardTitle}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5 flex-wrap text-[11px] text-slate-400 mt-0.5">
+                        <span className="truncate">{req.circleName}</span>
+                        <span>·</span>
+                        <span className="inline-flex items-center gap-1 tabular-nums text-slate-500 font-medium">
+                          <Calendar className="w-3 h-3 text-slate-400" />
+                          <span>
+                            {req.requestDate
+                              ? formatHijriDateTime(req.requestDate)
+                              : 'غير مسجل'}
+                          </span>
+                        </span>
+                      </div>
+                    </div>
                   </div>
-                  <div className="min-w-0">
-                    <h4 className="text-xs sm:text-sm font-black text-slate-900 truncate">{req.studentName}</h4>
-                    {/* Standalone Prominent Amount Line */}
-                    <div className="text-sm font-black text-teal-800 tabular-nums my-0.5">
-                      {req.rewardCost} نقطة
-                    </div>
-                    {/* Reward Title Beneath */}
-                    <p className="text-xs font-bold text-slate-700 truncate">
-                      {req.rewardTitle}
-                    </p>
-                    <div className="flex items-center gap-1.5 flex-wrap text-[11px] text-slate-400 mt-0.5">
-                      <span className="truncate">{req.circleName}</span>
-                      <span>•</span>
-                      <span className="flex items-center gap-1 tabular-nums text-slate-500 font-medium">
-                        <Calendar className="w-3 h-3 text-slate-400" />
-                        <span>تاريخ الطلب: {req.requestDate ? formatHijriDateTime(req.requestDate) : 'غير مسجل'}</span>
-                      </span>
-                    </div>
+
+                  {/* Card ⋮ Menu for Delete */}
+                  <div
+                    className="relative shrink-0"
+                    ref={isCardMenuOpen ? cardMenuRef : undefined}
+                  >
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setOpenCardMenuId((prev) =>
+                          prev === req.id ? null : req.id
+                        )
+                      }
+                      aria-label="خيارات المطالبة"
+                      className="w-9 h-9 rounded-xl text-slate-400 hover:text-slate-700 hover:bg-slate-100 flex items-center justify-center transition-colors cursor-pointer"
+                    >
+                      <MoreVertical className="w-4 h-4" />
+                    </button>
+
+                    {isCardMenuOpen && (
+                      <div
+                        role="menu"
+                        className="absolute left-0 mt-1 w-40 bg-white rounded-2xl border border-slate-200 shadow-lg py-1.5 px-1.5 text-right z-30 animate-fade-in"
+                      >
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setOpenCardMenuId(null);
+                            setDeleteConfirmReq(req);
+                          }}
+                          className="w-full min-h-[38px] px-2.5 py-1.5 rounded-xl text-xs font-bold text-rose-600 hover:bg-rose-50 flex items-center gap-2 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span>حذف من السجل</span>
+                        </button>
+                      </div>
+                    )}
                   </div>
                 </div>
 
-                {/* Status indicator and Delete / X Button */}
-                <div className="flex items-center gap-1.5 shrink-0">
-                  <span
-                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold ${
-                      req.status === 'pending'
-                        ? 'bg-amber-100 text-amber-900 border border-amber-200'
-                        : req.status === 'approved'
-                        ? 'bg-sky-50 text-sky-800 border border-sky-200'
-                        : req.status === 'ready'
-                        ? 'bg-teal-50 text-teal-800 border border-teal-200'
-                        : req.status === 'delivered'
-                        ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
-                        : 'bg-rose-50 text-rose-800 border border-rose-200'
-                    }`}
-                  >
-                    {req.status === 'pending' && <Clock3 className="w-3.5 h-3.5" />}
-                    {req.status === 'pending'
-                      ? 'بانتظار الموافقة'
-                      : req.status === 'approved'
-                      ? 'جاري التجهيز'
-                      : req.status === 'ready'
-                      ? 'جاهز للاستلام'
-                      : req.status === 'delivered'
-                      ? 'تم التسليم'
-                      : 'مرفوض'}
-                  </span>
+                {/* Action Buttons based on status */}
+                <div className="flex items-center gap-2 pt-2 border-t border-slate-100">
+                  {req.status === 'pending' && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => handleApprove(req)}
+                        className="flex-1 min-h-[44px] rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-xs flex items-center justify-center gap-1.5 shadow-2xs active:scale-[0.98] transition-all cursor-pointer"
+                      >
+                        <Check className="w-4 h-4" />
+                        <span>قبول الطلب</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleOpenReject(req)}
+                        className="min-h-[44px] px-4 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-bold text-xs flex items-center justify-center gap-1.5 active:scale-[0.98] transition-all cursor-pointer"
+                      >
+                        <X className="w-4 h-4" />
+                        <span>رفض</span>
+                      </button>
+                    </>
+                  )}
 
-                  {/* علامة إكس أو حذف لتاريخ وسجل المطالبة */}
-                  <button
-                    onClick={() => setDeleteConfirmReq(req)}
-                    title="حذف المطالبة من السجل"
-                    aria-label="حذف المطالبة"
-                    className="w-8 h-8 rounded-xl bg-slate-50 hover:bg-rose-50 text-slate-400 hover:text-rose-600 border border-slate-200/80 hover:border-rose-200 flex items-center justify-center transition-all cursor-pointer shadow-2xs group"
-                  >
-                    <X className="w-4 h-4 group-hover:scale-110 transition-transform" />
-                  </button>
-                </div>
-              </div>
+                  {req.status === 'approved' && (
+                    <div className="flex items-center gap-2 w-full">
+                      <button
+                        type="button"
+                        onClick={() => handleMarkReady(req)}
+                        className="flex-1 min-h-[44px] rounded-xl bg-teal-700 hover:bg-teal-800 text-white font-bold text-xs flex items-center justify-center gap-1.5 shadow-2xs active:scale-[0.98] transition-all cursor-pointer"
+                      >
+                        <PackageCheck className="w-4 h-4" />
+                        <span>جاهز للاستلام</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeliver(req)}
+                        className="min-h-[44px] px-4 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 font-bold text-xs flex items-center justify-center gap-1.5 active:scale-[0.98] transition-all cursor-pointer whitespace-nowrap"
+                      >
+                        <Check className="w-4 h-4" />
+                        <span>تم التسليم</span>
+                      </button>
+                    </div>
+                  )}
 
-              {/* Action Buttons based on status */}
-              <div className="flex items-center gap-2 pt-2 border-t border-slate-100">
-                {req.status === 'pending' && (
-                  <>
+                  {req.status === 'ready' && (
                     <button
-                      onClick={() => handleApprove(req)}
-                      className="flex-1 min-h-[44px] rounded-xl bg-teal-700 hover:bg-teal-800 text-white font-bold text-xs flex items-center justify-center gap-1.5 shadow-xs active:scale-[0.98] transition-all cursor-pointer"
-                    >
-                      <Check className="w-4 h-4" />
-                      <span>قبول الطلب</span>
-                    </button>
-                    <button
-                      onClick={() => handleOpenReject(req)}
-                      className="min-h-[44px] px-4 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-bold text-xs flex items-center justify-center gap-1.5 active:scale-[0.98] transition-all cursor-pointer"
-                    >
-                      <X className="w-4 h-4" />
-                      <span>رفض</span>
-                    </button>
-                  </>
-                )}
-
-                {req.status === 'approved' && (
-                  <div className="flex items-center gap-2 w-full">
-                    <button
-                      onClick={() => handleMarkReady(req)}
-                      className="flex-1 min-h-[44px] rounded-xl bg-sky-700 hover:bg-sky-800 text-white font-bold text-xs flex items-center justify-center gap-1.5 shadow-xs active:scale-[0.98] transition-all cursor-pointer"
+                      type="button"
+                      onClick={() => handleDeliver(req)}
+                      className="w-full min-h-[44px] rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-xs flex items-center justify-center gap-1.5 shadow-2xs active:scale-[0.98] transition-all cursor-pointer"
                     >
                       <PackageCheck className="w-4 h-4" />
-                      <span>جاهز للاستلام</span>
+                      <span>تأكيد التسليم للطالب</span>
                     </button>
-                    <button
-                      onClick={() => handleDeliver(req)}
-                      className="min-h-[44px] px-4 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 font-bold text-xs flex items-center justify-center gap-1.5 active:scale-[0.98] transition-all cursor-pointer whitespace-nowrap"
-                    >
-                      <Check className="w-4 h-4" />
-                      <span>تم التسليم مباشرة</span>
-                    </button>
-                  </div>
-                )}
+                  )}
 
-                {req.status === 'ready' && (
-                  <button
-                    onClick={() => handleDeliver(req)}
-                    className="w-full min-h-[44px] rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-xs flex items-center justify-center gap-1.5 shadow-xs active:scale-[0.98] transition-all cursor-pointer"
-                  >
-                    <PackageCheck className="w-4 h-4" />
-                    <span>تأكيد التسليم الفعلي للطالب</span>
-                  </button>
-                )}
+                  {req.status === 'delivered' && (
+                    <div className="text-xs text-slate-500 font-medium">
+                      المشرف المسلّم: {req.handledBy || supervisorName}
+                    </div>
+                  )}
 
-                {req.status === 'delivered' && (
-                  <div className="text-xs text-slate-500 flex items-center justify-between w-full">
-                    <span>المشرف المسلّم: {req.handledBy || supervisorName}</span>
-                    <button
-                      onClick={() => setDeleteConfirmReq(req)}
-                      className="text-xs text-rose-600 hover:text-rose-800 font-bold flex items-center gap-1 cursor-pointer hover:underline"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                      <span>حذف من السجل</span>
-                    </button>
-                  </div>
-                )}
-
-                {req.status === 'rejected' && (
-                  <div className="text-xs text-slate-500 flex items-center justify-between w-full">
-                    <span>
-                      مرفوض: {req.rejectionReason} {req.refunded && <span className="text-emerald-700 font-bold">(تمت إعادة النقاط)</span>}
-                    </span>
-                    <button
-                      onClick={() => setDeleteConfirmReq(req)}
-                      className="text-xs text-rose-600 hover:text-rose-800 font-bold flex items-center gap-1 cursor-pointer hover:underline"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                      <span>حذف من السجل</span>
-                    </button>
-                  </div>
-                )}
+                  {req.status === 'rejected' && (
+                    <div className="text-xs text-slate-500 font-medium">
+                      سبب الرفض: {req.rejectionReason || '—'}{' '}
+                      {req.refunded && (
+                        <span className="text-emerald-700 font-bold">
+                          (تمت إعادة النقاط)
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
 
       {/* Reject with Refund points Modal */}
       {selectedReq && rejectModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-sm animate-fade-in">
-          <div className="w-full max-w-sm bg-white rounded-3xl shadow-2xl border border-slate-200 overflow-hidden text-right p-6 animate-scale-up space-y-4">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs animate-fade-in">
+          <div className="w-full max-w-sm bg-white rounded-3xl shadow-2xl border border-slate-200 overflow-hidden text-right p-5 animate-scale-up space-y-4">
             <h3 className="text-sm font-extrabold text-slate-900 flex items-center gap-1.5">
               <AlertCircle className="w-4 h-4 text-rose-600" />
-              رفض طلب المكافأة
+              <span>رفض طلب المكافأة</span>
             </h3>
 
             <p className="text-xs text-slate-600">
-              أنت على وشك رفض طلب {selectedReq.rewardTitle} للطالب {selectedReq.studentName}.
+              أنت على وشك رفض طلب {selectedReq.rewardTitle} للطالب{' '}
+              {selectedReq.studentName}.
             </p>
 
             <div>
-              <label className="block text-xs font-bold text-slate-700 mb-1">سبب الرفض</label>
+              <label className="block text-xs font-bold text-slate-700 mb-1">
+                سبب الرفض
+              </label>
               <input
                 type="text"
                 value={rejectReason}
@@ -304,27 +534,28 @@ export const RedemptionManager: React.FC<RedemptionManagerProps> = ({ onUpdate, 
               />
             </div>
 
-            {/* Checkbox for refunding points (Requirement 18) */}
             <label className="flex items-center gap-2 p-3 bg-teal-50 border border-teal-200 rounded-xl cursor-pointer">
               <input
                 type="checkbox"
                 checked={refundPoints}
                 onChange={(e) => setRefundPoints(e.target.checked)}
-                className="w-4 h-4 text-teal-600 rounded-sm"
+                className="w-4 h-4 accent-teal-700 rounded-sm"
               />
               <div className="text-xs font-bold text-teal-900">
                 إعادة النقاط ({selectedReq.rewardCost} نقطة) تلقائياً لرصيد الطالب
               </div>
             </label>
 
-            <div className="flex flex-col gap-2 pt-2">
+            <div className="flex flex-col gap-2 pt-1">
               <button
+                type="button"
                 onClick={handleConfirmReject}
                 className="w-full min-h-[44px] rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs cursor-pointer"
               >
                 تأكيد الرفض
               </button>
               <button
+                type="button"
                 onClick={() => setRejectModalOpen(false)}
                 className="w-full min-h-[40px] rounded-xl border border-slate-200 text-slate-600 font-medium text-xs hover:bg-slate-50 cursor-pointer"
               >
@@ -335,19 +566,19 @@ export const RedemptionManager: React.FC<RedemptionManagerProps> = ({ onUpdate, 
         </div>
       )}
 
-      {/* Delete / X Confirmation Modal for Redemption Request History */}
+      {/* Delete Confirmation Modal */}
       {deleteConfirmReq && (
         <ConfirmationModal
           isOpen={!!deleteConfirmReq}
           onClose={() => setDeleteConfirmReq(null)}
           onConfirm={handleConfirmDelete}
           title="حذف المطالبة من السجل"
-          message={`هل أنت متأكد من رغبتك في حذف مطالبة (${deleteConfirmReq.rewardTitle}) للطالب (${deleteConfirmReq.studentName}) نهائياً من سجل وتاريخ المطالبات؟${
+          message={`هل أنت متأكد من حذف مطالبة (${deleteConfirmReq.rewardTitle}) للطالب (${deleteConfirmReq.studentName}) نهائياً؟${
             deleteConfirmReq.status === 'pending' && !deleteConfirmReq.refunded
               ? ` سيتم استرداد (${deleteConfirmReq.rewardCost} نقطة) تلقائياً لرصيد الطالب.`
               : ''
           }`}
-          confirmText="نعم، حذف المطالبة"
+          confirmText="نعم، حذف"
           cancelText="إلغاء"
           type="danger"
         />
