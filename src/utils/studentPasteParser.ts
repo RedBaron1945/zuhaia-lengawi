@@ -19,7 +19,7 @@ export function isValidStudentIdFormat(id: string): boolean {
   return VALID_ID_REGEX.test(id.trim());
 }
 
-export function normalizeArabicLoose(text: string): string {
+function normalizeArabicLoose(text: string): string {
   return text
     .trim()
     .replace(/[\u064B-\u065F\u0670]/g, '') // strip tashkeel / shadda / dagger alif

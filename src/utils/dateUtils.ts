@@ -10,22 +10,7 @@ export interface WeekDayInfo {
   hijriFullDate: string; // e.g. "30 ربيع الآخر 1448 هـ"
 }
 
-export const HIJRI_MONTHS = [
-  'محرم',
-  'صفر',
-  'ربيع الأول',
-  'ربيع الآخر',
-  'جمادى الأولى',
-  'جمادى الآخرة',
-  'رجب',
-  'شعبان',
-  'رمضان',
-  'شوال',
-  'ذو القعدة',
-  'ذو الحجة',
-];
-
-export const ARABIC_WEEKDAYS = [
+const ARABIC_WEEKDAYS = [
   'الأحد',
   'الإثنين',
   'الثلاثاء',
@@ -36,13 +21,6 @@ export const ARABIC_WEEKDAYS = [
 ] as const;
 
 export type ArabicDayName = (typeof ARABIC_WEEKDAYS)[number];
-
-export const CIRCLE_DAYS: ArabicDayName[] = [
-  'الأحد',
-  'الإثنين',
-  'الثلاثاء',
-  'الأربعاء',
-];
 
 /**
  * Checks if a date falls strictly on a circle day (Sunday through Wednesday).
@@ -81,7 +59,7 @@ export function isBeforeRecordingStart(dateStr: string): boolean {
   return dateStr.split('T')[0] < RECORDING_START_DATE;
 }
 
-export function isFutureDate(
+function isFutureDate(
   dateStr: string,
   todayStr: string = formatISODate(new Date())
 ): boolean {
@@ -191,28 +169,6 @@ export function formatHijriDate(date: Date): string {
   return getHijriParts(date).full;
 }
 
-// Format ISO or date string to full Hijri date
-export function formatHijriDateString(dateStr?: string): string {
-  if (!dateStr) return '';
-  try {
-    const d = dateStr.includes('T') ? new Date(dateStr) : parseISODate(dateStr);
-    return getHijriParts(d).full;
-  } catch {
-    return dateStr;
-  }
-}
-
-// Format date to short Hijri string (e.g. "30 ربيع الآخر")
-export function formatHijriShortDate(dateStr?: string): string {
-  if (!dateStr) return '';
-  try {
-    const d = dateStr.includes('T') ? new Date(dateStr) : parseISODate(dateStr);
-    return getHijriParts(d).formatted;
-  } catch {
-    return dateStr;
-  }
-}
-
 // Format date and time to Hijri
 export function formatHijriDateTime(dateInput: Date | string): string {
   try {
@@ -223,17 +179,6 @@ export function formatHijriDateTime(dateInput: Date | string): string {
   } catch {
     return String(dateInput);
   }
-}
-
-// Dual or Gregorian backwards compatibility: always returns purely Hijri date
-export function formatDualDate(date: Date): string {
-  return getHijriParts(date).full;
-}
-
-// Formatted Hijri month and year (e.g. "ربيع الآخر 1448 هـ")
-export function getArabicMonthYear(date: Date): string {
-  const hijri = getHijriParts(date);
-  return `${hijri.month} ${hijri.year} هـ`;
 }
 
 // Format Date to YYYY-MM-DD for internal keys
@@ -298,13 +243,6 @@ export function shiftWeek(currentWeekStart: Date, weekOffset: number): Date {
   return d;
 }
 
-// Shift month by offset (~4 weeks in Islamic calendar)
-export function shiftMonth(currentDate: Date, monthOffset: number): Date {
-  const d = new Date(currentDate);
-  d.setDate(d.getDate() + monthOffset * 29);
-  return getSundayOfWeek(d);
-}
-
 // Format week range text purely in Hijri (e.g. "27 - 30 ربيع الآخر 1448 هـ")
 export function getWeekRangeText(weekDays: WeekDayInfo[]): string {
   if (!weekDays || weekDays.length === 0) return '';
@@ -318,12 +256,6 @@ export function getWeekRangeText(weekDays: WeekDayInfo[]): string {
   }
   return `${hFirst.day} ${hFirst.month} – ${hLast.day} ${hLast.month} ${hLast.year} هـ`;
 }
-
-// Check if a day is today
-export function isTodayDate(dateStr: string): boolean {
-  return dateStr === formatISODate(new Date());
-}
-
 
 // Format Gregorian date in Arabic (e.g. '18 أكتوبر 2026')
 export function formatGregorianArabicDate(dateInput: Date | string): string {

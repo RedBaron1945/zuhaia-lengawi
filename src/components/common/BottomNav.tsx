@@ -16,7 +16,7 @@ export const BottomNav: React.FC<BottomNavProps> = ({ role, activeTab, onTabChan
       case 'student':
         return [
           { id: 'home', label: 'الرئيسية', icon: Home },
-          { id: 'rewards', label: 'المكافآت', icon: Gift },
+          { id: 'rewards', label: 'المتجر', icon: Gift },
           { id: 'history', label: 'سجلي', icon: Clock },
           { id: 'achievements', label: 'إنجازاتي', icon: Award },
         ];
@@ -37,7 +37,7 @@ export const BottomNav: React.FC<BottomNavProps> = ({ role, activeTab, onTabChan
       case 'admin':
         return [
           { id: 'students', label: 'الطلاب', icon: Users },
-          { id: 'rewards_mgmt', label: 'المكافآت', icon: Gift },
+          { id: 'rewards_mgmt', label: 'المتجر', icon: Gift },
           { id: 'tickets', label: 'الدعم', icon: LifeBuoy },
           { id: 'settings', label: 'القواعد', icon: Settings },
           { id: 'audit', label: 'السجل', icon: Clock },

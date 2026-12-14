@@ -6,7 +6,7 @@ export const hasMissingStudentData = (student: Student): boolean => {
   return !student.profileCompleted || !hasGuardianPhone || !hasNationalId;
 };
 
-export const getMissingStudentDataLabels = (student: Student): string[] => {
+const getMissingStudentDataLabels = (student: Student): string[] => {
   const missing: string[] = [];
   const hasGuardianPhone = Boolean((student.guardianPhone || student.parentPhone || '').trim());
   const hasNationalId = Boolean((student.nationalId || '').trim());

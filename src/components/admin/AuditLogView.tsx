@@ -133,7 +133,7 @@ export const AuditLogView: React.FC<AuditLogViewProps> = ({ currentUser }) => {
           <option value="all">كل الأنشطة</option>
           <option value="point">النقاط والمعاملات</option>
           <option value="student">الطلاب</option>
-          <option value="reward">المكافآت</option>
+          <option value="reward">المتجر</option>
           <option value="redemption">الاستردادات</option>
           <option value="settings">الإعدادات</option>
         </select>

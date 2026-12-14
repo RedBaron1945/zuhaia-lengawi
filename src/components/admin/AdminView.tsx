@@ -122,7 +122,7 @@ export const AdminView: React.FC<AdminViewProps> = ({ currentUser }) => {
           }`}
         >
           <Gift className="w-4 h-4" />
-          <span>إدارة المكافآت</span>
+          <span>إدارة المتجر</span>
         </button>
         <button
           onClick={() => setActiveTab('tickets')}

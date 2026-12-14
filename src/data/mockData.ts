@@ -15,7 +15,7 @@ import {
 export const SUPERVISOR_UID = 'Z3GsAoWaFqYu6uLl1bVRNoCD5mE2';
 export const TECH_SUPPORT_UID = 'rT1eeIfKODWHcFjgIPokVbCEPbB2';
 export const UNASSIGNED_CIRCLE_ID = 'unassigned';
-export const TEST_STUDENT_ID = 'rJeGonuG4IW2tPIOREi8E6dR6mq1';
+const TEST_STUDENT_ID = 'rJeGonuG4IW2tPIOREi8E6dR6mq1';
 
 // 9 Official Quran Circles with their permanent IDs
 export const INITIAL_CIRCLES: Circle[] = [

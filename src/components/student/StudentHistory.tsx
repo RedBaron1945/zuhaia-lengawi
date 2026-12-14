@@ -81,7 +81,7 @@ export const StudentHistory: React.FC<StudentHistoryProps> = ({ studentId }) => 
           }`}
         >
           <Gift className="w-4 h-4 text-amber-600" />
-          <span>سجل المكافآت ({redemptionRequests.length})</span>
+          <span>سجل المتجر ({redemptionRequests.length})</span>
         </button>
       </div>
 
@@ -394,7 +394,7 @@ export const StudentHistory: React.FC<StudentHistoryProps> = ({ studentId }) => 
         <div className="space-y-3">
           {redemptionRequests.length === 0 ? (
             <div className="p-8 text-center bg-white rounded-2xl border border-slate-200 text-slate-500">
-              لم تقم بطلب أي مكافأة بعد. استكشف قسم المكافآت واستبدل نقاطك! 🎁
+              لم تقم بطلب أي مكافأة بعد. استكشف المتجر واستبدل نقاطك! 🎁
             </div>
           ) : (
             redemptionRequests.map((req) => (

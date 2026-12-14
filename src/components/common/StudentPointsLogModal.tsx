@@ -77,6 +77,7 @@ export const StudentPointsLogModal: React.FC<StudentPointsLogModalProps> = ({
     if (!student) return;
     setSortOrder('newest');
     setExpandedDays({});
+    void repository.refreshStudentLedger(student.id);
   }, [student?.id]);
 
   useEffect(() => {

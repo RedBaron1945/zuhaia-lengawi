@@ -23,7 +23,7 @@ const TRACKER_STEPS: TrackerStep[] = [
   { key: 'nominated', label: 'تم ترشيحه للجمعية' },
 ];
 
-export function formatArabicNominationTime(rawTime?: string): string {
+function formatArabicNominationTime(rawTime?: string): string {
   if (!rawTime) return '';
   const trimmed = rawTime.trim();
   const match = trimmed.match(/^(\d{1,2}):(\d{2})$/);
@@ -37,7 +37,7 @@ export function formatArabicNominationTime(rawTime?: string): string {
   return `${hours}:${minutes} ${period}`;
 }
 
-export function formatNominationDateDisplay(rawDate?: string): string {
+function formatNominationDateDisplay(rawDate?: string): string {
   if (!rawDate) return '';
   const trimmed = rawDate.trim();
   if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {

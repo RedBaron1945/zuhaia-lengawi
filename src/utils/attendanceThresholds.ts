@@ -12,7 +12,7 @@ import { formatISODate, RECORDING_START_DATE } from './dateUtils';
  * - تدخل: < 70%
  * - جديد: < minSessionsForClassification counted sessions (excluded from tiers & tier counters)
  */
-export const ATTENDANCE_THRESHOLDS = {
+const ATTENDANCE_THRESHOLDS = {
   REGULAR_MIN: 85,
   FOLLOW_UP_MIN: 70,
   CONSECUTIVE_ABSENCES_ALERT: 2,
@@ -154,10 +154,7 @@ export function getAttendanceTierSummaryText(
   return `منتظم ≥ ${ATTENDANCE_THRESHOLDS.REGULAR_MIN}% · متابعة ${ATTENDANCE_THRESHOLDS.FOLLOW_UP_MIN}–${ATTENDANCE_THRESHOLDS.REGULAR_MIN - 1}% · تدخل < ${ATTENDANCE_THRESHOLDS.FOLLOW_UP_MIN}% · جديد (< ${settings.minSessionsForClassification} جلسات)`;
 }
 
-export const ATTENDANCE_TIER_SUMMARY_TEXT =
-  'منتظم ≥ 85% · متابعة 70–84% · تدخل < 70% · جديد (< 4 جلسات)';
-
-export function getAttendanceStatusTier(
+function getAttendanceStatusTier(
   attendanceRate: number,
   countedSessions: number,
   minSessions: number = getAttendanceSettings().minSessionsForClassification
@@ -223,24 +220,6 @@ export function getAttendanceStatusMetaByTier(
         dotClass: 'bg-slate-400',
       };
   }
-}
-
-/**
- * Backwards-compatible wrapper accepting either countedSessions (number) or boolean hasRecords.
- */
-export function getAttendanceStatusMeta(
-  attendanceRate: number,
-  countedSessionsOrHasRecords: number | boolean,
-  minSessions: number = getAttendanceSettings().minSessionsForClassification
-): AttendanceStatusMeta {
-  const counted =
-    typeof countedSessionsOrHasRecords === 'boolean'
-      ? countedSessionsOrHasRecords
-        ? minSessions
-        : 0
-      : countedSessionsOrHasRecords;
-  const tier = getAttendanceStatusTier(attendanceRate, counted, minSessions);
-  return getAttendanceStatusMetaByTier(tier, minSessions);
 }
 
 export interface UnifiedStudentAttendance {
@@ -559,14 +538,6 @@ export function computeAttendanceStatsInRange(
   return computeUnifiedStudentAttendance(studentId, idx, { settings });
 }
 
-export function isStudentNeedsFollowUpCombined(
-  metrics: Pick<UnifiedStudentAttendance, 'tier'>
-): boolean {
-  return (
-    metrics.tier === 'follow_up' || metrics.tier === 'needs_intervention'
-  );
-}
-
 interface ArabicNounForms {
   zero: string;
   one: string;
@@ -596,17 +567,6 @@ export function formatArabicStudents(count: number): string {
     few: 'طلاب',
     many: 'طالباً',
     hundred: 'طالب',
-  });
-}
-
-export function formatArabicPoints(count: number): string {
-  return formatArabicCountedNoun(count, {
-    zero: 'نقاط',
-    one: 'نقطة',
-    two: 'نقطتان',
-    few: 'نقاط',
-    many: 'نقطة',
-    hundred: 'نقطة',
   });
 }
 

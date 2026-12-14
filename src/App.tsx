@@ -32,8 +32,8 @@ function AppContent() {
 
   return (
     <div key={resetKey} className="min-h-screen bg-slate-50 flex flex-col font-sans text-slate-800 w-full max-w-full">
-      {/* Top Header (shown for student & admin; teacher & supervisor have unified single-line headers) */}
-      {currentUser.role !== 'teacher' && currentUser.role !== 'supervisor' && (
+      {/* Unified Top Header (shown for student, teacher & admin; supervisor includes inline desktop tabs inside the same header design) */}
+      {currentUser.role !== 'supervisor' && (
         <Header onResetData={handleResetData} />
       )}
 

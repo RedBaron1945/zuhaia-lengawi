@@ -1,7 +1,7 @@
 import { getStorage, ref, uploadBytes, getDownloadURL } from 'firebase/storage';
 import { app, auth } from '../lib/firebase';
 
-export const MAX_REWARD_IMAGE_URL_LENGTH = 60000;
+const MAX_REWARD_IMAGE_URL_LENGTH = 60000;
 const MAX_SOURCE_FILE_BYTES = 15 * 1024 * 1024; // 15 MB
 const STORAGE_UPLOAD_TIMEOUT_MS = 6000;
 

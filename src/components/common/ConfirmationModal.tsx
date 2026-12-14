@@ -59,8 +59,8 @@ export const ConfirmationModal: React.FC<ConfirmationModalProps> = ({
                 imageUrl={imageUrl}
                 emoji={iconEmoji}
                 alt={title}
-                className="w-20 h-20 rounded-2xl shadow-sm"
-                emojiClassName="text-3xl"
+                className="w-36 h-36 sm:w-40 sm:h-40 rounded-2xl shadow-sm"
+                emojiClassName="text-5xl"
               />
             </div>
           ) : (

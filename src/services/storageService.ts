@@ -84,10 +84,12 @@ const STORAGE_KEYS = {
   DELETED_STUDENTS: 'tartil_deleted_students_v1',
 };
 
-const CIRCLES_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
-const TEACHERS_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
-const REWARDS_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
-const AUDIT_LOGS_CACHE_TTL_MS = 2 * 60 * 1000; // 2 minutes
+const CIRCLES_CACHE_TTL_MS = 60 * 60 * 1000; // 60 minutes
+const TEACHERS_CACHE_TTL_MS = 60 * 60 * 1000; // 60 minutes
+const REWARDS_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
+const AUDIT_LOGS_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
+const SUPPORT_INBOX_CACHE_TTL_MS = 15 * 60 * 1000; // 15 minutes
+const STUDENT_LEDGER_CACHE_TTL_MS = 2 * 60 * 1000; // 2 minutes
 
 // Auto-purge any legacy mock data from browser localStorage once
 try {
@@ -112,7 +114,7 @@ try {
 }
 
 // Sync status types and reactive listener for connection health
-export type FirestoreSyncStatus = 'connected' | 'syncing' | 'offline' | 'error';
+type FirestoreSyncStatus = 'connected' | 'syncing' | 'offline' | 'error';
 
 export interface SyncStatusInfo {
   status: FirestoreSyncStatus;
@@ -125,6 +127,14 @@ export interface SyncStatusInfo {
 
 type SyncStatusListener = (info: SyncStatusInfo) => void;
 const syncStatusListeners: Set<SyncStatusListener> = new Set();
+
+interface FirestoreWriteResult {
+  ok: boolean;
+  errorCode?: string;
+  errorMessage?: string;
+}
+
+let writeErrorActive = false;
 
 let currentSyncStatus: SyncStatusInfo = {
   status: typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'connected',
@@ -153,7 +163,12 @@ export const subscribeToSyncStatus = (callback: SyncStatusListener) => {
   };
 };
 
-export const updateSyncState = (partial: Partial<SyncStatusInfo>) => {
+const updateSyncState = (partial: Partial<SyncStatusInfo>) => {
+  if (partial.status === 'error') {
+    writeErrorActive = true;
+  } else if (partial.status === 'connected' || partial.status === 'offline') {
+    writeErrorActive = false;
+  }
   currentSyncStatus = { ...currentSyncStatus, ...partial };
   // Defer notification with setTimeout(..., 0) so no component receives a setState while another component is rendering
   setTimeout(() => {
@@ -170,7 +185,8 @@ export const updateSyncState = (partial: Partial<SyncStatusInfo>) => {
 // Monitor online / offline network state
 if (typeof window !== 'undefined') {
   window.addEventListener('online', () => {
-    updateSyncState({ isOnline: true, status: 'syncing' });
+    writeErrorActive = false;
+    updateSyncState({ isOnline: true, status: 'connected', errorMessage: undefined });
   });
   window.addEventListener('offline', () => {
     updateSyncState({ isOnline: false, status: 'offline' });
@@ -491,39 +507,68 @@ async function cascadeDeleteStudentInFirestore(studentId: string): Promise<void>
 }
 
 // Asynchronous Firestore Sync Helpers
-async function syncToFirestore<T extends { id: string }>(collectionName: string, item: T) {
+async function syncToFirestore<T extends { id: string }>(
+  collectionName: string,
+  item: T
+): Promise<FirestoreWriteResult> {
+  if (!item?.id) return { ok: true };
+
+  if (!auth.currentUser || auth.currentUser.isAnonymous) {
+    const isOffline = typeof navigator !== 'undefined' && !navigator.onLine;
+    const msg = isOffline
+      ? 'لا يوجد اتصال بالإنترنت'
+      : 'جلسة المصادقة غير نشطة — يرجى إعادة تسجيل الدخول لحفظ البيانات';
+    updateSyncState({
+      status: isOffline ? 'offline' : 'error',
+      errorMessage: msg,
+    });
+    return { ok: false, errorCode: isOffline ? 'unavailable' : 'unauthenticated', errorMessage: msg };
+  }
+
+  let incrementedPending = false;
   try {
-    if (!item?.id) return;
     const docKey = `${collectionName}_${item.id}`;
     deletedDocIds.delete(item.id);
     const sanitized = sanitizeForFirestore(item);
     const serialized = JSON.stringify(sanitized);
     if (syncedHashes.get(docKey) === serialized) {
       // Data hasn't changed; avoid duplicate write & read triggers
-      return;
+      return { ok: true };
     }
 
     updateSyncState({
       status: 'syncing',
       pendingWritesCount: currentSyncStatus.pendingWritesCount + 1,
     });
+    incrementedPending = true;
 
     await setDoc(doc(db, collectionName, item.id), sanitized);
     syncedHashes.set(docKey, serialized);
 
+    const nextPending = Math.max(0, currentSyncStatus.pendingWritesCount - 1);
     updateSyncState({
-      status: 'connected',
+      status: nextPending > 0 ? 'syncing' : 'connected',
       lastUpdated: new Date(),
-      pendingWritesCount: Math.max(0, currentSyncStatus.pendingWritesCount - 1),
+      pendingWritesCount: nextPending,
       errorMessage: undefined,
     });
+    return { ok: true };
   } catch (err: any) {
     console.warn(`Firestore sync notice on '${collectionName}':`, err?.message || err);
+    const isOffline = typeof navigator !== 'undefined' && !navigator.onLine;
+    const nextPending = incrementedPending
+      ? Math.max(0, currentSyncStatus.pendingWritesCount - 1)
+      : currentSyncStatus.pendingWritesCount;
     updateSyncState({
-      status: typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'error',
-      errorMessage: err?.message || 'خطأ في الاتصال بفاير ستور',
-      pendingWritesCount: Math.max(0, currentSyncStatus.pendingWritesCount - 1),
+      status: isOffline ? 'offline' : 'error',
+      errorMessage: err?.message || 'تعذرت المزامنة مع الخادم',
+      pendingWritesCount: nextPending,
     });
+    return {
+      ok: false,
+      errorCode: err?.code,
+      errorMessage: err?.message || 'تعذرت المزامنة مع الخادم',
+    };
   }
 }
 
@@ -575,9 +620,23 @@ function handleFirestoreError(error: unknown, operationType: OperationType, path
   throw new Error(JSON.stringify(errInfo));
 }
 
-async function deleteFromFirestore(collectionName: string, id: string) {
+async function deleteFromFirestore(collectionName: string, id: string): Promise<FirestoreWriteResult> {
+  if (!id) return { ok: true };
+
+  if (!auth.currentUser || auth.currentUser.isAnonymous) {
+    const isOffline = typeof navigator !== 'undefined' && !navigator.onLine;
+    const msg = isOffline
+      ? 'لا يوجد اتصال بالإنترنت'
+      : 'جلسة المصادقة غير نشطة — يرجى إعادة تسجيل الدخول لحفظ البيانات';
+    updateSyncState({
+      status: isOffline ? 'offline' : 'error',
+      errorMessage: msg,
+    });
+    return { ok: false, errorCode: isOffline ? 'unavailable' : 'unauthenticated', errorMessage: msg };
+  }
+
+  let incrementedPending = false;
   try {
-    if (!id) return;
     deletedDocIds.add(id);
     syncedHashes.delete(`${collectionName}_${id}`);
 
@@ -585,28 +644,52 @@ async function deleteFromFirestore(collectionName: string, id: string) {
       status: 'syncing',
       pendingWritesCount: currentSyncStatus.pendingWritesCount + 1,
     });
+    incrementedPending = true;
 
     await deleteDoc(doc(db, collectionName, id));
 
+    const nextPending = Math.max(0, currentSyncStatus.pendingWritesCount - 1);
     updateSyncState({
-      status: 'connected',
+      status: nextPending > 0 ? 'syncing' : 'connected',
       lastUpdated: new Date(),
-      pendingWritesCount: Math.max(0, currentSyncStatus.pendingWritesCount - 1),
+      pendingWritesCount: nextPending,
       errorMessage: undefined,
     });
+    return { ok: true };
   } catch (err: any) {
+    const nextPending = incrementedPending
+      ? Math.max(0, currentSyncStatus.pendingWritesCount - 1)
+      : currentSyncStatus.pendingWritesCount;
+
+    if (err?.code === 'not-found') {
+      updateSyncState({
+        status: nextPending > 0 ? 'syncing' : 'connected',
+        lastUpdated: new Date(),
+        pendingWritesCount: nextPending,
+        errorMessage: undefined,
+      });
+      return { ok: true };
+    }
+
     console.warn(`Firestore delete notice on '${collectionName}':`, err?.message || err);
+    const isOffline = typeof navigator !== 'undefined' && !navigator.onLine;
     updateSyncState({
-      status: typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'error',
+      status: isOffline ? 'offline' : 'error',
       errorMessage: err?.message,
-      pendingWritesCount: Math.max(0, currentSyncStatus.pendingWritesCount - 1),
+      pendingWritesCount: nextPending,
     });
+    return {
+      ok: false,
+      errorCode: err?.code,
+      errorMessage: err?.message || 'تعذر حذف السجل من الخادم',
+    };
   }
 }
 
 export const triggerManualSync = async (): Promise<void> => {
   try {
-    updateSyncState({ status: 'syncing' });
+    writeErrorActive = false;
+    updateSyncState({ status: 'syncing', errorMessage: undefined });
     await getDoc(doc(db, 'rules', 'default_rules'));
     await repository.refreshStaticCaches(true);
     updateSyncState({
@@ -679,7 +762,6 @@ export interface IRepository {
   getAttendanceHistory(circleId?: string, date?: string): AttendanceRecord[];
   getStudentAttendanceStats(studentId: string, period?: 'week' | 'month' | 'all'): StudentAttendanceStats;
 
-
   // Evaluations
   recordEvaluation(
     params: {
@@ -710,12 +792,23 @@ export interface IRepository {
     notes?: string;
     teacherName: string;
     teacherId?: string;
-  }): { success: boolean; message: string; record: EvaluationRecord; deltaPoints: number };
+  }): {
+    success: boolean;
+    message: string;
+    record: EvaluationRecord;
+    deltaPoints: number;
+    syncPromise?: Promise<FirestoreWriteResult>;
+  };
   deleteDailyEvaluation(params: {
     studentId: string;
     date: string;
     teacherName?: string;
-  }): { success: boolean; message: string; deletedRecord?: EvaluationRecord };
+  }): {
+    success: boolean;
+    message: string;
+    deletedRecord?: EvaluationRecord;
+    syncPromise?: Promise<FirestoreWriteResult>;
+  };
   getEvaluationForStudentAndDate(studentId: string, date: string): EvaluationRecord | undefined;
   getEvaluationsForCircleAndDate(circleId: string | string[], date: string): EvaluationRecord[];
   getEvaluationsForCircleAndWeek(circleId: string | string[], weekDates: string[]): EvaluationRecord[];
@@ -836,6 +929,8 @@ export interface IRepository {
   // Session & Cache Control
   setSessionUser(user: User | null): void;
   refreshStaticCaches(force?: boolean): Promise<void>;
+  refreshSupportInbox(force?: boolean, ttlMs?: number): Promise<void>;
+  refreshStudentLedger(studentId: string, force?: boolean): Promise<void>;
   lookupUserByEmail(email: string): Promise<User | null>;
 
   // Reset
@@ -854,9 +949,8 @@ class FirestoreConnectedRepository implements IRepository {
   private scopedCircleIds: Set<string> = new Set();
   private staticInFlight = new Map<string, Promise<void>>();
   private staticWriteSeq = new Map<string, number>();
+  private studentLedgerFetchedAt = new Map<string, number>();
   private purgedPreStartDocKeys = new Set<string>();
-  private preStartPurgeRunning = false;
-  private preStartPurgeDoneForSession: string | null = null;
 
   constructor() {
     // 0 Firestore reads at module boot / LoginView — listeners and cached static fetches start only in setSessionUser()
@@ -985,8 +1079,15 @@ class FirestoreConnectedRepository implements IRepository {
     }
   }
 
-  private async syncDeletedStudentsFromFirestore(_force = false): Promise<void> {
+  private async syncDeletedStudentsFromFirestore(force = false): Promise<void> {
     try {
+      const meta = this.getStaticCacheMeta();
+      const lastFetchedAt = meta.deleted_students || 0;
+      const hasRealtimeListener = this.unsubscribers.length > 0;
+      if (!force && (hasRealtimeListener || Date.now() - lastFetchedAt < CIRCLES_CACHE_TTL_MS)) {
+        return;
+      }
+
       const snap = await getDoc(doc(db, 'rules', 'deleted_students'));
       const merged = getPersistedDeletedStudentIds();
       if (snap.exists()) {
@@ -1036,814 +1137,6 @@ class FirestoreConnectedRepository implements IRepository {
     }
   }
 
-  private async ensureLinkedSaeedStudentsInFirestore(): Promise<void> {
-    try {
-      const user = this.activeUser;
-      if (!user) return;
-
-      const meta = this.getStaticCacheMeta();
-      if (meta.linked_saeed_students_v1) return;
-
-      const LINKED_SAEED_STUDENT_IDS = [
-        'WE8LIn7oK1VtUVeoUyiWMegiDXw2',
-        'xU3gSqrjwSVxTdYag9KUHOPVmIg2',
-      ];
-      const activeStudentId = user.studentId || user.id;
-      const isRelevantUser =
-        user.role === 'admin' ||
-        user.role === 'supervisor' ||
-        (user.role === 'teacher' && normalizeCircleId(user.circleId || '') === 'circle_saeed') ||
-        (user.role === 'student' && LINKED_SAEED_STUDENT_IDS.includes(activeStudentId));
-
-      if (!isRelevantUser) return;
-
-      const deletedIds = getPersistedDeletedStudentIds();
-      const targetIds =
-        user.role === 'student' ? [activeStudentId] : LINKED_SAEED_STUDENT_IDS;
-
-      await Promise.all(
-        targetIds.map(async (sid) => {
-          if (deletedIds.has(sid)) return;
-          const seed = INITIAL_STUDENTS.find((s) => s.id === sid);
-          if (!seed) return;
-
-          const studentRef = doc(db, 'students', sid);
-          const snap = await getDoc(studentRef);
-          if (!snap.exists()) {
-            await setDoc(studentRef, sanitizeForFirestore(seed));
-          } else {
-            const data = snap.data() as Partial<Student> | undefined;
-            if (normalizeCircleId(data?.circleId) !== 'circle_saeed' || !data?.name) {
-              await setDoc(
-                studentRef,
-                {
-                  circleId: 'circle_saeed',
-                  ...(data?.name ? {} : { name: seed.name }),
-                },
-                { merge: true }
-              );
-            }
-          }
-
-          await setDoc(
-            doc(db, 'users', sid),
-            {
-              id: sid,
-              uid: sid,
-              name: seed.name,
-              role: 'student',
-              studentId: sid,
-              circleId: 'circle_saeed',
-              createdAt: '2026-10-28T00:00:00Z',
-            },
-            { merge: true }
-          );
-        })
-      );
-
-      const nextMeta = this.getStaticCacheMeta();
-      nextMeta.linked_saeed_students_v1 = Date.now();
-      saveItem(STORAGE_KEYS.STATIC_CACHE_META, nextMeta);
-      this.recalculateCircleStudentCounts();
-      debouncedNotifySubscribers();
-    } catch (err: any) {
-      console.warn('Linked Saeed students sync notice:', err?.message || err);
-    }
-  }
-
-  private async ensureLinkedOmarAliStudentsInFirestore(): Promise<void> {
-    try {
-      const user = this.activeUser;
-      if (!user) return;
-
-      const meta = this.getStaticCacheMeta();
-      if (meta.linked_omar_ali_new_students_v1) return;
-
-      const LINKED_TARGETS: Array<{ id: string; circleId: string }> = [
-        { id: 'jIGLQ97INSNolwCkfDtSYFaGeyf2', circleId: 'circle_omar' },
-        { id: 'kf8UnfcctYdRXZoLw4I4HvrRob62', circleId: 'circle_ali' },
-      ];
-      const activeStudentId = user.studentId || user.id;
-      const teacherCircleIds = user.role === 'teacher' ? this.getTeacherCircleIds(user) : [];
-
-      const relevantTargets =
-        user.role === 'admin' || user.role === 'supervisor'
-          ? LINKED_TARGETS
-          : user.role === 'teacher'
-          ? LINKED_TARGETS.filter((t) => teacherCircleIds.includes(t.circleId))
-          : user.role === 'student'
-          ? LINKED_TARGETS.filter((t) => t.id === activeStudentId)
-          : [];
-
-      if (relevantTargets.length === 0) return;
-
-      const deletedIds = getPersistedDeletedStudentIds();
-      const canWriteStudentDoc =
-        user.role === 'admin' || user.role === 'supervisor' || user.role === 'teacher';
-      const canWriteUserDoc =
-        user.role === 'admin' || user.role === 'supervisor' || user.role === 'student';
-
-      await Promise.all(
-        relevantTargets.map(async ({ id: sid, circleId }) => {
-          if (deletedIds.has(sid)) return;
-          const seed = INITIAL_STUDENTS.find((s) => s.id === sid);
-          if (!seed) return;
-
-          if (canWriteStudentDoc) {
-            const studentRef = doc(db, 'students', sid);
-            const snap = await getDoc(studentRef);
-            if (!snap.exists()) {
-              await setDoc(studentRef, sanitizeForFirestore(seed));
-            } else {
-              const data = snap.data() as Partial<Student> | undefined;
-              if (normalizeCircleId(data?.circleId) !== circleId || !data?.name) {
-                await setDoc(
-                  studentRef,
-                  {
-                    circleId,
-                    ...(data?.name ? {} : { name: seed.name }),
-                  },
-                  { merge: true }
-                );
-              }
-            }
-          }
-
-          if (canWriteUserDoc) {
-            await setDoc(
-              doc(db, 'users', sid),
-              {
-                id: sid,
-                uid: sid,
-                name: seed.name,
-                role: 'student',
-                studentId: sid,
-                circleId,
-                createdAt: '2026-10-28T00:00:00Z',
-              },
-              { merge: true }
-            );
-          }
-        })
-      );
-
-      const nextMeta = this.getStaticCacheMeta();
-      nextMeta.linked_omar_ali_new_students_v1 = Date.now();
-      saveItem(STORAGE_KEYS.STATIC_CACHE_META, nextMeta);
-      this.recalculateCircleStudentCounts();
-      debouncedNotifySubscribers();
-    } catch (err: any) {
-      console.warn('Linked Omar/Ali new students sync notice:', err?.message || err);
-    }
-  }
-
-  private async ensureLinkedAbbasStudentsInFirestore(): Promise<void> {
-    try {
-      const user = this.activeUser;
-      if (!user) return;
-
-      const meta = this.getStaticCacheMeta();
-      if (meta.linked_abbas_new_students_v1) return;
-
-      const LINKED_TARGETS: Array<{ id: string; circleId: string }> = [
-        { id: 'AeighjzxKfO0Xmikbyx1ldn12rF2', circleId: 'circle_abbas' },
-        { id: 'uROWzrTH6fTSaA8M5VmMOUAhEFE3', circleId: 'circle_abbas' },
-      ];
-      const activeStudentId = user.studentId || user.id;
-      const teacherCircleIds = user.role === 'teacher' ? this.getTeacherCircleIds(user) : [];
-
-      const relevantTargets =
-        user.role === 'admin' || user.role === 'supervisor'
-          ? LINKED_TARGETS
-          : user.role === 'teacher'
-          ? LINKED_TARGETS.filter((t) => teacherCircleIds.includes(t.circleId))
-          : user.role === 'student'
-          ? LINKED_TARGETS.filter((t) => t.id === activeStudentId)
-          : [];
-
-      if (relevantTargets.length === 0) return;
-
-      const deletedIds = getPersistedDeletedStudentIds();
-      const canWriteStudentDoc =
-        user.role === 'admin' || user.role === 'supervisor' || user.role === 'teacher';
-      const canWriteUserDoc =
-        user.role === 'admin' || user.role === 'supervisor' || user.role === 'student';
-
-      await Promise.all(
-        relevantTargets.map(async ({ id: sid, circleId }) => {
-          if (deletedIds.has(sid)) return;
-          const seed = INITIAL_STUDENTS.find((s) => s.id === sid);
-          if (!seed) return;
-
-          if (canWriteStudentDoc) {
-            const studentRef = doc(db, 'students', sid);
-            const snap = await getDoc(studentRef);
-            if (!snap.exists()) {
-              await setDoc(studentRef, sanitizeForFirestore(seed));
-            } else {
-              const data = snap.data() as Partial<Student> | undefined;
-              if (normalizeCircleId(data?.circleId) !== circleId || !data?.name) {
-                await setDoc(
-                  studentRef,
-                  {
-                    circleId,
-                    ...(data?.name ? {} : { name: seed.name }),
-                  },
-                  { merge: true }
-                );
-              }
-            }
-          }
-
-          if (canWriteUserDoc) {
-            await setDoc(
-              doc(db, 'users', sid),
-              {
-                id: sid,
-                uid: sid,
-                name: seed.name,
-                role: 'student',
-                studentId: sid,
-                circleId,
-                createdAt: '2026-10-28T00:00:00Z',
-              },
-              { merge: true }
-            );
-          }
-        })
-      );
-
-      const nextMeta = this.getStaticCacheMeta();
-      nextMeta.linked_abbas_new_students_v1 = Date.now();
-      saveItem(STORAGE_KEYS.STATIC_CACHE_META, nextMeta);
-      this.recalculateCircleStudentCounts();
-      debouncedNotifySubscribers();
-    } catch (err: any) {
-      console.warn('Linked Abbas new students sync notice:', err?.message || err);
-    }
-  }
-
-  private async ensureLinkedAliNewStudentInFirestore(): Promise<void> {
-    try {
-      const user = this.activeUser;
-      if (!user) return;
-
-      const meta = this.getStaticCacheMeta();
-      if (meta.linked_ali_new_student_v2) return;
-
-      const LINKED_TARGETS: Array<{ id: string; circleId: string }> = [
-        { id: 'PQhWBDq8QSa8rAl2gf7NORBXBFL2', circleId: 'circle_ali' },
-      ];
-      const activeStudentId = user.studentId || user.id;
-      const teacherCircleIds = user.role === 'teacher' ? this.getTeacherCircleIds(user) : [];
-
-      const relevantTargets =
-        user.role === 'admin' || user.role === 'supervisor'
-          ? LINKED_TARGETS
-          : user.role === 'teacher'
-          ? LINKED_TARGETS.filter((t) => teacherCircleIds.includes(t.circleId))
-          : user.role === 'student'
-          ? LINKED_TARGETS.filter((t) => t.id === activeStudentId)
-          : [];
-
-      if (relevantTargets.length === 0) return;
-
-      const deletedIds = getPersistedDeletedStudentIds();
-      const canWriteStudentDoc =
-        user.role === 'admin' || user.role === 'supervisor' || user.role === 'teacher';
-      const canWriteUserDoc =
-        user.role === 'admin' || user.role === 'supervisor' || user.role === 'student';
-
-      await Promise.all(
-        relevantTargets.map(async ({ id: sid, circleId }) => {
-          if (deletedIds.has(sid)) return;
-          const seed = INITIAL_STUDENTS.find((s) => s.id === sid);
-          if (!seed) return;
-
-          if (canWriteStudentDoc) {
-            const studentRef = doc(db, 'students', sid);
-            const snap = await getDoc(studentRef);
-            if (!snap.exists()) {
-              await setDoc(studentRef, sanitizeForFirestore(seed));
-            } else {
-              const data = snap.data() as Partial<Student> | undefined;
-              if (normalizeCircleId(data?.circleId) !== circleId || !data?.name) {
-                await setDoc(
-                  studentRef,
-                  {
-                    circleId,
-                    ...(data?.name ? {} : { name: seed.name }),
-                  },
-                  { merge: true }
-                );
-              }
-            }
-          }
-
-          if (canWriteUserDoc) {
-            await setDoc(
-              doc(db, 'users', sid),
-              {
-                id: sid,
-                uid: sid,
-                name: seed.name,
-                role: 'student',
-                studentId: sid,
-                circleId,
-                createdAt: '2026-10-28T00:00:00Z',
-              },
-              { merge: true }
-            );
-          }
-        })
-      );
-
-      const nextMeta = this.getStaticCacheMeta();
-      nextMeta.linked_ali_new_student_v2 = Date.now();
-      saveItem(STORAGE_KEYS.STATIC_CACHE_META, nextMeta);
-      this.recalculateCircleStudentCounts();
-      debouncedNotifySubscribers();
-    } catch (err: any) {
-      console.warn('Linked Ali new student sync notice:', err?.message || err);
-    }
-  }
-
-  private async ensureLinkedZubairNewStudentInFirestore(): Promise<void> {
-    try {
-      const user = this.activeUser;
-      if (!user) return;
-
-      const meta = this.getStaticCacheMeta();
-      if (meta.linked_zubair_new_student_v1) return;
-
-      const LINKED_TARGETS: Array<{ id: string; circleId: string }> = [
-        { id: 'aov19OEotRWlPsLXrQQh5yC97zC3', circleId: 'circle_zubair' },
-      ];
-      const activeStudentId = user.studentId || user.id;
-      const teacherCircleIds = user.role === 'teacher' ? this.getTeacherCircleIds(user) : [];
-
-      const relevantTargets =
-        user.role === 'admin' || user.role === 'supervisor'
-          ? LINKED_TARGETS
-          : user.role === 'teacher'
-          ? LINKED_TARGETS.filter((t) => teacherCircleIds.includes(t.circleId))
-          : user.role === 'student'
-          ? LINKED_TARGETS.filter((t) => t.id === activeStudentId)
-          : [];
-
-      if (relevantTargets.length === 0) return;
-
-      const deletedIds = getPersistedDeletedStudentIds();
-      const canWriteStudentDoc =
-        user.role === 'admin' || user.role === 'supervisor' || user.role === 'teacher';
-      const canWriteUserDoc =
-        user.role === 'admin' || user.role === 'supervisor' || user.role === 'student';
-
-      await Promise.all(
-        relevantTargets.map(async ({ id: sid, circleId }) => {
-          if (deletedIds.has(sid)) return;
-          const seed = INITIAL_STUDENTS.find((s) => s.id === sid);
-          if (!seed) return;
-
-          if (canWriteStudentDoc) {
-            const studentRef = doc(db, 'students', sid);
-            const snap = await getDoc(studentRef);
-            if (!snap.exists()) {
-              await setDoc(studentRef, sanitizeForFirestore(seed));
-            } else {
-              const data = snap.data() as Partial<Student> | undefined;
-              if (normalizeCircleId(data?.circleId) !== circleId || !data?.name) {
-                await setDoc(
-                  studentRef,
-                  {
-                    circleId,
-                    ...(data?.name ? {} : { name: seed.name }),
-                  },
-                  { merge: true }
-                );
-              }
-            }
-          }
-
-          if (canWriteUserDoc) {
-            await setDoc(
-              doc(db, 'users', sid),
-              {
-                id: sid,
-                uid: sid,
-                name: seed.name,
-                role: 'student',
-                studentId: sid,
-                circleId,
-                createdAt: '2026-10-28T00:00:00Z',
-              },
-              { merge: true }
-            );
-          }
-        })
-      );
-
-      const nextMeta = this.getStaticCacheMeta();
-      nextMeta.linked_zubair_new_student_v1 = Date.now();
-      saveItem(STORAGE_KEYS.STATIC_CACHE_META, nextMeta);
-      this.recalculateCircleStudentCounts();
-      debouncedNotifySubscribers();
-    } catch (err: any) {
-      console.warn('Linked Zubair new student sync notice:', err?.message || err);
-    }
-  }
-
-  private async migrateOthmanMasoodUidsV2InFirestore(user: User): Promise<void> {
-    const MIGRATIONS: Array<{ oldUid: string; newUid: string; circleId: string; name: string }> = [
-      {
-        oldUid: 'SO2UilUVtJhUo5ZbBPyPJIYHMkF3',
-        newUid: 'owCiOzJ51xftgLDWpSGyc33FC2i2',
-        circleId: 'circle_othman',
-        name: 'عبده عمران عبده فليفل',
-      },
-      {
-        oldUid: 'fDa16FJLcJTa4z7i2DjLS02Yus92',
-        newUid: 'P50MSgkSmNWoOAW9BIS5NP08gjd2',
-        circleId: 'circle_masood',
-        name: 'محمد اكرامي أحمد السمان',
-      },
-      {
-        oldUid: 'Yvedsm4IcMW4V3wsLch3EaO8W6d2',
-        newUid: '2nujTadCqzSxIxdeJtcuHvtuwzw1',
-        circleId: 'circle_masood',
-        name: 'أحمد اكرامي أحمد السمان',
-      },
-      {
-        oldUid: 'FIQ7BfvG2Yfdp9LIcRHrw199XWv1',
-        newUid: '9riNZZmnGBWANdDB4LAeTRwyA5g1',
-        circleId: 'circle_masood',
-        name: 'فيصل عسيري',
-      },
-    ];
-
-    try {
-      const meta = this.getStaticCacheMeta();
-      if (meta.migrated_othman_masood_uids_v2) return;
-
-      const activeStudentId = user.studentId || user.id;
-      const teacherCircleIds = user.role === 'teacher' ? this.getTeacherCircleIds(user) : [];
-      const isStaff = user.role === 'admin' || user.role === 'supervisor';
-
-      const relevantMigrations = isStaff
-        ? MIGRATIONS
-        : user.role === 'teacher'
-        ? MIGRATIONS.filter((m) => teacherCircleIds.includes(m.circleId))
-        : user.role === 'student'
-        ? MIGRATIONS.filter((m) => m.newUid === activeStudentId || m.oldUid === activeStudentId)
-        : [];
-
-      if (relevantMigrations.length === 0) return;
-
-      const migrationByOld = new Map(relevantMigrations.map((m) => [m.oldUid, m.newUid]));
-      const deletedIds = getPersistedDeletedStudentIds();
-      const canWriteStudentDoc = isStaff || user.role === 'teacher';
-      const canWriteUserDoc = isStaff || user.role === 'student';
-
-      await Promise.all(
-        relevantMigrations.map(async ({ oldUid, newUid, circleId }) => {
-          const seed = INITIAL_STUDENTS.find((s) => s.id === newUid);
-          if (!seed) return;
-
-          const oldStudentRef = doc(db, 'students', oldUid);
-          const newStudentRef = doc(db, 'students', newUid);
-          const [oldSnap, newSnap] = await Promise.all([
-            getDoc(oldStudentRef).catch(() => null),
-            getDoc(newStudentRef).catch(() => null),
-          ]);
-
-          if (!deletedIds.has(newUid)) {
-            if (canWriteStudentDoc && newSnap) {
-              if (!newSnap.exists()) {
-                const legacyData = oldSnap && oldSnap.exists() ? (oldSnap.data() as Partial<Student>) : {};
-                await setDoc(
-                  newStudentRef,
-                  sanitizeForFirestore({
-                    ...seed,
-                    ...legacyData,
-                    id: newUid,
-                    name: seed.name,
-                    circleId,
-                  })
-                );
-              } else {
-                const existingData = newSnap.data() as Partial<Student> | undefined;
-                if (normalizeCircleId(existingData?.circleId) !== circleId || !existingData?.name) {
-                  await setDoc(
-                    newStudentRef,
-                    {
-                      id: newUid,
-                      circleId,
-                      ...(existingData?.name ? {} : { name: seed.name }),
-                    },
-                    { merge: true }
-                  );
-                }
-              }
-            }
-
-            if (canWriteUserDoc) {
-              await setDoc(
-                doc(db, 'users', newUid),
-                {
-                  id: newUid,
-                  uid: newUid,
-                  name: seed.name,
-                  role: 'student',
-                  studentId: newUid,
-                  circleId,
-                  createdAt: '2026-10-28T00:00:00Z',
-                },
-                { merge: true }
-              );
-            }
-          }
-
-          if (isStaff) {
-            if (!deletedIds.has(newUid)) {
-              const childCollections = [
-                'evaluations',
-                'transactions',
-                'attendance',
-                'redemptions',
-                'exam_nominations',
-              ];
-              await Promise.all(
-                childCollections.map(async (colName) => {
-                  try {
-                    const snap = await getDocs(
-                      query(collection(db, colName), where('studentId', '==', oldUid))
-                    );
-                    if (!snap.empty) {
-                      await Promise.all(
-                        snap.docs.map((d) =>
-                          setDoc(doc(db, colName, d.id), { studentId: newUid }, { merge: true })
-                        )
-                      );
-                    }
-                  } catch (err: any) {
-                    console.warn(`Othman/Masood UID child migration notice (${colName}):`, err?.message || err);
-                  }
-                })
-              );
-            }
-
-            if (oldSnap && oldSnap.exists()) {
-              await deleteDoc(oldStudentRef).catch(() => {});
-            }
-            if (user.role === 'admin') {
-              await deleteDoc(doc(db, 'users', oldUid)).catch(() => {});
-            }
-          }
-
-          deletedIds.add(oldUid);
-          deletedDocIds.add(oldUid);
-        })
-      );
-
-      savePersistedDeletedStudentIds(deletedIds);
-      if (isStaff) {
-        await syncDeletedStudentsTombstonesToFirestore(deletedIds);
-      }
-
-      // Clean old UIDs out of localStorage immediately
-      const localStudents = loadItem<Student[]>(STORAGE_KEYS.STUDENTS, []);
-      const legacyByOld = new Map<string, Student>();
-      localStudents.forEach((s) => {
-        if (migrationByOld.has(s.id)) {
-          legacyByOld.set(s.id, s);
-        }
-      });
-      const cleanedStudents = localStudents.filter((s) => !migrationByOld.has(s.id));
-      const existingStudentIds = new Set(cleanedStudents.map((s) => s.id));
-      relevantMigrations.forEach(({ oldUid, newUid, circleId }) => {
-        if (!deletedIds.has(newUid) && !existingStudentIds.has(newUid)) {
-          const seed = INITIAL_STUDENTS.find((s) => s.id === newUid);
-          if (seed) {
-            const legacyLocal = legacyByOld.get(oldUid);
-            cleanedStudents.push({
-              ...seed,
-              ...(legacyLocal || {}),
-              id: newUid,
-              name: seed.name,
-              circleId,
-            });
-            existingStudentIds.add(newUid);
-          }
-        }
-      });
-      saveItem(STORAGE_KEYS.STUDENTS, cleanedStudents);
-
-      const migrateLocalStudentIds = <T extends { studentId?: string }>(key: string) => {
-        const items = loadItem<T[]>(key, []);
-        let changed = false;
-        const updated = items.map((item) => {
-          if (item.studentId && migrationByOld.has(item.studentId)) {
-            changed = true;
-            return { ...item, studentId: migrationByOld.get(item.studentId)! };
-          }
-          return item;
-        });
-        if (changed) {
-          saveItem(key, updated);
-        }
-      };
-      migrateLocalStudentIds<EvaluationRecord>(STORAGE_KEYS.EVALUATIONS);
-      migrateLocalStudentIds<PointTransaction>(STORAGE_KEYS.TRANSACTIONS);
-      migrateLocalStudentIds<AttendanceRecord>(STORAGE_KEYS.ATTENDANCE);
-      migrateLocalStudentIds<RedemptionRequest>(STORAGE_KEYS.REDEMPTIONS);
-      migrateLocalStudentIds<ExamNomination>(STORAGE_KEYS.EXAM_NOMINATIONS);
-
-      const nextMeta = this.getStaticCacheMeta();
-      nextMeta.migrated_othman_masood_uids_v2 = Date.now();
-      saveItem(STORAGE_KEYS.STATIC_CACHE_META, nextMeta);
-      this.recalculateCircleStudentCounts();
-      debouncedNotifySubscribers();
-    } catch (err: any) {
-      console.warn('Othman/Masood UID migration notice:', err?.message || err);
-    }
-  }
-
-  private async ensureLinkedOthmanMasoodNewStudentsInFirestore(): Promise<void> {
-    try {
-      const user = this.activeUser;
-      if (!user) return;
-
-      const meta = this.getStaticCacheMeta();
-      if (meta.linked_othman_masood_new_students_v2) return;
-
-      const LINKED_TARGETS: Array<{ id: string; circleId: string; name: string }> = [
-        {
-          id: 'owCiOzJ51xftgLDWpSGyc33FC2i2',
-          circleId: 'circle_othman',
-          name: 'عبده عمران عبده فليفل',
-        },
-        {
-          id: 'P50MSgkSmNWoOAW9BIS5NP08gjd2',
-          circleId: 'circle_masood',
-          name: 'محمد اكرامي أحمد السمان',
-        },
-        {
-          id: '2nujTadCqzSxIxdeJtcuHvtuwzw1',
-          circleId: 'circle_masood',
-          name: 'أحمد اكرامي أحمد السمان',
-        },
-        {
-          id: '9riNZZmnGBWANdDB4LAeTRwyA5g1',
-          circleId: 'circle_masood',
-          name: 'فيصل عسيري',
-        },
-      ];
-
-      const activeStudentId = user.studentId || user.id;
-      const teacherCircleIds = user.role === 'teacher' ? this.getTeacherCircleIds(user) : [];
-
-      const relevantTargets =
-        user.role === 'admin' || user.role === 'supervisor'
-          ? LINKED_TARGETS
-          : user.role === 'teacher'
-          ? LINKED_TARGETS.filter((t) => teacherCircleIds.includes(t.circleId))
-          : user.role === 'student'
-          ? LINKED_TARGETS.filter((t) => t.id === activeStudentId)
-          : [];
-
-      if (relevantTargets.length === 0) return;
-
-      const normalizeLoose = (txt: string) =>
-        txt
-          .trim()
-          .replace(/[\u064B-\u065F\u0670]/g, '')
-          .replace(/[أإآ]/g, 'ا')
-          .replace(/ة/g, 'ه')
-          .replace(/ى/g, 'ي')
-          .replace(/\s+/g, ' ')
-          .toLowerCase();
-
-      const deletedIds = getPersistedDeletedStudentIds();
-      const canWriteStudentDoc =
-        user.role === 'admin' || user.role === 'supervisor' || user.role === 'teacher';
-      const canWriteUserDoc =
-        user.role === 'admin' || user.role === 'supervisor' || user.role === 'student';
-
-      const localStudents = loadItem<Student[]>(STORAGE_KEYS.STUDENTS, INITIAL_STUDENTS);
-      const orphanIdsToDelete: string[] = [];
-
-      await Promise.all(
-        relevantTargets.map(async ({ id: sid, circleId, name }) => {
-          if (deletedIds.has(sid) || deletedDocIds.has(sid)) return;
-          const seed = INITIAL_STUDENTS.find((s) => s.id === sid);
-          if (!seed) return;
-
-          const targetNorm = normalizeLoose(name);
-          const orphanLocal = localStudents.find(
-            (s) =>
-              s.id !== sid &&
-              s.id.startsWith('student_') &&
-              normalizeLoose(s.name) === targetNorm
-          );
-
-          if (canWriteStudentDoc) {
-            const studentRef = doc(db, 'students', sid);
-            const snap = await getDoc(studentRef);
-            if (!snap.exists()) {
-              const payload: Student = {
-                ...seed,
-                ...(orphanLocal
-                  ? {
-                      email: orphanLocal.email || seed.email,
-                      phone: orphanLocal.phone,
-                      parentPhone: orphanLocal.parentPhone,
-                      fullNameQuad: orphanLocal.fullNameQuad,
-                      idType: orphanLocal.idType,
-                      nationalId: orphanLocal.nationalId,
-                      nationality: orphanLocal.nationality,
-                      birthDate: orphanLocal.birthDate,
-                      birthPlace: orphanLocal.birthPlace,
-                      age: orphanLocal.age,
-                      schoolName: orphanLocal.schoolName,
-                      educationalLevel: orphanLocal.educationalLevel,
-                      address: orphanLocal.address,
-                      guardianName: orphanLocal.guardianName,
-                      guardianPhone: orphanLocal.guardianPhone,
-                      guardianRelation: orphanLocal.guardianRelation,
-                      profileCompleted: orphanLocal.profileCompleted,
-                    }
-                  : {}),
-                id: sid,
-                name: seed.name,
-                circleId,
-              };
-              await setDoc(studentRef, sanitizeForFirestore(payload));
-            } else {
-              const data = snap.data() as Partial<Student> | undefined;
-              if (
-                normalizeCircleId(data?.circleId) !== circleId ||
-                data?.name !== seed.name ||
-                data?.id !== sid
-              ) {
-                await setDoc(
-                  studentRef,
-                  {
-                    id: sid,
-                    circleId,
-                    name: seed.name,
-                  },
-                  { merge: true }
-                );
-              }
-            }
-
-            if (orphanLocal && (user.role === 'admin' || user.role === 'supervisor')) {
-              orphanIdsToDelete.push(orphanLocal.id);
-              const orphanRef = doc(db, 'students', orphanLocal.id);
-              const orphanSnap = await getDoc(orphanRef);
-              if (orphanSnap.exists()) {
-                await deleteDoc(orphanRef);
-              }
-            }
-          }
-
-          if (canWriteUserDoc) {
-            await setDoc(
-              doc(db, 'users', sid),
-              {
-                id: sid,
-                uid: sid,
-                name: seed.name,
-                role: 'student',
-                studentId: sid,
-                circleId,
-                createdAt: '2026-10-28T00:00:00Z',
-              },
-              { merge: true }
-            );
-          }
-        })
-      );
-
-      if (orphanIdsToDelete.length > 0) {
-        const orphanSet = new Set(orphanIdsToDelete);
-        const nextLocal = localStudents.filter((s) => !orphanSet.has(s.id));
-        saveItem(STORAGE_KEYS.STUDENTS, nextLocal);
-        orphanIdsToDelete.forEach((oid) => deletedIds.add(oid));
-        savePersistedDeletedStudentIds(deletedIds);
-        void syncDeletedStudentsTombstonesToFirestore(deletedIds);
-      }
-
-      const nextMeta = this.getStaticCacheMeta();
-      nextMeta.linked_othman_masood_new_students_v2 = Date.now();
-      saveItem(STORAGE_KEYS.STATIC_CACHE_META, nextMeta);
-      this.recalculateCircleStudentCounts();
-      debouncedNotifySubscribers();
-    } catch (err: any) {
-      console.warn('Linked Othman/Masood new students sync notice:', err?.message || err);
-    }
-  }
-
   private getTeacherCircleIds(user: User): string[] {
     const ordered: string[] = [];
     const seen = new Set<string>();
@@ -1873,484 +1166,6 @@ class FirestoreConnectedRepository implements IRepository {
     return ordered;
   }
 
-  private async ensureOmarAbdulazizCircleAndStudentsInFirestore(): Promise<void> {
-    try {
-      const user = this.activeUser;
-      if (!user) return;
-
-      const meta = this.getStaticCacheMeta();
-      if (!meta.migrated_abdulaziz_hassan_uid_v1) {
-        await this.migrateAbdulazizHassanUidInFirestore(user);
-      }
-      if (!meta.migrated_baabad_batch_uids_v1) {
-        await this.migrateBaabadBatchUidsInFirestore(user);
-      }
-      if (meta.linked_omar_abdulaziz_v1 && meta.baabad_saeed_first_v1) return;
-
-      if (meta.linked_omar_abdulaziz_v1 && !meta.baabad_saeed_first_v1) {
-        if (
-          user.role === 'admin' ||
-          user.role === 'supervisor' ||
-          (user.role === 'teacher' && user.id === 'NSmjSrHJZ6Ozr23TgdRms2qvPI32')
-        ) {
-          const teacherSeed = INITIAL_TEACHERS.find((t) => t.id === 'NSmjSrHJZ6Ozr23TgdRms2qvPI32');
-          if (teacherSeed) {
-            await setDoc(
-              doc(db, 'teachers', teacherSeed.id),
-              sanitizeForFirestore(teacherSeed),
-              { merge: true }
-            );
-          }
-          const nextMeta = this.getStaticCacheMeta();
-          nextMeta.baabad_saeed_first_v1 = Date.now();
-          saveItem(STORAGE_KEYS.STATIC_CACHE_META, nextMeta);
-          debouncedNotifySubscribers();
-        }
-        return;
-      }
-
-      const OMAR_ABDULAZIZ_STUDENT_IDS = INITIAL_STUDENTS.filter(
-        (s) => s.circleId === 'circle_omar_abdulaziz'
-      ).map((s) => s.id);
-      const activeStudentId = user.studentId || user.id;
-      const teacherCircleIds = user.role === 'teacher' ? this.getTeacherCircleIds(user) : [];
-
-      const isRelevantUser =
-        user.role === 'admin' ||
-        user.role === 'supervisor' ||
-        (user.role === 'teacher' &&
-          (user.id === 'NSmjSrHJZ6Ozr23TgdRms2qvPI32' ||
-            teacherCircleIds.includes('circle_omar_abdulaziz'))) ||
-        (user.role === 'student' && OMAR_ABDULAZIZ_STUDENT_IDS.includes(activeStudentId));
-
-      if (!isRelevantUser) return;
-
-      // Ensure Omar bin Abdulaziz circle + teacher Ali Baabad assignment exist in Firestore
-      if (user.role === 'admin' || user.role === 'supervisor' || user.role === 'teacher') {
-        const circleSeed = INITIAL_CIRCLES.find((c) => c.id === 'circle_omar_abdulaziz');
-        if (circleSeed) {
-          await setDoc(doc(db, 'circles', circleSeed.id), sanitizeForFirestore(circleSeed), {
-            merge: true,
-          });
-        }
-        const teacherSeed = INITIAL_TEACHERS.find((t) => t.id === 'NSmjSrHJZ6Ozr23TgdRms2qvPI32');
-        if (teacherSeed) {
-          await setDoc(
-            doc(db, 'teachers', teacherSeed.id),
-            sanitizeForFirestore(teacherSeed),
-            { merge: true }
-          );
-        }
-      }
-
-      const deletedIds = getPersistedDeletedStudentIds();
-      const targetIds =
-        user.role === 'student' ? [activeStudentId] : OMAR_ABDULAZIZ_STUDENT_IDS;
-
-      await Promise.all(
-        targetIds.map(async (sid) => {
-          if (deletedIds.has(sid)) return;
-          const seed = INITIAL_STUDENTS.find((s) => s.id === sid);
-          if (!seed) return;
-
-          const studentRef = doc(db, 'students', sid);
-          const snap = await getDoc(studentRef);
-          if (!snap.exists()) {
-            await setDoc(studentRef, sanitizeForFirestore(seed));
-          } else {
-            const data = snap.data() as Partial<Student> | undefined;
-            if (normalizeCircleId(data?.circleId) !== 'circle_omar_abdulaziz' || !data?.name) {
-              await setDoc(
-                studentRef,
-                {
-                  circleId: 'circle_omar_abdulaziz',
-                  ...(data?.name ? {} : { name: seed.name }),
-                },
-                { merge: true }
-              );
-            }
-          }
-
-          await setDoc(
-            doc(db, 'users', sid),
-            {
-              id: sid,
-              uid: sid,
-              name: seed.name,
-              role: 'student',
-              studentId: sid,
-              circleId: 'circle_omar_abdulaziz',
-              createdAt: '2026-10-28T00:00:00Z',
-            },
-            { merge: true }
-          );
-        })
-      );
-
-      const nextMeta = this.getStaticCacheMeta();
-      nextMeta.linked_omar_abdulaziz_v1 = Date.now();
-      nextMeta.baabad_saeed_first_v1 = Date.now();
-      saveItem(STORAGE_KEYS.STATIC_CACHE_META, nextMeta);
-      this.recalculateCircleStudentCounts();
-      debouncedNotifySubscribers();
-    } catch (err: any) {
-      console.warn('Linked Omar Abdulaziz students sync notice:', err?.message || err);
-    }
-  }
-
-  private async migrateAbdulazizHassanUidInFirestore(user: User): Promise<void> {
-    const OLD_UID = '8g9oEJRdqsaNGJfoClzQ5ofYM8o2';
-    const NEW_UID = '99nKyWXb5PYL8s4SziKCKmiCSWt2';
-
-    try {
-      const activeStudentId = user.studentId || user.id;
-      const teacherCircleIds = user.role === 'teacher' ? this.getTeacherCircleIds(user) : [];
-      const isRelevant =
-        user.role === 'admin' ||
-        user.role === 'supervisor' ||
-        (user.role === 'teacher' &&
-          (user.id === 'NSmjSrHJZ6Ozr23TgdRms2qvPI32' ||
-            teacherCircleIds.includes('circle_omar_abdulaziz'))) ||
-        (user.role === 'student' && (activeStudentId === NEW_UID || activeStudentId === OLD_UID));
-
-      if (!isRelevant) return;
-
-      const seed = INITIAL_STUDENTS.find((s) => s.id === NEW_UID);
-      if (!seed) return;
-
-      const oldStudentRef = doc(db, 'students', OLD_UID);
-      const newStudentRef = doc(db, 'students', NEW_UID);
-      const [oldSnap, newSnap] = await Promise.all([getDoc(oldStudentRef), getDoc(newStudentRef)]);
-
-      if (!newSnap.exists()) {
-        const legacyData = oldSnap.exists() ? (oldSnap.data() as Partial<Student>) : {};
-        await setDoc(
-          newStudentRef,
-          sanitizeForFirestore({
-            ...seed,
-            ...legacyData,
-            id: NEW_UID,
-            name: seed.name,
-            circleId: 'circle_omar_abdulaziz',
-          })
-        );
-      } else {
-        const existingData = newSnap.data() as Partial<Student> | undefined;
-        if (normalizeCircleId(existingData?.circleId) !== 'circle_omar_abdulaziz' || !existingData?.name) {
-          await setDoc(
-            newStudentRef,
-            {
-              circleId: 'circle_omar_abdulaziz',
-              ...(existingData?.name ? {} : { name: seed.name }),
-            },
-            { merge: true }
-          );
-        }
-      }
-
-      await setDoc(
-        doc(db, 'users', NEW_UID),
-        {
-          id: NEW_UID,
-          uid: NEW_UID,
-          name: seed.name,
-          role: 'student',
-          studentId: NEW_UID,
-          circleId: 'circle_omar_abdulaziz',
-          createdAt: '2026-10-28T00:00:00Z',
-        },
-        { merge: true }
-      );
-
-      // Move any child records from OLD_UID to NEW_UID and delete old student/user docs
-      if (user.role === 'admin' || user.role === 'supervisor' || user.role === 'teacher') {
-        const childCollections = [
-          'evaluations',
-          'transactions',
-          'attendance',
-          'redemptions',
-          'exam_nominations',
-        ];
-        await Promise.all(
-          childCollections.map(async (colName) => {
-            try {
-              const snap = await getDocs(
-                query(collection(db, colName), where('studentId', '==', OLD_UID))
-              );
-              if (!snap.empty) {
-                await Promise.all(
-                  snap.docs.map((d) =>
-                    setDoc(doc(db, colName, d.id), { studentId: NEW_UID }, { merge: true })
-                  )
-                );
-              }
-            } catch (err: any) {
-              console.warn(`UID migration child notice (${colName}):`, err?.message || err);
-            }
-          })
-        );
-      }
-
-      if (oldSnap.exists()) {
-        await deleteDoc(oldStudentRef);
-      }
-      const oldUserRef = doc(db, 'users', OLD_UID);
-      const oldUserSnap = await getDoc(oldUserRef);
-      if (oldUserSnap.exists()) {
-        await deleteDoc(oldUserRef);
-      }
-
-      // Migrate local cached arrays too so old UID never appears locally
-      const deletedIds = getPersistedDeletedStudentIds();
-      deletedIds.add(OLD_UID);
-      savePersistedDeletedStudentIds(deletedIds);
-      void syncDeletedStudentsTombstonesToFirestore(deletedIds);
-
-      const localStudents = loadItem<Student[]>(STORAGE_KEYS.STUDENTS, []);
-      const legacyLocal = localStudents.find((s) => s.id === OLD_UID);
-      const withoutOld = localStudents.filter((s) => s.id !== OLD_UID);
-      if (!withoutOld.some((s) => s.id === NEW_UID)) {
-        withoutOld.push({
-          ...seed,
-          ...(legacyLocal || {}),
-          id: NEW_UID,
-          name: seed.name,
-          circleId: 'circle_omar_abdulaziz',
-        });
-      }
-      saveItem(STORAGE_KEYS.STUDENTS, withoutOld);
-
-      const migrateLocalStudentId = <T extends { studentId?: string }>(key: string) => {
-        const items = loadItem<T[]>(key, []);
-        let changed = false;
-        const updated = items.map((item) => {
-          if (item.studentId === OLD_UID) {
-            changed = true;
-            return { ...item, studentId: NEW_UID };
-          }
-          return item;
-        });
-        if (changed) {
-          saveItem(key, updated);
-        }
-      };
-      migrateLocalStudentId<EvaluationRecord>(STORAGE_KEYS.EVALUATIONS);
-      migrateLocalStudentId<PointTransaction>(STORAGE_KEYS.TRANSACTIONS);
-      migrateLocalStudentId<AttendanceRecord>(STORAGE_KEYS.ATTENDANCE);
-      migrateLocalStudentId<RedemptionRequest>(STORAGE_KEYS.REDEMPTIONS);
-      migrateLocalStudentId<ExamNomination>(STORAGE_KEYS.EXAM_NOMINATIONS);
-
-      const nextMeta = this.getStaticCacheMeta();
-      nextMeta.migrated_abdulaziz_hassan_uid_v1 = Date.now();
-      saveItem(STORAGE_KEYS.STATIC_CACHE_META, nextMeta);
-      this.recalculateCircleStudentCounts();
-      debouncedNotifySubscribers();
-    } catch (err: any) {
-      console.warn('UID migration notice:', err?.message || err);
-    }
-  }
-
-  private async migrateBaabadBatchUidsInFirestore(user: User): Promise<void> {
-    const MIGRATIONS: Array<{ oldUid: string; newUid: string; circleId: string }> = [
-      { oldUid: '4ipFtSNlHdhOieigmbpJodTn2Gx2', newUid: 'WE8LIn7oK1VtUVeoUyiWMegiDXw2', circleId: 'circle_saeed' },
-      { oldUid: 'P2HiDOdD6qVQl8j7owLyZ7b0VRA2', newUid: 'xU3gSqrjwSVxTdYag9KUHOPVmIg2', circleId: 'circle_saeed' },
-      { oldUid: 'NJ41NTvoclPTPTnK0kPoDXyKQAP2', newUid: 'mazEYvcDjWQFJGJ2gJE3VqD92yb2', circleId: 'circle_omar_abdulaziz' },
-      { oldUid: 'qgsb2sYahucl4SmMS52uz487Wb02', newUid: 'hpcxec6jyaW9JsqmXgQzUxJjHmg1', circleId: 'circle_omar_abdulaziz' },
-      { oldUid: 'orS9AoCDxBN6grKkW0lvRz9C1fy1', newUid: 'WIqMH3z2V1VHUs63cC9BfTpKMKC2', circleId: 'circle_omar_abdulaziz' },
-      { oldUid: 'Bh2QqE4z27OffMlP7QHEnH0sKm43', newUid: 'dmG8X1rNHhc6PgSTGHQSpMRAe9i1', circleId: 'circle_omar_abdulaziz' },
-      { oldUid: '2D6GLrJPPCQXxAw5Ao4R2ZiBpUt2', newUid: 'YsW0SiKnsOfR5tQLbgvpg1qED7F2', circleId: 'circle_omar_abdulaziz' },
-      { oldUid: 'eqqlscRwHAbrK95fDrMeBB97yfo2', newUid: 'bAyIbEbRr7gEYDGGaKesi62Tkc53', circleId: 'circle_omar_abdulaziz' },
-      { oldUid: 'wfn1G1thBGSBTwJoHnmr9RmnV822', newUid: 'tL4d74QQ9oegfKFvcu1vxiVt4DF3', circleId: 'circle_omar_abdulaziz' },
-      { oldUid: 'ZRSlMQDEnJfFRDB98zXQfyDfEEo1', newUid: 'ncDK5Jkw6TWyFa87y0J17LB5Q1h1', circleId: 'circle_omar_abdulaziz' },
-      { oldUid: '13BCdtkYC6cbH7j4aTpM8K2y76p1', newUid: 'zgE2FLDwvbhnQ1daBiBB2HXVpek2', circleId: 'circle_omar_abdulaziz' },
-      { oldUid: 'C2EWxvorywhXTJEpLle1HDp2i2J3', newUid: 'vLRwwNsFQEhjVVC7CxYd3CtaK2K2', circleId: 'circle_omar_abdulaziz' },
-      { oldUid: 'r5cBXITYHWTCOLOOI3ZkVeLiLLh1', newUid: 'VrKUJxm0zuaht1ZzLc3j1JIqyQ92', circleId: 'circle_omar_abdulaziz' },
-      { oldUid: '7tYRaNNqOOelC1mYdvp1OU3sgnC3', newUid: 'znMVDJQsIKUspEgalmK5nxbVBD13', circleId: 'circle_omar_abdulaziz' },
-      { oldUid: 'UIBS5OqSnpfhspNksObBkG39RaI3', newUid: 'PhVeXhJU34SiJUUR0NhW69VnoeB3', circleId: 'circle_omar_abdulaziz' },
-      { oldUid: 'XIZl3ZMAEMZh0ytrzzE6YcpAN7Y2', newUid: '7HEQVOCi0bYp0pYSXP6afiqV1mf2', circleId: 'circle_omar_abdulaziz' },
-      { oldUid: 'aD5vkvAyqMb3ExSiA5rJRR0rRUr1', newUid: 'PjlFnI49MTR7oV95AiaARNJqKCo1', circleId: 'circle_omar_abdulaziz' },
-      { oldUid: 'R2xPHml7WBOePdEVHW4DhZShFMh2', newUid: 'P0KbvgjbGjPALndxrq8SFLUFpcD3', circleId: 'circle_omar_abdulaziz' },
-      { oldUid: '0fLTSHjk5LWU3QN9Q4LGbFhUvII3', newUid: 'hMBWFivHBwfwzpyCnjqLtiT3wug2', circleId: 'circle_omar_abdulaziz' },
-      { oldUid: 'Wit3I25DpGS46JmAf8LlexHPW0I2', newUid: 'DQBJXCADjUNvVN0KpIf22p6cYx23', circleId: 'circle_omar_abdulaziz' },
-      { oldUid: 'MH5ytx1Do0YrouH3RruZCJ1w1qm1', newUid: 'TpiGsSQhY9fL7FSrqaNniuUc3Ez2', circleId: 'circle_omar_abdulaziz' },
-      { oldUid: 'f3VdNZuRLjgtJ6OXtskUvAtiHuy2', newUid: 'Pu4N4qOVDPflyffywISIP1dClC43', circleId: 'circle_omar_abdulaziz' },
-      { oldUid: 'acsSfLFIU6bK2gwALaan91P0Ks12', newUid: '9GeVLJRWNPULtuhHGm0GwHh92ai1', circleId: 'circle_omar_abdulaziz' },
-      { oldUid: 'gSEAzNpm5FNjwNDGGANZbSqaGV22', newUid: 'f6WUBDPkOPR8CT1D8elwmJLCJJm1', circleId: 'circle_omar_abdulaziz' },
-    ];
-
-    try {
-      const activeStudentId = user.studentId || user.id;
-      const teacherCircleIds = user.role === 'teacher' ? this.getTeacherCircleIds(user) : [];
-      const isStaff =
-        user.role === 'admin' ||
-        user.role === 'supervisor' ||
-        (user.role === 'teacher' &&
-          (user.id === 'NSmjSrHJZ6Ozr23TgdRms2qvPI32' ||
-            teacherCircleIds.includes('circle_omar_abdulaziz') ||
-            teacherCircleIds.includes('circle_saeed')));
-
-      const relevantMigrations = isStaff
-        ? MIGRATIONS
-        : user.role === 'student'
-        ? MIGRATIONS.filter((m) => m.newUid === activeStudentId || m.oldUid === activeStudentId)
-        : [];
-
-      if (relevantMigrations.length === 0) return;
-
-      const migrationByOld = new Map(relevantMigrations.map((m) => [m.oldUid, m.newUid]));
-      const deletedIds = getPersistedDeletedStudentIds();
-
-      await Promise.all(
-        relevantMigrations.map(async ({ oldUid, newUid, circleId }) => {
-          const seed = INITIAL_STUDENTS.find((s) => s.id === newUid);
-          if (!seed) return;
-
-          const oldStudentRef = doc(db, 'students', oldUid);
-          const newStudentRef = doc(db, 'students', newUid);
-          const [oldSnap, newSnap] = await Promise.all([getDoc(oldStudentRef), getDoc(newStudentRef)]);
-
-          if (!newSnap.exists()) {
-            const legacyData = oldSnap.exists() ? (oldSnap.data() as Partial<Student>) : {};
-            await setDoc(
-              newStudentRef,
-              sanitizeForFirestore({
-                ...seed,
-                ...legacyData,
-                id: newUid,
-                name: seed.name,
-                circleId,
-              })
-            );
-          } else {
-            const existingData = newSnap.data() as Partial<Student> | undefined;
-            if (normalizeCircleId(existingData?.circleId) !== circleId || !existingData?.name) {
-              await setDoc(
-                newStudentRef,
-                {
-                  circleId,
-                  ...(existingData?.name ? {} : { name: seed.name }),
-                },
-                { merge: true }
-              );
-            }
-          }
-
-          await setDoc(
-            doc(db, 'users', newUid),
-            {
-              id: newUid,
-              uid: newUid,
-              name: seed.name,
-              role: 'student',
-              studentId: newUid,
-              circleId,
-              createdAt: '2026-10-28T00:00:00Z',
-            },
-            { merge: true }
-          );
-
-          if (isStaff) {
-            const childCollections = [
-              'evaluations',
-              'transactions',
-              'attendance',
-              'redemptions',
-              'exam_nominations',
-            ];
-            await Promise.all(
-              childCollections.map(async (colName) => {
-                try {
-                  const snap = await getDocs(
-                    query(collection(db, colName), where('studentId', '==', oldUid))
-                  );
-                  if (!snap.empty) {
-                    await Promise.all(
-                      snap.docs.map((d) =>
-                        setDoc(doc(db, colName, d.id), { studentId: newUid }, { merge: true })
-                      )
-                    );
-                  }
-                } catch (err: any) {
-                  console.warn(`Batch UID child notice (${colName}):`, err?.message || err);
-                }
-              })
-            );
-          }
-
-          if (oldSnap.exists()) {
-            await deleteDoc(oldStudentRef);
-          }
-          const oldUserRef = doc(db, 'users', oldUid);
-          const oldUserSnap = await getDoc(oldUserRef);
-          if (oldUserSnap.exists()) {
-            await deleteDoc(oldUserRef);
-          }
-
-          deletedIds.add(oldUid);
-        })
-      );
-
-      savePersistedDeletedStudentIds(deletedIds);
-      void syncDeletedStudentsTombstonesToFirestore(deletedIds);
-
-      // Update localStorage caches so old UIDs never show up locally
-      const localStudents = loadItem<Student[]>(STORAGE_KEYS.STUDENTS, []);
-      const legacyByOld = new Map<string, Student>();
-      localStudents.forEach((s) => {
-        if (migrationByOld.has(s.id)) {
-          legacyByOld.set(s.id, s);
-        }
-      });
-      const cleanedStudents = localStudents.filter((s) => !migrationByOld.has(s.id));
-      const existingStudentIds = new Set(cleanedStudents.map((s) => s.id));
-      relevantMigrations.forEach(({ oldUid, newUid, circleId }) => {
-        if (!existingStudentIds.has(newUid)) {
-          const seed = INITIAL_STUDENTS.find((s) => s.id === newUid);
-          if (seed) {
-            const legacyLocal = legacyByOld.get(oldUid);
-            cleanedStudents.push({
-              ...seed,
-              ...(legacyLocal || {}),
-              id: newUid,
-              name: seed.name,
-              circleId,
-            });
-            existingStudentIds.add(newUid);
-          }
-        }
-      });
-      saveItem(STORAGE_KEYS.STUDENTS, cleanedStudents);
-
-      const migrateLocalStudentIds = <T extends { studentId?: string }>(key: string) => {
-        const items = loadItem<T[]>(key, []);
-        let changed = false;
-        const updated = items.map((item) => {
-          if (item.studentId && migrationByOld.has(item.studentId)) {
-            changed = true;
-            return { ...item, studentId: migrationByOld.get(item.studentId)! };
-          }
-          return item;
-        });
-        if (changed) {
-          saveItem(key, updated);
-        }
-      };
-      migrateLocalStudentIds<EvaluationRecord>(STORAGE_KEYS.EVALUATIONS);
-      migrateLocalStudentIds<PointTransaction>(STORAGE_KEYS.TRANSACTIONS);
-      migrateLocalStudentIds<AttendanceRecord>(STORAGE_KEYS.ATTENDANCE);
-      migrateLocalStudentIds<RedemptionRequest>(STORAGE_KEYS.REDEMPTIONS);
-      migrateLocalStudentIds<ExamNomination>(STORAGE_KEYS.EXAM_NOMINATIONS);
-
-      const nextMeta = this.getStaticCacheMeta();
-      nextMeta.migrated_baabad_batch_uids_v1 = Date.now();
-      saveItem(STORAGE_KEYS.STATIC_CACHE_META, nextMeta);
-      this.recalculateCircleStudentCounts();
-      debouncedNotifySubscribers();
-    } catch (err: any) {
-      console.warn('Baabad batch UID migration notice:', err?.message || err);
-    }
-  }
-
   public async refreshStaticCaches(force = false): Promise<void> {
     const role = this.activeUser?.role;
     if (!role) return;
@@ -2362,18 +1177,7 @@ class FirestoreConnectedRepository implements IRepository {
         ttlMs: CIRCLES_CACHE_TTL_MS,
         force,
       }),
-      this.syncDeletedStudentsFromFirestore(force).then(async () => {
-        if (this.activeUser) {
-          await this.migrateOthmanMasoodUidsV2InFirestore(this.activeUser);
-        }
-        await this.ensureLinkedSaeedStudentsInFirestore();
-        await this.ensureLinkedOmarAliStudentsInFirestore();
-        await this.ensureLinkedAbbasStudentsInFirestore();
-        await this.ensureLinkedAliNewStudentInFirestore();
-        await this.ensureLinkedZubairNewStudentInFirestore();
-        await this.ensureLinkedOthmanMasoodNewStudentsInFirestore();
-        await this.ensureOmarAbdulazizCircleAndStudentsInFirestore();
-      }),
+      this.syncDeletedStudentsFromFirestore(force),
     ];
 
     if (role === 'teacher' || role === 'supervisor' || role === 'admin') {
@@ -2400,9 +1204,189 @@ class FirestoreConnectedRepository implements IRepository {
 
     if (role === 'admin') {
       tasks.push(this.refreshAuditLogs(force));
+    } else if (force) {
+      tasks.push(this.refreshSupportInbox(true));
     }
 
     await Promise.all(tasks);
+  }
+
+  public async refreshSupportInbox(
+    force = false,
+    ttlMs: number = SUPPORT_INBOX_CACHE_TTL_MS
+  ): Promise<void> {
+    const user = this.activeUser;
+    if (!user || user.role === 'admin') return;
+    if (!auth.currentUser || auth.currentUser.isAnonymous) return;
+
+    try {
+      const meta = this.getStaticCacheMeta();
+      const lastFetchedAt = meta.support_inbox || 0;
+      const hasCached =
+        typeof localStorage !== 'undefined' &&
+        Boolean(localStorage.getItem(STORAGE_KEYS.SUPPORT_MESSAGES));
+
+      if (!force && hasCached && Date.now() - lastFetchedAt < ttlMs) {
+        return;
+      }
+
+      const existingPromise = this.staticInFlight.get('support_inbox');
+      if (existingPromise && !force) {
+        return existingPromise;
+      }
+
+      const getCanonicalMessageUserId = (u: User): string => {
+        if (u.role === 'student') {
+          return u.studentId || u.id.replace(/^user_/, '');
+        }
+        return u.id;
+      };
+
+      const fbUid = auth.currentUser.uid;
+      const canonicalId = getCanonicalMessageUserId(user);
+
+      const targetKeys = Array.from(
+        new Set(
+          [
+            'all',
+            user.role === 'student'
+              ? 'role:student'
+              : user.role === 'teacher'
+              ? 'role:teacher'
+              : user.role === 'supervisor'
+              ? 'role:supervisor'
+              : '',
+            fbUid ? `user:${fbUid}` : '',
+            canonicalId ? `user:${canonicalId}` : '',
+          ].filter(Boolean)
+        )
+      ).slice(0, 10);
+
+      const readUserIds = Array.from(new Set([fbUid, canonicalId].filter(Boolean)));
+
+      const fetchPromise = (async () => {
+        try {
+          const mergedMessages = new Map<string, SupportMessage>();
+          const mergedReads = new Map<string, SupportMessageRead>();
+
+          await Promise.all([
+            ...targetKeys.map(async (targetKey) => {
+              try {
+                const snap = await getDocs(
+                  query(
+                    collection(db, 'support_messages'),
+                    where('targetKeys', 'array-contains', targetKey)
+                  )
+                );
+                snap.forEach((d) => {
+                  const msg = d.data() as SupportMessage;
+                  if (msg && msg.id && !deletedDocIds.has(msg.id)) {
+                    mergedMessages.set(msg.id, msg);
+                  }
+                });
+              } catch (err: any) {
+                console.warn(`Support messages fetch notice (${targetKey}):`, err?.message || err);
+              }
+            }),
+            ...readUserIds.map(async (uidKey) => {
+              try {
+                const snap = await getDocs(
+                  query(collection(db, 'support_message_reads'), where('userId', '==', uidKey))
+                );
+                snap.forEach((d) => {
+                  const rec = d.data() as SupportMessageRead;
+                  if (rec && rec.id && !deletedDocIds.has(rec.id)) {
+                    mergedReads.set(rec.id, rec);
+                  }
+                });
+              } catch (err: any) {
+                console.warn(`Support reads fetch notice (${uidKey}):`, err?.message || err);
+              }
+            }),
+          ]);
+
+          if (this.activeUser?.id === user.id) {
+            saveItem(STORAGE_KEYS.SUPPORT_MESSAGES, Array.from(mergedMessages.values()));
+            saveItem(STORAGE_KEYS.SUPPORT_MESSAGE_READS, Array.from(mergedReads.values()));
+            const nextMeta = this.getStaticCacheMeta();
+            nextMeta.support_inbox = Date.now();
+            saveItem(STORAGE_KEYS.STATIC_CACHE_META, nextMeta);
+            debouncedNotifySubscribers();
+          }
+        } finally {
+          this.staticInFlight.delete('support_inbox');
+        }
+      })();
+
+      this.staticInFlight.set('support_inbox', fetchPromise);
+      await fetchPromise;
+    } catch (e) {
+      console.warn('Support inbox refresh error:', e);
+    }
+  }
+
+  public async refreshStudentLedger(studentId: string, force = false): Promise<void> {
+    if (!studentId || !this.activeUser) return;
+    if (!auth.currentUser || auth.currentUser.isAnonymous) return;
+    // Only admin needs on-demand per-student transactions/evaluations; supervisor & student already sync live,
+    // and teacher rules disallow listing transactions (teacher already has evaluations live).
+    if (this.activeUser.role !== 'admin') return;
+
+    const lastFetched = this.studentLedgerFetchedAt.get(studentId) || 0;
+    if (!force && Date.now() - lastFetched < STUDENT_LEDGER_CACHE_TTL_MS) {
+      return;
+    }
+
+    const flightKey = `student_ledger:${studentId}`;
+    const existing = this.staticInFlight.get(flightKey);
+    if (existing && !force) {
+      return existing;
+    }
+
+    const fetchPromise = (async () => {
+      try {
+        const [txSnap, evalSnap] = await Promise.all([
+          getDocs(query(collection(db, 'transactions'), where('studentId', '==', studentId))),
+          getDocs(query(collection(db, 'evaluations'), where('studentId', '==', studentId))),
+        ]);
+
+        const fetchedTxs: PointTransaction[] = [];
+        txSnap.forEach((d) => {
+          const tx = d.data() as PointTransaction;
+          if (tx && tx.id && !deletedDocIds.has(tx.id) && !isTransactionBeforeStart(tx)) {
+            fetchedTxs.push(tx);
+          }
+        });
+        const existingOtherTxs = loadItem<PointTransaction[]>(
+          STORAGE_KEYS.TRANSACTIONS,
+          INITIAL_TRANSACTIONS
+        ).filter((t) => t.studentId !== studentId && !isTransactionBeforeStart(t));
+        saveItem(STORAGE_KEYS.TRANSACTIONS, [...fetchedTxs, ...existingOtherTxs]);
+
+        const fetchedEvals: EvaluationRecord[] = [];
+        evalSnap.forEach((d) => {
+          const ev = d.data() as EvaluationRecord;
+          if (ev && ev.id && !deletedDocIds.has(ev.id) && !isEvaluationBeforeStart(ev)) {
+            fetchedEvals.push(ev);
+          }
+        });
+        const existingOtherEvals = loadItem<EvaluationRecord[]>(
+          STORAGE_KEYS.EVALUATIONS,
+          INITIAL_EVALUATIONS
+        ).filter((e) => e.studentId !== studentId && !isEvaluationBeforeStart(e));
+        saveItem(STORAGE_KEYS.EVALUATIONS, [...fetchedEvals, ...existingOtherEvals]);
+
+        this.studentLedgerFetchedAt.set(studentId, Date.now());
+        debouncedNotifySubscribers();
+      } catch (err: any) {
+        console.warn('Student ledger fetch notice:', err?.message || err);
+      } finally {
+        this.staticInFlight.delete(flightKey);
+      }
+    })();
+
+    this.staticInFlight.set(flightKey, fetchPromise);
+    await fetchPromise;
   }
 
   public async refreshAuditLogs(force = false): Promise<void> {
@@ -2425,7 +1409,7 @@ class FirestoreConnectedRepository implements IRepository {
       const fetchPromise = (async () => {
         try {
           const snap = await getDocs(
-            query(collection(db, 'audit_logs'), orderBy('timestamp', 'desc'), limit(150))
+            query(collection(db, 'audit_logs'), orderBy('timestamp', 'desc'), limit(80))
           );
           const mergedMap = new Map<string, AuditLog>();
           if (!snap.empty) {
@@ -2445,7 +1429,7 @@ class FirestoreConnectedRepository implements IRepository {
 
           const sorted = Array.from(mergedMap.values())
             .sort((a, b) => (b.timestamp || '').localeCompare(a.timestamp || ''))
-            .slice(0, 150);
+            .slice(0, 80);
 
           saveItem(STORAGE_KEYS.AUDIT_LOGS, sorted);
           const nextMeta = this.getStaticCacheMeta();
@@ -2616,8 +1600,9 @@ class FirestoreConnectedRepository implements IRepository {
       this.scopedCircleId = null;
       this.scopedCircleIds = new Set();
     } else {
-      // admin
-      this.ledgerScope = 'all';
+      // admin: keep ledgerScope = 'none' on startup so admin doesn't subscribe to the entire school's transactions ledger;
+      // single-student ledger loads on demand when opening StudentPointsLogModal
+      this.ledgerScope = 'none';
       this.hasEvaluationsScope = false;
       this.scopedStudentId = null;
       this.scopedCircleId = null;
@@ -2637,11 +1622,6 @@ class FirestoreConnectedRepository implements IRepository {
 
       // Start role-scoped real-time Firestore listeners
       this.initScopedFirestoreListeners(user);
-
-      // Permanently purge pre-Nov-15 records in Firestore and reconcile student points strictly from Nov 15 onward
-      if (user.role === 'admin' || user.role === 'supervisor') {
-        void this.purgePreStartRecordsFromFirestore(user);
-      }
     }
 
     debouncedNotifySubscribers();
@@ -2857,260 +1837,17 @@ class FirestoreConnectedRepository implements IRepository {
     }
   }
 
-  /**
-   * Permanently deletes all evaluations, attendance records, and point transactions
-   * dated before RECORDING_START_DATE (2026-11-15) from Firestore and reconciles every
-   * student's currentPoints & attendance metrics strictly from 2026-11-15 onward.
-   */
-  private async purgePreStartRecordsFromFirestore(user: User): Promise<void> {
-    if (user.role !== 'admin' && user.role !== 'supervisor') return;
-    const sessionKey = this.activeSessionKey;
-    if (!sessionKey || this.preStartPurgeRunning || this.preStartPurgeDoneForSession === sessionKey) {
-      return;
-    }
-
-    this.preStartPurgeRunning = true;
-    try {
-      const [evalSnap, txSnap, attSnap, studentsSnap] = await Promise.all([
-        getDocs(collection(db, 'evaluations')),
-        getDocs(collection(db, 'transactions')),
-        getDocs(collection(db, 'attendance')),
-        getDocs(collection(db, 'students')),
-      ]);
-
-      // Abort if user switched/signed out while fetching
-      if (this.activeSessionKey !== sessionKey) return;
-
-      const deleteTasks: Promise<void>[] = [];
-      const queueDelete = (colName: string, docId: string) => {
-        if (!docId) return;
-        const key = `${colName}:${docId}`;
-        if (this.purgedPreStartDocKeys.has(key)) return;
-        this.purgedPreStartDocKeys.add(key);
-        deletedDocIds.add(docId);
-        deleteTasks.push(deleteFromFirestore(colName, docId));
-      };
-
-      // 1. Purge pre-Nov-15 evaluations
-      const validEvals: EvaluationRecord[] = [];
-      evalSnap.forEach((d) => {
-        const rec = d.data() as EvaluationRecord;
-        const docId = rec?.id || d.id;
-        if (!rec || deletedDocIds.has(docId)) return;
-        if (isEvaluationBeforeStart(rec)) {
-          queueDelete('evaluations', docId);
-          const isoDate = extractRecordISODate(rec.date, [docId, rec.timestamp]);
-          if (rec.studentId && isoDate) {
-            queueDelete('transactions', `tx_eval_${rec.studentId}_${isoDate}`);
-          }
-          return;
-        }
-        validEvals.push(rec);
-      });
-
-      // 2. Purge pre-Nov-15 attendance
-      const validAttendance: AttendanceRecord[] = [];
-      attSnap.forEach((d) => {
-        const rec = d.data() as AttendanceRecord;
-        const docId = rec?.id || d.id;
-        if (!rec || deletedDocIds.has(docId)) return;
-        if (isAttendanceBeforeStart(rec)) {
-          queueDelete('attendance', docId);
-          return;
-        }
-        validAttendance.push(rec);
-      });
-
-      // 3. Purge pre-Nov-15 transactions & deduplicate post-Nov-15 daily-eval transactions against validEvals
-      const validEvalByKey = new Map<string, EvaluationRecord>();
-      validEvals.forEach((ev) => {
-        const isoDate = extractRecordISODate(ev.date, [ev.id, ev.timestamp]);
-        if (ev.studentId && isoDate) {
-          validEvalByKey.set(`${ev.studentId}::${isoDate}`, ev);
-        }
-      });
-
-      const keptOtherTxs: PointTransaction[] = [];
-      const evalTxsByKey = new Map<string, PointTransaction[]>();
-
-      txSnap.forEach((d) => {
-        const tx = d.data() as PointTransaction;
-        const docId = tx?.id || d.id;
-        if (!tx || deletedDocIds.has(docId)) return;
-
-        if (isTransactionBeforeStart(tx)) {
-          queueDelete('transactions', docId);
-          return;
-        }
-
-        const isNonEvalType =
-          tx.type === 'admin_bonus' ||
-          tx.type === 'admin_correction' ||
-          tx.type === 'reward_redemption' ||
-          tx.type === 'refund' ||
-          tx.type === 'attendance';
-
-        const isEvalTx =
-          !isNonEvalType &&
-          (tx.idempotencyKey?.includes('daily_eval') ||
-            tx.id?.includes('eval') ||
-            tx.reason?.startsWith('تقييم يوم') ||
-            tx.reason?.startsWith('إلغاء وحذف تقييم يوم'));
-
-        if (isEvalTx && tx.studentId) {
-          const isoDate = extractRecordISODate(tx.date, [tx.idempotencyKey, tx.id, tx.reason]);
-          if (!isoDate || isoDate < RECORDING_START_DATE) {
-            queueDelete('transactions', docId);
-            return;
-          }
-          const key = `${tx.studentId}::${isoDate}`;
-          const list = evalTxsByKey.get(key) || [];
-          list.push(tx);
-          evalTxsByKey.set(key, list);
-        } else {
-          keptOtherTxs.push(tx);
-        }
-      });
-
-      const finalTxs: PointTransaction[] = [...keptOtherTxs];
-      const syncTxTasks: Promise<void>[] = [];
-
-      evalTxsByKey.forEach((txList, key) => {
-        const matchingEval = validEvalByKey.get(key);
-        const evalScore = matchingEval
-          ? typeof matchingEval.totalPoints === 'number'
-            ? matchingEval.totalPoints
-            : matchingEval.pointsAwarded || 0
-          : 0;
-
-        if (!matchingEval || evalScore <= 0) {
-          txList.forEach((t) => queueDelete('transactions', t.id));
-          return;
-        }
-
-        const primaryTx = txList[0];
-        txList.slice(1).forEach((dup) => queueDelete('transactions', dup.id));
-
-        const isoDate = extractRecordISODate(matchingEval.date) || primaryTx.date;
-        const accurateDay = matchingEval.dayName || getArabicDayName(isoDate);
-        const att =
-          matchingEval.attendance === 'early'
-            ? 'مبكر (2ن)'
-            : matchingEval.attendance === 'late'
-            ? 'متأخر (1ن)'
-            : 'غائب (0ن)';
-        const cleanReason = `تقييم يوم ${accurateDay} (${isoDate}): حضور ${att}، حفظ ${matchingEval.memorizationScore || 0}ن، مراجعة ${matchingEval.revisionScore || 0}ن، انضباط ${matchingEval.disciplineScore || 0}ن، زي ${matchingEval.uniformScore || 0}ن`;
-
-        const consolidatedTx: PointTransaction = {
-          ...primaryTx,
-          amount: evalScore,
-          date: isoDate,
-          reason: cleanReason,
-          idempotencyKey: `daily_eval_${matchingEval.studentId}_${isoDate}`,
-        };
-
-        if (primaryTx.amount !== evalScore || primaryTx.date !== isoDate || primaryTx.reason !== cleanReason) {
-          syncTxTasks.push(syncToFirestore('transactions', consolidatedTx));
-        }
-        finalTxs.push(consolidatedTx);
-      });
-
-      // Ensure every valid post-Nov-15 evaluation with points > 0 has a transaction
-      validEvalByKey.forEach((ev, key) => {
-        if (evalTxsByKey.has(key)) return;
-        const evalScore =
-          typeof ev.totalPoints === 'number' ? ev.totalPoints : ev.pointsAwarded || 0;
-        if (evalScore <= 0) return;
-        const isoDate = extractRecordISODate(ev.date);
-        if (!isoDate || isoDate < RECORDING_START_DATE) return;
-        const accurateDay = ev.dayName || getArabicDayName(isoDate);
-        const att =
-          ev.attendance === 'early'
-            ? 'مبكر (2ن)'
-            : ev.attendance === 'late'
-            ? 'متأخر (1ن)'
-            : 'غائب (0ن)';
-        const newTx: PointTransaction = {
-          id: `tx_eval_${ev.studentId}_${isoDate}`,
-          studentId: ev.studentId,
-          studentName: ev.studentName,
-          amount: evalScore,
-          type: 'memorization',
-          reason: `تقييم يوم ${accurateDay} (${isoDate}): حضور ${att}، حفظ ${ev.memorizationScore || 0}ن، مراجعة ${ev.revisionScore || 0}ن، انضباط ${ev.disciplineScore || 0}ن، زي ${ev.uniformScore || 0}ن`,
-          date: isoDate,
-          createdBy: ev.recordedBy || 'المعلم',
-          createdByRole: 'teacher',
-          idempotencyKey: `daily_eval_${ev.studentId}_${isoDate}`,
-        };
-        finalTxs.push(newTx);
-        syncTxTasks.push(syncToFirestore('transactions', newTx));
-      });
-
-      // Save cleaned collections locally first so attendance stats use post-Nov-15 data only
-      saveItem(STORAGE_KEYS.EVALUATIONS, validEvals);
-      saveItem(STORAGE_KEYS.ATTENDANCE, validAttendance);
-      saveItem(STORAGE_KEYS.TRANSACTIONS, finalTxs);
-
-      // 4. Reconcile every student's currentPoints and attendance stats in Firestore
-      const truePointsByStudent = computeStudentBalancesMap(finalTxs);
-      const deletedStudentIds = getPersistedDeletedStudentIds();
-      const updatedStudentsList: Student[] = [];
-      const syncStudentTasks: Promise<void>[] = [];
-
-      studentsSnap.forEach((d) => {
-        const s = d.data() as Student;
-        if (!s || !s.id || deletedDocIds.has(s.id) || deletedStudentIds.has(s.id)) return;
-
-        const truePoints = truePointsByStudent.get(s.id) || 0;
-        const stats = this.getStudentAttendanceStats(s.id);
-        const nextAttentionReason =
-          stats.consecutiveAbsences >= 3
-            ? `غياب متكرر (${stats.consecutiveAbsences} أيام متتالية)`
-            : s.attentionReason?.startsWith('غياب متكرر')
-            ? undefined
-            : s.attentionReason;
-
-        const changed =
-          s.currentPoints !== truePoints ||
-          s.attendanceRate !== stats.attendanceRate ||
-          s.streakDays !== stats.streakDays ||
-          s.consecutiveAbsences !== stats.consecutiveAbsences ||
-          s.attentionReason !== nextAttentionReason;
-
-        if (changed) {
-          s.currentPoints = truePoints;
-          s.attendanceRate = stats.attendanceRate;
-          s.streakDays = stats.streakDays;
-          s.consecutiveAbsences = stats.consecutiveAbsences;
-          if (nextAttentionReason === undefined) {
-            delete s.attentionReason;
-          } else {
-            s.attentionReason = nextAttentionReason;
-          }
-          syncStudentTasks.push(syncToFirestore('students', s));
-        }
-        updatedStudentsList.push(s);
-      });
-
-      if (updatedStudentsList.length > 0) {
-        saveItem(STORAGE_KEYS.STUDENTS, updatedStudentsList);
-      }
-
-      await Promise.all([...deleteTasks, ...syncTxTasks, ...syncStudentTasks]);
-      this.preStartPurgeDoneForSession = sessionKey;
-      debouncedNotifySubscribers();
-    } catch (err: any) {
-      console.warn('Pre-start records purge notice:', err?.message || err);
-    } finally {
-      this.preStartPurgeRunning = false;
-    }
-  }
-
   private initScopedFirestoreListeners(user: User) {
     try {
       const unsubSync = onSnapshotsInSync(db, () => {
+        if (writeErrorActive || currentSyncStatus.status === 'error') {
+          return;
+        }
+        if (typeof navigator !== 'undefined' && !navigator.onLine) {
+          return;
+        }
         updateSyncState({
-          status: 'connected',
+          status: currentSyncStatus.pendingWritesCount > 0 ? 'syncing' : 'connected',
           lastUpdated: new Date(),
           isCached: false,
           errorMessage: undefined,
@@ -3131,8 +1868,14 @@ class FirestoreConnectedRepository implements IRepository {
       };
 
       const recordSnapshotReceived = (fromCache: boolean) => {
+        if (writeErrorActive || currentSyncStatus.status === 'error') {
+          return;
+        }
+        if (typeof navigator !== 'undefined' && !navigator.onLine) {
+          return;
+        }
         updateSyncState({
-          status: 'connected',
+          status: currentSyncStatus.pendingWritesCount > 0 ? 'syncing' : 'connected',
           lastUpdated: new Date(),
           isCached: fromCache,
           errorMessage: undefined,
@@ -3220,54 +1963,6 @@ class FirestoreConnectedRepository implements IRepository {
         this.unsubscribers.push(unsub);
       };
 
-      // Subscribe using independent array-contains listeners per target key so every query
-      // maps cleanly to a single Firestore security-rule branch and one denied branch never
-      // blocks delivery of 'all' or direct 'user:<uid>' messages.
-      const subscribeSupportMessagesForKeys = (keys: string[]) => {
-        const uniqueKeys = Array.from(new Set(keys.filter(Boolean)));
-        if (uniqueKeys.length === 0) return;
-        const messagesByKey = new Map<string, SupportMessage[]>();
-
-        const flushMergedMessages = () => {
-          const mergedById = new Map<string, SupportMessage>();
-          messagesByKey.forEach((bucket) => {
-            bucket.forEach((msg) => {
-              if (msg && msg.id && !deletedDocIds.has(msg.id)) {
-                mergedById.set(msg.id, msg);
-              }
-            });
-          });
-          saveItem(STORAGE_KEYS.SUPPORT_MESSAGES, Array.from(mergedById.values()));
-          debouncedNotifySubscribers();
-        };
-
-        uniqueKeys.forEach((targetKey) => {
-          const unsub = onSnapshot(
-            query(collection(db, 'support_messages'), where('targetKeys', 'array-contains', targetKey)),
-            { includeMetadataChanges: false },
-            (snapshot) => {
-              if (snapshot.metadata.hasPendingWrites) return;
-              recordSnapshotReceived(snapshot.metadata.fromCache);
-              const bucket: SupportMessage[] = [];
-              if (!snapshot.empty) {
-                snapshot.forEach((d) => {
-                  const msg = d.data() as SupportMessage;
-                  if (msg && msg.id && !deletedDocIds.has(msg.id)) {
-                    bucket.push(msg);
-                  }
-                });
-              }
-              messagesByKey.set(targetKey, bucket);
-              flushMergedMessages();
-            },
-            (error: any) => {
-              console.warn(`Firestore onSnapshot (support_messages:${targetKey}):`, error?.message || error);
-            }
-          );
-          this.unsubscribers.push(unsub);
-        });
-      };
-
       const subscribeSupportMessageReads = (q: ReturnType<typeof query> | ReturnType<typeof collection>) => {
         const unsub = onSnapshot(
           q as any,
@@ -3290,79 +1985,6 @@ class FirestoreConnectedRepository implements IRepository {
           handleSnapshotError('support_message_reads')
         );
         this.unsubscribers.push(unsub);
-      };
-
-      const subscribeSupportMessageReadsForUserIds = (userIds: string[]) => {
-        const uniqueIds = Array.from(new Set(userIds.filter(Boolean)));
-        if (uniqueIds.length === 0) return;
-        const readsByUserId = new Map<string, SupportMessageRead[]>();
-
-        const flushMergedReads = () => {
-          const mergedById = new Map<string, SupportMessageRead>();
-          readsByUserId.forEach((bucket) => {
-            bucket.forEach((rec) => {
-              if (rec && rec.id && !deletedDocIds.has(rec.id)) {
-                mergedById.set(rec.id, rec);
-              }
-            });
-          });
-          saveItem(STORAGE_KEYS.SUPPORT_MESSAGE_READS, Array.from(mergedById.values()));
-          debouncedNotifySubscribers();
-        };
-
-        uniqueIds.forEach((uidKey) => {
-          const unsub = onSnapshot(
-            query(collection(db, 'support_message_reads'), where('userId', '==', uidKey)),
-            { includeMetadataChanges: false },
-            (snapshot) => {
-              if (snapshot.metadata.hasPendingWrites) return;
-              recordSnapshotReceived(snapshot.metadata.fromCache);
-              const bucket: SupportMessageRead[] = [];
-              if (!snapshot.empty) {
-                snapshot.forEach((d) => {
-                  const rec = d.data() as SupportMessageRead;
-                  if (rec && rec.id && !deletedDocIds.has(rec.id)) {
-                    bucket.push(rec);
-                  }
-                });
-              }
-              readsByUserId.set(uidKey, bucket);
-              flushMergedReads();
-            },
-            (error: any) => {
-              console.warn(`Firestore onSnapshot (support_message_reads:${uidKey}):`, error?.message || error);
-            }
-          );
-          this.unsubscribers.push(unsub);
-        });
-      };
-
-      const getCanonicalMessageUserId = (u: User): string => {
-        if (u.role === 'student') {
-          return u.studentId || u.id.replace(/^user_/, '');
-        }
-        return u.id;
-      };
-
-      const buildMessageReadUserIds = (u: User): string[] => {
-        const ids = new Set<string>();
-        const fbUid = auth.currentUser && !auth.currentUser.isAnonymous ? auth.currentUser.uid : null;
-        if (fbUid) ids.add(fbUid);
-        const canonicalId = getCanonicalMessageUserId(u);
-        if (canonicalId) ids.add(canonicalId);
-        return Array.from(ids);
-      };
-
-      const buildMessageTargetKeys = (u: User): string[] => {
-        const keys = new Set<string>(['all']);
-        if (u.role === 'student') keys.add('role:student');
-        else if (u.role === 'teacher') keys.add('role:teacher');
-        else if (u.role === 'supervisor') keys.add('role:supervisor');
-        const fbUid = auth.currentUser && !auth.currentUser.isAnonymous ? auth.currentUser.uid : null;
-        if (fbUid) keys.add(`user:${fbUid}`);
-        const canonicalId = getCanonicalMessageUserId(u);
-        if (canonicalId) keys.add(`user:${canonicalId}`);
-        return Array.from(keys).slice(0, 10);
       };
 
       const buildSenderIds = (u: User): string[] => {
@@ -3485,10 +2107,8 @@ class FirestoreConnectedRepository implements IRepository {
           );
         }
 
-        // 6. Support messages addressed to this student / all students / all users
-        const studentMsgKeys = buildMessageTargetKeys(user);
-        subscribeSupportMessagesForKeys(studentMsgKeys);
-        subscribeSupportMessageReadsForUserIds(buildMessageReadUserIds(user));
+        // 6. Support messages & read receipts via TTL-cached query instead of 4-6 persistent streams
+        void this.refreshSupportInbox(false);
         return;
       }
 
@@ -3623,10 +2243,8 @@ class FirestoreConnectedRepository implements IRepository {
           );
         }
 
-        // 4. Support messages addressed to this teacher / all teachers / all users
-        const teacherMsgKeys = buildMessageTargetKeys(user);
-        subscribeSupportMessagesForKeys(teacherMsgKeys);
-        subscribeSupportMessageReadsForUserIds(buildMessageReadUserIds(user));
+        // 4. Support messages & read receipts via TTL-cached query
+        void this.refreshSupportInbox(false);
         return;
       }
 
@@ -3770,14 +2388,12 @@ class FirestoreConnectedRepository implements IRepository {
           query(collection(db, 'support_tickets'), where('senderRole', '==', 'supervisor'))
         );
 
-        // 7. Support messages addressed to supervisor / all users
-        const supervisorMsgKeys = buildMessageTargetKeys(user);
-        subscribeSupportMessagesForKeys(supervisorMsgKeys);
-        subscribeSupportMessageReadsForUserIds(buildMessageReadUserIds(user));
+        // 7. Support messages & read receipts via TTL-cached query
+        void this.refreshSupportInbox(false);
         return;
       }
 
-      // Admin (Tech Support): needs Students, Transactions, Support Tickets (no evaluations/redemptions/nominations)
+      // Admin (Tech Support): needs Students + Support Tickets/Messages live; per-student transactions load on demand
       const unsubStudents = onSnapshot(
         collection(db, 'students'),
         { includeMetadataChanges: false },
@@ -3795,7 +2411,6 @@ class FirestoreConnectedRepository implements IRepository {
               }
             });
             saveItem(STORAGE_KEYS.STUDENTS, list);
-            this.reconcileStudentPointsFromTransactions();
             this.recalculateCircleStudentCounts();
             debouncedNotifySubscribers();
           }
@@ -3803,37 +2418,6 @@ class FirestoreConnectedRepository implements IRepository {
         handleSnapshotError('students')
       );
       this.unsubscribers.push(unsubStudents);
-
-      const unsubTx = onSnapshot(
-        collection(db, 'transactions'),
-        { includeMetadataChanges: false },
-        (snapshot) => {
-          if (snapshot.metadata.hasPendingWrites) return;
-          recordSnapshotReceived(snapshot.metadata.fromCache);
-          const list: PointTransaction[] = [];
-          if (!snapshot.empty) {
-            snapshot.forEach((d) => {
-              const tx = d.data() as PointTransaction;
-              if (!tx || !tx.id || deletedDocIds.has(tx.id)) return;
-              if (isTransactionBeforeStart(tx)) {
-                const key = `transactions:${tx.id}`;
-                if (!this.purgedPreStartDocKeys.has(key)) {
-                  this.purgedPreStartDocKeys.add(key);
-                  deletedDocIds.add(tx.id);
-                  void deleteFromFirestore('transactions', tx.id);
-                }
-                return;
-              }
-              list.push(tx);
-            });
-          }
-          saveItem(STORAGE_KEYS.TRANSACTIONS, list);
-          this.reconcileStudentPointsFromTransactions();
-          debouncedNotifySubscribers();
-        },
-        handleSnapshotError('transactions')
-      );
-      this.unsubscribers.push(unsubTx);
 
       subscribeSupportTickets(collection(db, 'support_tickets'));
       subscribeSupportMessages(collection(db, 'support_messages'));
@@ -5070,7 +3654,13 @@ class FirestoreConnectedRepository implements IRepository {
     notes?: string;
     teacherName: string;
     teacherId?: string;
-  }): { success: boolean; message: string; record: EvaluationRecord; deltaPoints: number } {
+  }): {
+    success: boolean;
+    message: string;
+    record: EvaluationRecord;
+    deltaPoints: number;
+    syncPromise?: Promise<FirestoreWriteResult>;
+  } {
     const students = this.getStudents();
     const student = students.find((s) => s.id === params.studentId);
     if (!student) {
@@ -5172,8 +3762,10 @@ class FirestoreConnectedRepository implements IRepository {
       evals.unshift(evalRecord);
     }
 
+    const writePromises: Promise<FirestoreWriteResult>[] = [];
+
     saveItem(STORAGE_KEYS.EVALUATIONS, evals);
-    syncToFirestore('evaluations', evalRecord);
+    writePromises.push(syncToFirestore('evaluations', evalRecord));
 
     // Consolidate all evaluation transactions for this student and date into EXACTLY ONE deterministic doc
     const deterministicTxId = `tx_eval_${student.id}_${params.date}`;
@@ -5198,14 +3790,18 @@ class FirestoreConnectedRepository implements IRepository {
     const remainingTxs = transactions.filter((t) => !isThisDailyEvalTx(t));
     const consolidatedTxId = oldEvalTxs[0]?.id || deterministicTxId;
 
-    // Delete superseded transactions or deleted 0-point deterministic transaction
+    // Only delete transactions that actually existed (avoid pointless deletes on 0-point/absent entries)
     oldEvalTxs.forEach((t) => {
       if (totalPoints <= 0 || t.id !== consolidatedTxId) {
-        deleteFromFirestore('transactions', t.id);
+        writePromises.push(deleteFromFirestore('transactions', t.id));
       }
     });
-    if (totalPoints <= 0) {
-      deleteFromFirestore('transactions', deterministicTxId);
+    if (
+      totalPoints <= 0 &&
+      oldEvalPoints > 0 &&
+      !oldEvalTxs.some((t) => t.id === deterministicTxId)
+    ) {
+      writePromises.push(deleteFromFirestore('transactions', deterministicTxId));
     }
 
     if (totalPoints > 0) {
@@ -5222,7 +3818,7 @@ class FirestoreConnectedRepository implements IRepository {
         idempotencyKey: `daily_eval_${student.id}_${params.date}`,
       };
       remainingTxs.unshift(consolidatedTx);
-      syncToFirestore('transactions', consolidatedTx);
+      writePromises.push(syncToFirestore('transactions', consolidatedTx));
     }
 
     saveItem(STORAGE_KEYS.TRANSACTIONS, remainingTxs);
@@ -5268,9 +3864,14 @@ class FirestoreConnectedRepository implements IRepository {
 
       saveItem(STORAGE_KEYS.STUDENTS, freshStudents);
       if (studentDocChanged) {
-        syncToFirestore('students', currentTarget);
+        writePromises.push(syncToFirestore('students', currentTarget));
       }
     }
+
+    const syncPromise: Promise<FirestoreWriteResult> = Promise.all(writePromises).then((results) => {
+      const failed = results.find((r) => !r.ok);
+      return failed ? failed : { ok: true };
+    });
 
     notifySubscribers();
     return {
@@ -5278,6 +3879,7 @@ class FirestoreConnectedRepository implements IRepository {
       message: `تم حفظ تقييم ${student.name} بنجاح (${totalPoints} من 10 نقاط)`,
       record: evalRecord,
       deltaPoints: netPointsDelta,
+      syncPromise,
     };
   }
 
@@ -5285,7 +3887,12 @@ class FirestoreConnectedRepository implements IRepository {
     studentId: string;
     date: string;
     teacherName?: string;
-  }): { success: boolean; message: string; deletedRecord?: EvaluationRecord } {
+  }): {
+    success: boolean;
+    message: string;
+    deletedRecord?: EvaluationRecord;
+    syncPromise?: Promise<FirestoreWriteResult>;
+  } {
     const evals = this.getEvaluationsList();
     const toDelete = evals.filter((e) => e.studentId === params.studentId && e.date === params.date);
     const remainingEvals = evals.filter((e) => !(e.studentId === params.studentId && e.date === params.date));
@@ -5296,10 +3903,12 @@ class FirestoreConnectedRepository implements IRepository {
         : old.pointsAwarded || 0
       : 0;
 
+    const writePromises: Promise<FirestoreWriteResult>[] = [];
+
     if (toDelete.length > 0) {
       saveItem(STORAGE_KEYS.EVALUATIONS, remainingEvals);
       toDelete.forEach((oldRec) => {
-        deleteFromFirestore('evaluations', oldRec.id);
+        writePromises.push(deleteFromFirestore('evaluations', oldRec.id));
         deletedDocIds.add(oldRec.id);
       });
     }
@@ -5316,11 +3925,12 @@ class FirestoreConnectedRepository implements IRepository {
     const oldEvalTxs = transactions.filter(isThisDailyEvalTx);
     const remainingTxs = transactions.filter((t) => !isThisDailyEvalTx(t));
     oldEvalTxs.forEach((t) => {
-      deleteFromFirestore('transactions', t.id);
+      writePromises.push(deleteFromFirestore('transactions', t.id));
       deletedDocIds.add(t.id);
     });
-    // Ensure deterministic Firestore transaction doc is deleted even when Teacher did not load full transactions
-    deleteFromFirestore('transactions', deterministicTxId);
+    if (oldEvalPoints > 0 && !oldEvalTxs.some((t) => t.id === deterministicTxId)) {
+      writePromises.push(deleteFromFirestore('transactions', deterministicTxId));
+    }
     deletedDocIds.add(deterministicTxId);
     saveItem(STORAGE_KEYS.TRANSACTIONS, remainingTxs);
 
@@ -5351,12 +3961,22 @@ class FirestoreConnectedRepository implements IRepository {
       freshStudents[sIdx].consecutiveAbsences = stats.consecutiveAbsences;
       saveItem(STORAGE_KEYS.STUDENTS, freshStudents);
       if (studentDocChanged) {
-        syncToFirestore('students', freshStudents[sIdx]);
+        writePromises.push(syncToFirestore('students', freshStudents[sIdx]));
       }
     }
 
+    const syncPromise: Promise<FirestoreWriteResult> = Promise.all(writePromises).then((results) => {
+      const failed = results.find((r) => !r.ok);
+      return failed ? failed : { ok: true };
+    });
+
     notifySubscribers();
-    return { success: true, message: 'تم إلغاء التقييم ومزامنة النقاط بنجاح', deletedRecord: old };
+    return {
+      success: true,
+      message: 'تم إلغاء التقييم ومزامنة النقاط بنجاح',
+      deletedRecord: old,
+      syncPromise,
+    };
   }
 
   getEvaluationForStudentAndDate(studentId: string, date: string): EvaluationRecord | undefined {
@@ -6913,66 +5533,3 @@ class FirestoreConnectedRepository implements IRepository {
 
 // Singleton repository instance connected to Firebase
 export const repository: IRepository = new FirestoreConnectedRepository();
-
-/**
- * Helper to determine a student's attendance classification for a specific evaluation record:
- * - 2 points (or 'early') -> حاضر (+2)
- * - 1 point (or 'late') -> حاضر (+1)
- * - 0 points (or 'absent') -> غائب (0)
- * - No record -> بانتظار الرصد
- */
-export function getStudentDayAttendance(evalRecord?: EvaluationRecord | null): {
-  status: 'present' | 'absent' | 'not_recorded';
-  points: number | null;
-  label: string;
-  badgeClass: string;
-  detailLabel: string;
-} {
-  if (!evalRecord) {
-    return {
-      status: 'not_recorded',
-      points: null,
-      label: 'بانتظار الرصد',
-      badgeClass: 'bg-slate-100 text-slate-500 border-slate-200 font-bold',
-      detailLabel: 'لم يتم الرصد لهذا اليوم بعد',
-    };
-  }
-
-  const att = evalRecord.attendance;
-  const pts =
-    typeof evalRecord.attendancePoints === 'number'
-      ? evalRecord.attendancePoints
-      : att === 'early' || (att as any) === 2 || (att as any) === '2'
-      ? 2
-      : att === 'late' || (att as any) === 1 || (att as any) === '1'
-      ? 1
-      : 0;
-
-  if (pts === 2 || att === 'early') {
-    return {
-      status: 'present',
-      points: 2,
-      label: 'حاضر (2ن)',
-      badgeClass: 'bg-emerald-50 text-emerald-800 border-emerald-300 font-black',
-      detailLabel: 'حاضر (مبكر - 2 درجات)',
-    };
-  }
-
-  if (pts === 1 || att === 'late') {
-    return {
-      status: 'present',
-      points: 1,
-      label: 'حاضر (1ن)',
-      badgeClass: 'bg-teal-50 text-teal-800 border-teal-300 font-black',
-      detailLabel: 'حاضر (متأخر - 1 درجة)',
-    };
-  }
-
-  return {
-    status: 'absent',
-    points: 0,
-    label: 'غائب (0ن)',
-    badgeClass: 'bg-rose-50 text-rose-800 border-rose-300 font-black',
-    detailLabel: 'غائب (0 درجات)',
-  };
-}

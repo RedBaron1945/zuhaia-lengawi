@@ -32,11 +32,7 @@ import {
   RotateCcw,
   RefreshCw,
 } from 'lucide-react';
-import logoZuhaia from '../../assets/logo-zuhaia-transparent.png';
-import { FirestoreStatusBadge } from '../common/FirestoreStatusBadge';
 import { ExamNominationModal } from './ExamNominationModal';
-import { SupportInboxButton } from '../support/SupportInboxButton';
-import { useFirestoreSyncStatus } from '../../hooks/useFirestoreSyncStatus';
 
 interface TeacherViewProps {
   currentUser: User;
@@ -329,11 +325,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
   const [expandedStudentId, setExpandedStudentId] = useState<string | null>(null);
   const [showNominationModal, setShowNominationModal] = useState(false);
 
-  // Live sync status, 8-second undo banner, save indicator & criterion tooltip
-  const syncInfo = useFirestoreSyncStatus();
-  const syncStatusRef = useRef(syncInfo.status);
-  syncStatusRef.current = syncInfo.status;
-
+  // 8-second undo banner & unsynced queue state
   const [undoBanner, setUndoBanner] = useState<{
     message: string;
     previousDrafts: Record<string, StudentCriterionDraft>;
@@ -341,7 +333,9 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
     secondsLeft: number;
   } | null>(null);
   const unsyncedQueueRef = useRef<Map<string, PendingStudentSync>>(loadUnsyncedQueue());
-  const recentSyncedEntriesRef = useRef<Map<string, { entry: PendingStudentSync; at: number }>>(new Map());
+  const inFlightWritesRef = useRef(0);
+  const retryInFlightRef = useRef(false);
+  const mountedRetryDoneRef = useRef(false);
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'failed'>(() =>
     unsyncedQueueRef.current.size > 0 ? 'failed' : 'idle'
   );
@@ -557,67 +551,91 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
   const pendingSyncTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const pendingStudentSyncsRef = useRef<Map<string, PendingStudentSync>>(new Map());
 
-  const isConnectionOfflineOrErrored = useCallback(() => {
-    const browserOffline = typeof navigator !== 'undefined' && !navigator.onLine;
-    return browserOffline || syncStatusRef.current === 'offline' || syncStatusRef.current === 'error';
+  const isBrowserOffline = useCallback(() => {
+    return typeof navigator !== 'undefined' && !navigator.onLine;
   }, []);
 
-  const persistSingleStudentDraft = useCallback((entry: PendingStudentSync): boolean => {
-    try {
-      localStorage.removeItem(`teacher_daily_draft_${entry.circleId}_${entry.date}`);
-    } catch {
-      // ignore
-    }
-
-    const syncKey = `${entry.circleId}::${entry.date}::${entry.studentId}`;
-    const d = entry.draft;
-    const hasAny =
-      (d.attendance !== null && d.attendance !== undefined) ||
-      (d.memorization !== null && d.memorization !== undefined) ||
-      (d.revision !== null && d.revision !== undefined) ||
-      (d.discipline !== null && d.discipline !== undefined) ||
-      (d.uniform !== null && d.uniform !== undefined);
-
-    let localOk = true;
-    try {
-      if (hasAny) {
-        const res = repository.saveDailyEvaluation({
-          studentId: entry.studentId,
-          circleId: entry.circleId,
-          date: entry.date,
-          dayName: getArabicDayName(entry.date),
-          attendance: d.attendance ?? null,
-          disciplineScore: typeof d.discipline === 'number' ? d.discipline : null,
-          uniformScore: typeof d.uniform === 'number' ? d.uniform : null,
-          memorizationScore: typeof d.memorization === 'number' ? d.memorization : null,
-          revisionScore: typeof d.revision === 'number' ? d.revision : null,
-          teacherName: entry.teacherName,
-          teacherId: entry.teacherId,
-        });
-        localOk = res.success;
-      } else {
-        const res = repository.deleteDailyEvaluation({
-          studentId: entry.studentId,
-          date: entry.date,
-          teacherName: entry.teacherName,
-        });
-        localOk = res.success;
+  const persistSingleStudentDraft = useCallback(
+    async (
+      entry: PendingStudentSync
+    ): Promise<{ ok: boolean; errorCode?: string; errorMessage?: string }> => {
+      try {
+        localStorage.removeItem(`teacher_daily_draft_${entry.circleId}_${entry.date}`);
+      } catch {
+        // ignore
       }
-    } catch {
-      localOk = false;
-    }
 
-    if (!localOk || isConnectionOfflineOrErrored()) {
-      unsyncedQueueRef.current.set(syncKey, entry);
+      const syncKey = `${entry.circleId}::${entry.date}::${entry.studentId}`;
+      const d = entry.draft;
+      const hasAny =
+        (d.attendance !== null && d.attendance !== undefined) ||
+        (d.memorization !== null && d.memorization !== undefined) ||
+        (d.revision !== null && d.revision !== undefined) ||
+        (d.discipline !== null && d.discipline !== undefined) ||
+        (d.uniform !== null && d.uniform !== undefined);
+
+      let localOk = true;
+      let syncPromise: Promise<{ ok: boolean; errorCode?: string; errorMessage?: string }> | undefined;
+
+      try {
+        if (hasAny) {
+          const res = repository.saveDailyEvaluation({
+            studentId: entry.studentId,
+            circleId: entry.circleId,
+            date: entry.date,
+            dayName: getArabicDayName(entry.date),
+            attendance: d.attendance ?? null,
+            disciplineScore: typeof d.discipline === 'number' ? d.discipline : null,
+            uniformScore: typeof d.uniform === 'number' ? d.uniform : null,
+            memorizationScore: typeof d.memorization === 'number' ? d.memorization : null,
+            revisionScore: typeof d.revision === 'number' ? d.revision : null,
+            teacherName: entry.teacherName,
+            teacherId: entry.teacherId,
+          });
+          localOk = res.success;
+          syncPromise = res.syncPromise;
+        } else {
+          const res = repository.deleteDailyEvaluation({
+            studentId: entry.studentId,
+            date: entry.date,
+            teacherName: entry.teacherName,
+          });
+          localOk = res.success;
+          syncPromise = res.syncPromise;
+        }
+      } catch {
+        localOk = false;
+      }
+
+      if (!localOk || isBrowserOffline()) {
+        unsyncedQueueRef.current.set(syncKey, entry);
+        saveUnsyncedQueue(unsyncedQueueRef.current);
+        return {
+          ok: false,
+          errorCode: isBrowserOffline() ? 'unavailable' : 'local_error',
+        };
+      }
+
+      if (syncPromise) {
+        inFlightWritesRef.current += 1;
+        try {
+          const writeRes = await syncPromise;
+          if (!writeRes.ok) {
+            unsyncedQueueRef.current.set(syncKey, entry);
+            saveUnsyncedQueue(unsyncedQueueRef.current);
+            return writeRes;
+          }
+        } finally {
+          inFlightWritesRef.current = Math.max(0, inFlightWritesRef.current - 1);
+        }
+      }
+
+      unsyncedQueueRef.current.delete(syncKey);
       saveUnsyncedQueue(unsyncedQueueRef.current);
-      return false;
-    }
-
-    unsyncedQueueRef.current.delete(syncKey);
-    saveUnsyncedQueue(unsyncedQueueRef.current);
-    recentSyncedEntriesRef.current.set(syncKey, { entry, at: Date.now() });
-    return true;
-  }, [isConnectionOfflineOrErrored]);
+      return { ok: true };
+    },
+    [isBrowserOffline]
+  );
 
   const flushPendingSyncs = useCallback(() => {
     pendingSyncTimersRef.current.forEach((timerId) => clearTimeout(timerId));
@@ -628,20 +646,21 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
     pendingStudentSyncsRef.current.clear();
 
     isLocalActionRef.current = true;
-    let allSynced = true;
-    entries.forEach((entry) => {
-      if (!persistSingleStudentDraft(entry)) {
-        allSynced = false;
+    setSaveStatus('saving');
+    void Promise.all(entries.map((entry) => persistSingleStudentDraft(entry))).then((results) => {
+      const anyFailed = results.some((r) => !r.ok);
+      if (anyFailed || unsyncedQueueRef.current.size > 0) {
+        setSaveStatus('failed');
+      } else if (pendingStudentSyncsRef.current.size === 0 && inFlightWritesRef.current === 0) {
+        setSaveStatus('saved');
       }
+      setTick((t) => t + 1);
     });
-    setSaveStatus(allSynced && unsyncedQueueRef.current.size === 0 ? 'saved' : 'failed');
-    setTick((t) => t + 1);
   }, [persistSingleStudentDraft]);
 
   const retryUnsyncedEntries = useCallback(
-    (manual = false) => {
-      const browserOffline = typeof navigator !== 'undefined' && !navigator.onLine;
-      if (browserOffline) {
+    async (manual = false) => {
+      if (isBrowserOffline()) {
         setSaveStatus('failed');
         if (manual) {
           showToast('لا يوجد اتصال حالياً — تعديلاتك محفوظة محلياً وستُزامن تلقائياً عند عودة الاتصال', 'info');
@@ -649,7 +668,9 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
         return;
       }
 
-      // First flush any pending debounced edits
+      if (retryInFlightRef.current) return;
+
+      // First flush any pending debounced edits into the queue
       pendingSyncTimersRef.current.forEach((timerId) => clearTimeout(timerId));
       pendingSyncTimersRef.current.clear();
       pendingStudentSyncsRef.current.forEach((entry, key) => {
@@ -662,61 +683,54 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
         return;
       }
 
+      retryInFlightRef.current = true;
       setSaveStatus('saving');
       const entries = Array.from(unsyncedQueueRef.current.values());
-      // Temporarily allow retry even if syncStatusRef was 'error' (user explicitly retrying while online)
-      const prevStatus = syncStatusRef.current;
-      if (prevStatus === 'error') {
-        syncStatusRef.current = 'connected';
-      }
 
-      isLocalActionRef.current = true;
-      let allSynced = true;
-      entries.forEach((entry) => {
-        if (!persistSingleStudentDraft(entry)) {
-          allSynced = false;
+      try {
+        isLocalActionRef.current = true;
+        const results = await Promise.all(entries.map((entry) => persistSingleStudentDraft(entry)));
+        const firstFailure = results.find((r) => !r.ok);
+
+        if (!firstFailure && unsyncedQueueRef.current.size === 0) {
+          setSaveStatus('saved');
+          setTick((t) => t + 1);
+          if (manual) {
+            showToast('تم حفظ ومزامنة جميع التعديلات بنجاح', 'success');
+          }
+        } else {
+          setSaveStatus('failed');
+          if (manual) {
+            if (firstFailure?.errorCode === 'unauthenticated') {
+              showToast('انتهت جلسة تسجيل الدخول — يرجى تسجيل الخروج ثم الدخول مجدداً للحفظ في السحابة', 'error');
+            } else if (firstFailure?.errorCode === 'permission-denied') {
+              showToast('تعذر الحفظ على الخادم بسبب صلاحيات الحساب — يرجى إعادة تسجيل الدخول والمحاولة مرة أخرى', 'error');
+            } else {
+              showToast('تعذرت المزامنة مع الخادم حالياً — تعديلاتك محفوظة محلياً', 'error');
+            }
+          }
         }
-      });
-
-      if (allSynced && unsyncedQueueRef.current.size === 0) {
-        setSaveStatus('saved');
-        setTick((t) => t + 1);
-      } else {
-        setSaveStatus('failed');
+      } finally {
+        retryInFlightRef.current = false;
       }
     },
-    [persistSingleStudentDraft, showToast]
+    [isBrowserOffline, persistSingleStudentDraft, showToast]
   );
 
-  // Detect Firestore sync errors or disconnect shortly after local writes, and auto-sync upon reconnect
+  // Attempt one recovery sync on mount if there are leftover unsynced edits from a prior offline session
   useEffect(() => {
-    const now = Date.now();
-    if (syncInfo.status === 'offline' || syncInfo.status === 'error') {
-      let movedAny = false;
-      recentSyncedEntriesRef.current.forEach(({ entry, at }, key) => {
-        if (now - at <= 15000) {
-          unsyncedQueueRef.current.set(key, entry);
-          movedAny = true;
-        }
-      });
-      if (movedAny) {
-        saveUnsyncedQueue(unsyncedQueueRef.current);
-      }
-      if (unsyncedQueueRef.current.size > 0 || pendingStudentSyncsRef.current.size > 0 || movedAny) {
-        setSaveStatus('failed');
-      }
-    } else if (syncInfo.status === 'connected' && syncInfo.isOnline) {
-      if (unsyncedQueueRef.current.size > 0) {
-        retryUnsyncedEntries(false);
-      }
+    if (mountedRetryDoneRef.current) return;
+    mountedRetryDoneRef.current = true;
+    if (unsyncedQueueRef.current.size > 0 && !isBrowserOffline()) {
+      void retryUnsyncedEntries(false);
     }
-  }, [syncInfo.status, syncInfo.isOnline, retryUnsyncedEntries]);
+  }, [isBrowserOffline, retryUnsyncedEntries]);
 
-  // Listen to browser online/offline transitions for immediate local feedback & auto-sync
+  // Listen to browser online/offline transitions for immediate local feedback & one-shot auto-sync
   useEffect(() => {
     const handleOnline = () => {
       if (unsyncedQueueRef.current.size > 0 || pendingStudentSyncsRef.current.size > 0) {
-        retryUnsyncedEntries(false);
+        void retryUnsyncedEntries(false);
       }
     };
     const handleOffline = () => {
@@ -754,11 +768,11 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
       draft: studentDraft,
     };
 
-    // If already offline, persist locally right away and surface the retry indicator immediately
-    if (isConnectionOfflineOrErrored()) {
+    // Only bypass remote write when the device browser is actually offline
+    if (isBrowserOffline()) {
       pendingStudentSyncsRef.current.delete(syncKey);
       isLocalActionRef.current = true;
-      persistSingleStudentDraft(entry);
+      void persistSingleStudentDraft(entry);
       setSaveStatus('failed');
       setTick((t) => t + 1);
       return;
@@ -774,13 +788,18 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
       if (!pending) return;
 
       isLocalActionRef.current = true;
-      const synced = persistSingleStudentDraft(pending);
-      if (!synced || unsyncedQueueRef.current.size > 0) {
-        setSaveStatus('failed');
-      } else if (pendingStudentSyncsRef.current.size === 0) {
-        setSaveStatus('saved');
-      }
-      setTick((t) => t + 1);
+      void persistSingleStudentDraft(pending).then((writeRes) => {
+        // Ignore stale failure/success if user tapped this same student again while writing
+        if (pendingStudentSyncsRef.current.has(syncKey)) {
+          return;
+        }
+        if (!writeRes.ok || unsyncedQueueRef.current.size > 0) {
+          setSaveStatus('failed');
+        } else if (pendingStudentSyncsRef.current.size === 0 && inFlightWritesRef.current === 0) {
+          setSaveStatus('saved');
+        }
+        setTick((t) => t + 1);
+      });
     }, EVAL_SYNC_DEBOUNCE_MS);
 
     pendingSyncTimersRef.current.set(syncKey, timer);
@@ -936,30 +955,39 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
     }
 
     isLocalActionRef.current = true;
+    setSaveStatus('saving');
 
     const studentsToProcess = targetStudentId
       ? allCircleStudents.filter((s) => s.id === targetStudentId)
       : allCircleStudents;
 
-    let allSynced = true;
+    const tasks: Promise<{ ok: boolean }>[] = [];
     studentsToProcess.forEach((student) => {
       const d = updatedDrafts[student.id];
       if (!d) return;
       const targetCircleObj =
         activeTeacherCircles.find((c) => c.id === student.circleId) || selectedCircle;
-      const ok = persistSingleStudentDraft({
-        studentId: student.id,
-        circleId: student.circleId || selectedCircle.id,
-        date: selectedDate,
-        teacherName: targetCircleObj.teacherName,
-        teacherId: targetCircleObj.teacherId,
-        draft: d,
-      });
-      if (!ok) allSynced = false;
+      tasks.push(
+        persistSingleStudentDraft({
+          studentId: student.id,
+          circleId: student.circleId || selectedCircle.id,
+          date: selectedDate,
+          teacherName: targetCircleObj.teacherName,
+          teacherId: targetCircleObj.teacherId,
+          draft: d,
+        })
+      );
     });
 
-    setSaveStatus(allSynced && unsyncedQueueRef.current.size === 0 ? 'saved' : 'failed');
-    setTick((t) => t + 1);
+    void Promise.all(tasks).then((results) => {
+      const anyFailed = results.some((r) => !r.ok);
+      if (anyFailed || unsyncedQueueRef.current.size > 0) {
+        setSaveStatus('failed');
+      } else if (pendingStudentSyncsRef.current.size === 0 && inFlightWritesRef.current === 0) {
+        setSaveStatus('saved');
+      }
+      setTick((t) => t + 1);
+    });
   };
 
   // Action to reset/clear evaluation for a student completely (debounced)
@@ -1201,37 +1229,26 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
     <div className="pb-10 max-w-3xl mx-auto px-3 sm:px-4 pt-2.5 space-y-3 text-right overflow-visible">
       {/* Merged Card containing Circle Info AND Date Controls */}
       <div className="bg-white rounded-3xl border border-slate-200/90 p-3.5 shadow-xs space-y-3">
-        {/* Top: Circle Info + Teacher Name (wrapping, never truncated) + Disconnected Badge + Inbox + Menu */}
+        {/* Top: Circle Info + Teacher Name + Menu */}
         <div className="flex items-start justify-between gap-2 pb-2.5 border-b border-slate-100">
-          <div className="flex items-start gap-2.5 min-w-0 flex-1">
-            <img
-              src={logoZuhaia}
-              alt="شعار المسجد"
-              className="h-8 w-auto object-contain shrink-0 mt-0.5"
-              loading="eager"
-            />
-            <div className="flex flex-col min-w-0 flex-1">
-              <div className="flex items-center gap-1.5 flex-wrap">
-                <span className="font-extrabold text-[15px] sm:text-base text-slate-900 break-words leading-snug">
-                  {activeTeacherCircles.length > 1
-                    ? activeTeacherCircles.map((c) => c.name).join(' · ')
-                    : selectedCircle.name}
-                </span>
-                <span className="text-[11px] px-2 py-0.5 rounded-full font-bold tabular-nums bg-teal-50 text-teal-800 border border-teal-200 shrink-0">
-                  {allCircleStudents.length} {formatArabicStudentsCount(allCircleStudents.length)}
-                </span>
-              </div>
-              <span className="text-xs font-bold text-slate-500 break-words leading-snug mt-0.5">
-                المعلم: {selectedCircle.teacherName}
+          <div className="flex flex-col min-w-0 flex-1">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <span className="font-extrabold text-[15px] sm:text-base text-slate-900 break-words leading-snug">
+                {activeTeacherCircles.length > 1
+                  ? activeTeacherCircles.map((c) => c.name).join(' · ')
+                  : selectedCircle.name}
+              </span>
+              <span className="text-[11px] px-2 py-0.5 rounded-full font-bold tabular-nums bg-teal-50 text-teal-800 border border-teal-200 shrink-0">
+                {allCircleStudents.length} {formatArabicStudentsCount(allCircleStudents.length)}
               </span>
             </div>
+            <span className="text-xs font-bold text-slate-500 break-words leading-snug mt-0.5">
+              المعلم: {selectedCircle.teacherName}
+            </span>
           </div>
 
-          {/* Top Actions: Disconnected-only Status Badge + Support Inbox + Menu */}
+          {/* Circle Actions Menu */}
           <div className="flex items-center gap-1.5 shrink-0">
-            <FirestoreStatusBadge compact />
-            <SupportInboxButton className="bg-slate-50 border border-slate-200" />
-
             {/* Header ⋮ Menu */}
             <div ref={headerMenuRef} className="relative shrink-0">
               <button
@@ -1451,7 +1468,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
           </div>
 
           {/* Sticky Counter + Fixed Save Status + Filter Chips Bar */}
-          <div className="sticky top-0 z-30 -mx-3 sm:-mx-4 px-3 sm:px-4 py-2 bg-slate-50/95 backdrop-blur-md border-b border-slate-200/90 space-y-2">
+          <div className="sticky top-14 md:top-16 z-30 -mx-3 sm:-mx-4 px-3 sm:px-4 py-2 bg-slate-50/95 backdrop-blur-md border-b border-slate-200/90 space-y-2">
             {/* Row 1: Pure-Info Recording Counter + Fixed-Position Save Status */}
             <div className="flex items-center justify-between gap-2 min-h-[28px]">
               <span
@@ -1475,7 +1492,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
               {saveStatus === 'failed' && (
                 <button
                   type="button"
-                  onClick={() => retryUnsyncedEntries(true)}
+                  onClick={() => void retryUnsyncedEntries(true)}
                   className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-[11px] font-black cursor-pointer active:scale-95 transition-all shrink-0"
                   title="تعديلاتك محفوظة محلياً — انقر لإعادة المحاولة"
                 >

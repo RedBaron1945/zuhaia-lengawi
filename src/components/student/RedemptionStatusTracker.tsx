@@ -108,8 +108,8 @@ export const RedemptionStatusTracker: React.FC<RedemptionStatusTrackerProps> = (
             imageUrl={reward?.imageUrl}
             emoji={request.rewardEmoji}
             alt={request.rewardTitle}
-            className="w-12 h-12 rounded-xl"
-            emojiClassName="text-2xl"
+            className="w-14 h-14 sm:w-16 sm:h-16 rounded-2xl"
+            emojiClassName="text-2xl sm:text-3xl"
           />
           <div className="min-w-0">
             <h4 className="text-sm font-bold text-slate-900 truncate">{request.rewardTitle}</h4>

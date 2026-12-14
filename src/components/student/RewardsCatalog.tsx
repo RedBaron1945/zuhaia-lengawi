@@ -20,7 +20,7 @@ export const RewardsCatalog: React.FC<RewardsCatalogProps> = ({ student, onRedee
   const { showToast } = useToast();
 
   useEffect(() => {
-    void repository.refreshRewards(true);
+    void repository.refreshRewards(false);
   }, []);
 
   // Read live values on render (parent StudentView subscribes to repository updates)
@@ -82,10 +82,10 @@ export const RewardsCatalog: React.FC<RewardsCatalogProps> = ({ student, onRedee
     <div className="space-y-6">
       {/* Redeemed Reward Status Tracking Section */}
       {sortedRedemptions.length > 0 && (
-        <section aria-label="حالة المكافآت المستردة" className="space-y-3">
+        <section aria-label="حالة طلبات المتجر" className="space-y-3">
           <div className="flex items-center justify-between gap-2 px-1">
             <div>
-              <h3 className="text-sm font-extrabold text-slate-900">متابعة حالة المكافآت</h3>
+              <h3 className="text-sm font-extrabold text-slate-900">متابعة حالة طلبات المتجر</h3>
               <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
                 {activeRedemptions.length > 0
                   ? `${activeRedemptions.length} ${
@@ -128,10 +128,10 @@ export const RewardsCatalog: React.FC<RewardsCatalogProps> = ({ student, onRedee
       )}
 
       {/* Rewards Grid */}
-      <section aria-label="كتالوج المكافآت المتاحة" className="space-y-3">
+      <section aria-label="المتجر" className="space-y-3">
         {sortedRedemptions.length > 0 && (
           <div className="px-1">
-            <h3 className="text-sm font-extrabold text-slate-900">المكافآت المتاحة للاسترداد</h3>
+            <h3 className="text-sm font-extrabold text-slate-900">المعروض في المتجر</h3>
           </div>
         )}
 
@@ -160,33 +160,35 @@ export const RewardsCatalog: React.FC<RewardsCatalogProps> = ({ student, onRedee
                   }`}
                 >
                   <div>
-                    {/* Reward Top Strip */}
-                    <div className="flex items-start justify-between gap-3 mb-2.5">
+                    {/* Centered Large Reward Showcase & Points Cost */}
+                    <div className="flex flex-col items-center text-center mb-3">
                       <RewardVisual
                         imageUrl={reward.imageUrl}
                         emoji={reward.emoji}
                         alt={reward.title}
-                        className="w-16 h-16 rounded-2xl shadow-xs"
-                        emojiClassName="text-3xl"
+                        className="w-44 h-44 sm:w-48 sm:h-48 rounded-2xl shadow-sm"
+                        emojiClassName="text-6xl"
                       />
-                      <div className="flex flex-col items-end">
-                        <span className="text-base font-extrabold text-teal-900 tabular-nums flex items-center gap-1">
+                      <div className="mt-2.5 flex items-baseline justify-center gap-1 tabular-nums">
+                        <span className="text-lg font-black text-teal-900">
                           {reward.costPoints}
-                          <span className="text-xs font-bold text-slate-500">نقطة</span>
                         </span>
+                        <span className="text-xs font-bold text-slate-500">نقطة</span>
                       </div>
+                      <h4 className="text-sm font-extrabold text-slate-900 mt-1.5">
+                        {reward.title}
+                      </h4>
+                      {reward.description && (
+                        <p className="text-xs text-slate-500 leading-relaxed mt-1 line-clamp-2">
+                          {reward.description}
+                        </p>
+                      )}
                     </div>
-
-                    {/* Title & Description */}
-                    <h4 className="text-sm font-bold text-slate-900 mb-1">{reward.title}</h4>
-                    <p className="text-xs text-slate-500 leading-relaxed mb-3 line-clamp-2">
-                      {reward.description}
-                    </p>
 
                     {/* Points deficit notice if not enough points */}
                     {!canAfford && (
-                      <div className="flex items-center justify-end text-[11px] mb-3 pt-2 border-t border-slate-100">
-                        <span className="text-amber-700 font-semibold flex items-center gap-1">
+                      <div className="flex items-center justify-center text-[11px] mb-3 pt-2 border-t border-slate-100">
+                        <span className="text-amber-700 font-semibold">
                           ينقصك {reward.costPoints - student.currentPoints} نقطة
                         </span>
                       </div>

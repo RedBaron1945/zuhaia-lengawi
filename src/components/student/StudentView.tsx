@@ -80,7 +80,7 @@ export const StudentView: React.FC<StudentViewProps> = ({ currentUser }) => {
             activeTab === 'rewards' ? 'bg-teal-700 text-white shadow-xs' : 'text-slate-600 hover:text-slate-900'
           }`}
         >
-          المكافآت
+          المتجر
         </button>
         <button
           onClick={() => setActiveTab('history')}

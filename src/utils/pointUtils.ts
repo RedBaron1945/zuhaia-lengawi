@@ -13,14 +13,14 @@ export function formatOfficialActorName(name?: string | null, role?: string): st
   return trimmed;
 }
 
-export interface DailyPointsChip {
+interface DailyPointsChip {
   label: string;
   amount: number;
   type: string;
   badgeClass: string;
 }
 
-export interface EvaluationCriterionDetail {
+interface EvaluationCriterionDetail {
   key: 'attendance' | 'memorization' | 'revision' | 'discipline' | 'uniform';
   label: string;
   level: string;
@@ -54,7 +54,7 @@ export interface DailyPointsGroup {
  * Parses daily evaluation string to extract structured ratings for each criterion:
  * e.g. "حضور مبكر (2ن)، انضباط 1ن، زي 0ن، حفظ 1ن، مراجعة 1ن"
  */
-export function parseEvaluationBreakdown(reasonText: string): EvaluationCriterionDetail[] | undefined {
+function parseEvaluationBreakdown(reasonText: string): EvaluationCriterionDetail[] | undefined {
   if (!reasonText || (!reasonText.includes('تقييم يوم') && !reasonText.includes('حضور'))) {
     return undefined;
   }

@@ -23,7 +23,7 @@ export const RewardsManagement: React.FC<RewardsManagementProps> = ({ adminUser,
     const unsub = subscribeToDataChanges(() => {
       setRewards(repository.getRewards());
     });
-    void repository.refreshRewards(true);
+    void repository.refreshRewards(false);
     return unsub;
   }, []);
 
@@ -172,7 +172,7 @@ export const RewardsManagement: React.FC<RewardsManagementProps> = ({ adminUser,
     <div className="space-y-3">
       {/* Top action row */}
       <div className="flex items-center justify-between">
-        <h3 className="text-xs font-extrabold text-slate-800">كتالوج المكافآت والحوافز</h3>
+        <h3 className="text-xs font-extrabold text-slate-800">عناصر المتجر</h3>
         <button
           onClick={handleOpenAdd}
           className="min-h-[40px] px-3.5 rounded-xl bg-indigo-900 hover:bg-indigo-950 text-white font-bold text-xs flex items-center gap-1.5 shadow-xs cursor-pointer"
@@ -192,45 +192,44 @@ export const RewardsManagement: React.FC<RewardsManagementProps> = ({ adminUser,
             }`}
           >
             <div>
-              <div className="flex items-start justify-between gap-2 mb-2">
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <RewardVisual
-                    imageUrl={reward.imageUrl}
-                    emoji={reward.emoji}
-                    alt={reward.title}
-                    className="w-14 h-14 rounded-2xl"
-                    emojiClassName="text-2xl"
-                  />
-                  <div className="min-w-0">
-                    <h4 className="text-sm font-extrabold text-slate-900 truncate">{reward.title}</h4>
-                    <span className="text-xs font-black text-teal-800 tabular-nums">
-                      {reward.costPoints} نقطة
-                    </span>
-                  </div>
-                </div>
-
+              <div className="flex items-center justify-between gap-2 text-[11px] pb-2.5 mb-3 border-b border-slate-100 tabular-nums">
+                <span className="text-slate-500 font-semibold">
+                  المتبقي: {reward.remainingQuantity} / {reward.totalQuantity}
+                </span>
                 <span
-                  className={`text-[10px] font-bold px-2 py-0.5 rounded-full shrink-0 ${
-                    reward.available
-                      ? 'bg-teal-50 text-teal-800 border border-teal-200'
-                      : 'bg-slate-200 text-slate-600'
+                  className={`font-extrabold ${
+                    reward.available ? 'text-teal-700' : 'text-slate-500'
                   }`}
                 >
                   {reward.available ? 'متاح للاسترداد' : 'معطل'}
                 </span>
               </div>
 
-              <p className="text-xs text-slate-500 leading-relaxed mb-3 line-clamp-2">
-                {reward.description}
-              </p>
-
-              <div className="text-[11px] text-slate-500 flex items-center justify-between pt-2 border-t border-slate-100 mb-3">
-                <span>المتبقي: {reward.remainingQuantity} / {reward.totalQuantity}</span>
+              <div className="flex flex-col items-center text-center mb-3">
+                <RewardVisual
+                  imageUrl={reward.imageUrl}
+                  emoji={reward.emoji}
+                  alt={reward.title}
+                  className="w-40 h-40 sm:w-44 sm:h-44 rounded-2xl shadow-sm"
+                  emojiClassName="text-6xl"
+                />
+                <div className="mt-2.5 flex items-baseline justify-center gap-1 tabular-nums">
+                  <span className="text-base font-black text-teal-800">{reward.costPoints}</span>
+                  <span className="text-xs font-bold text-slate-500">نقطة</span>
+                </div>
+                <h4 className="text-sm font-extrabold text-slate-900 mt-1.5 leading-snug break-words">
+                  {reward.title}
+                </h4>
+                {reward.description && (
+                  <p className="text-xs text-slate-500 leading-relaxed mt-1 line-clamp-2">
+                    {reward.description}
+                  </p>
+                )}
               </div>
             </div>
 
             {/* Actions */}
-            <div className="flex items-center justify-between pt-1">
+            <div className="flex items-center justify-between gap-2 flex-wrap pt-1">
               <button
                 onClick={() => handleToggleAvailable(reward)}
                 className={`text-xs font-bold px-3 py-1.5 rounded-lg border min-h-[36px] flex items-center gap-1 cursor-pointer ${
@@ -310,20 +309,20 @@ export const RewardsManagement: React.FC<RewardsManagementProps> = ({ adminUser,
                 />
 
                 {imageUrl ? (
-                  <div className="flex items-center gap-3 p-2.5 rounded-2xl border border-slate-200 bg-slate-50/70">
+                  <div className="flex flex-col items-center gap-3 p-3 rounded-2xl border border-slate-200 bg-slate-50/70">
                     <RewardVisual
                       imageUrl={imageUrl}
                       emoji={emoji}
                       alt={title || 'صورة المكافأة'}
-                      className="w-16 h-16 rounded-xl"
-                      emojiClassName="text-2xl"
+                      className="w-32 h-32 rounded-2xl shadow-sm"
+                      emojiClassName="text-5xl"
                     />
-                    <div className="flex-1 min-w-0 flex flex-col gap-1.5">
+                    <div className="w-full grid grid-cols-2 gap-2">
                       <button
                         type="button"
                         disabled={isProcessingImage}
                         onClick={() => fileInputRef.current?.click()}
-                        className="w-full min-h-[38px] px-3 rounded-xl bg-white hover:bg-slate-100 border border-slate-200 text-slate-800 text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60 transition-colors"
+                        className="min-h-[40px] px-3 rounded-xl bg-white hover:bg-slate-100 border border-slate-200 text-slate-800 text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60 transition-colors"
                       >
                         {isProcessingImage ? (
                           <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -336,7 +335,7 @@ export const RewardsManagement: React.FC<RewardsManagementProps> = ({ adminUser,
                         type="button"
                         disabled={isProcessingImage}
                         onClick={() => setImageUrl('')}
-                        className="w-full min-h-[34px] px-3 rounded-xl text-rose-600 hover:bg-rose-50 text-[11px] font-bold inline-flex items-center justify-center gap-1 cursor-pointer transition-colors"
+                        className="min-h-[40px] px-3 rounded-xl text-rose-600 bg-white hover:bg-rose-50 border border-rose-200 text-xs font-bold inline-flex items-center justify-center gap-1 cursor-pointer transition-colors"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                         <span>إزالة الصورة</span>

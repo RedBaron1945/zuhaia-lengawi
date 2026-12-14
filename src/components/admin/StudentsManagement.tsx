@@ -41,7 +41,7 @@ import {
 
 import { hasMissingStudentData } from '../../utils/studentDataUtils';
 
-export interface PendingTicketStudentAction {
+interface PendingTicketStudentAction {
   ticketId: string;
   type: 'add' | 'delete';
   studentName: string;

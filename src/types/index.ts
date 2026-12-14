@@ -84,7 +84,7 @@ export interface Circle {
   room?: string;
 }
 
-export type TransactionType =
+type TransactionType =
   | 'attendance'
   | 'memorization'
   | 'revision'
@@ -122,7 +122,7 @@ export interface Reward {
   expiresAt?: string;
 }
 
-export type RedemptionStatus = 'pending' | 'approved' | 'ready' | 'delivered' | 'rejected';
+type RedemptionStatus = 'pending' | 'approved' | 'ready' | 'delivered' | 'rejected';
 
 export interface RedemptionRequest {
   id: string;
@@ -141,7 +141,7 @@ export interface RedemptionRequest {
   refunded?: boolean;
 }
 
-export type AttendanceStatus = 'present' | 'absent' | 'excused';
+type AttendanceStatus = 'present' | 'absent' | 'excused';
 
 export interface AttendanceRecord {
   id: string;
@@ -156,7 +156,7 @@ export interface AttendanceRecord {
   timestamp: string;
 }
 
-export type AttendanceType = 'early' | 'late' | 'absent';
+type AttendanceType = 'early' | 'late' | 'absent';
 
 export interface EvaluationRecord {
   id: string;
@@ -281,7 +281,7 @@ export const getBranchById = (id: string): ExamBranchOption => {
   return EXAM_BRANCHES.find((b) => b.id === id) || EXAM_BRANCHES.find((b) => b.id === 'branch_1') || EXAM_BRANCHES[0];
 };
 
-export const getBranchByPartsCount = (count: number): ExamBranchOption => {
+const getBranchByPartsCount = (count: number): ExamBranchOption => {
   return (
     EXAM_BRANCHES.find((b) => b.group !== 'noorania' && b.partsCount === count) || {
       id: `custom_${count}`,
