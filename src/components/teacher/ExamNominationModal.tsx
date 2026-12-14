@@ -12,6 +12,7 @@ import {
   formatNominationBranchLabel,
 } from '../../types';
 import { repository, subscribeToDataChanges } from '../../services/storageService';
+import { normalizeCircleId } from '../../data/mockData';
 import { useToast } from '../../context/ToastContext';
 import {
   X,
@@ -186,7 +187,6 @@ export const ExamNominationModal: React.FC<ExamNominationModalProps> = ({
 }) => {
   const { showToast } = useToast();
   const [activeTab, setActiveTab] = useState<'nominate' | 'status'>('nominate');
-  const [statusFilter, setStatusFilter] = useState<'all' | ExamNominationStatus>('all');
   const [search, setSearch] = useState('');
   const [showSelectedOnly, setShowSelectedOnly] = useState(false);
   const [drafts, setDrafts] = useState<Record<string, StudentNominationDraft>>({});
@@ -209,6 +209,12 @@ export const ExamNominationModal: React.FC<ExamNominationModalProps> = ({
     return unsub;
   }, []);
 
+  useEffect(() => {
+    if (isOpen) {
+      void repository.refreshExamNominations(false);
+    }
+  }, [isOpen]);
+
   // Scroll bottom sheet to top (showing «النورانية» first) whenever opened
   useEffect(() => {
     if (branchSheetStudentId && sheetBodyRef.current) {
@@ -222,15 +228,19 @@ export const ExamNominationModal: React.FC<ExamNominationModalProps> = ({
   );
 
   const activeStudents = useMemo(
-    () => (students || []).filter((s) => s.active),
+    () => (students || []).filter((s) => s.active !== false),
     [students]
   );
 
   const nominationsByStudent = useMemo(() => {
-    const all = repository.getExamNominations();
+    const all = [...repository.getExamNominations()].sort(
+      (a, b) =>
+        (new Date(b.createdAt || b.requestDate || 0).getTime() || 0) -
+        (new Date(a.createdAt || a.requestDate || 0).getTime() || 0)
+    );
     const latestMap = new Map<string, ExamNomination>();
     const completedMap = new Map<string, ExamNomination[]>();
-    const circleIdSet = new Set(effectiveCircles.map((c) => c.id));
+    const circleIdSet = new Set(effectiveCircles.map((c) => normalizeCircleId(c.id)));
     const studentIdSet = new Set(activeStudents.map((s) => s.id));
     const sentList: ExamNomination[] = [];
 
@@ -243,22 +253,22 @@ export const ExamNominationModal: React.FC<ExamNominationModalProps> = ({
         list.push(nom);
         completedMap.set(nom.studentId, list);
       }
-      if (circleIdSet.has(nom.circleId) || studentIdSet.has(nom.studentId)) {
+      if (
+        (nom.circleId && circleIdSet.has(normalizeCircleId(nom.circleId))) ||
+        studentIdSet.has(nom.studentId)
+      ) {
         sentList.push(nom);
       }
     }
 
     sentList.sort(
-      (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+      (a, b) =>
+        (new Date(b.createdAt || b.requestDate || 0).getTime() || 0) -
+        (new Date(a.createdAt || a.requestDate || 0).getTime() || 0)
     );
 
     return { latestMap, completedMap, sentList };
   }, [dataVersion, isOpen, effectiveCircles, activeStudents]);
-
-  const filteredSentNominations = useMemo(() => {
-    if (statusFilter === 'all') return nominationsByStudent.sentList;
-    return nominationsByStudent.sentList.filter((n) => n.status === statusFilter);
-  }, [nominationsByStudent.sentList, statusFilter]);
 
   const studentMemoInfo = useMemo(() => {
     const map = new Map<
@@ -523,7 +533,7 @@ export const ExamNominationModal: React.FC<ExamNominationModalProps> = ({
           </button>
         </div>
 
-        {/* Mode Switcher: ترشيح جديد vs الاستعلام عن الحالة */}
+        {/* Mode Switcher: ترشيح جديد vs متابعة الترشيح */}
         <div className="px-3.5 py-2 border-b border-slate-100 bg-slate-50/80 grid grid-cols-2 gap-2 shrink-0">
           <button
             type="button"
@@ -548,7 +558,7 @@ export const ExamNominationModal: React.FC<ExamNominationModalProps> = ({
             }`}
           >
             <ClipboardList className="w-4 h-4 shrink-0" />
-            <span>الاستعلام عن الحالة</span>
+            <span>متابعة الترشيح</span>
             {nominationsByStudent.sentList.length > 0 && (
               <span
                 className={`px-1.5 py-0.5 rounded-md text-[10.5px] font-black leading-none ${
@@ -565,67 +575,31 @@ export const ExamNominationModal: React.FC<ExamNominationModalProps> = ({
 
         {activeTab === 'status' ? (
           <>
-            {/* Status Filter Chips */}
-            {nominationsByStudent.sentList.length > 0 && (
-              <div className="px-3.5 py-2 border-b border-slate-100 bg-white flex items-center gap-1.5 overflow-x-auto no-scrollbar shrink-0">
-                {(
-                  [
-                    { id: 'all', label: `الكل (${nominationsByStudent.sentList.length})` },
-                    { id: 'pending', label: 'تم الإرسال' },
-                    { id: 'completed', label: 'تم الاختبار' },
-                    { id: 'nominated', label: 'تم ترشيحه للجمعية' },
-                  ] as Array<{ id: 'all' | ExamNominationStatus; label: string }>
-                ).map((chip) => {
-                  const isActive = statusFilter === chip.id;
-                  return (
-                    <button
-                      key={chip.id}
-                      type="button"
-                      onClick={() => setStatusFilter(chip.id)}
-                      className={`px-3 min-h-[34px] rounded-xl text-xs font-extrabold border transition-all whitespace-nowrap cursor-pointer shrink-0 ${
-                        isActive
-                          ? 'bg-teal-700 text-white border-teal-700 shadow-2xs'
-                          : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
-                      }`}
-                    >
-                      {chip.label}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-
             {/* Sent Nominations Tracker List */}
             <div className="flex-1 overflow-y-auto overscroll-contain no-scrollbar p-3 sm:p-4 space-y-3 bg-slate-50/50">
-              {filteredSentNominations.length === 0 ? (
+              {nominationsByStudent.sentList.length === 0 ? (
                 <div className="bg-white rounded-2xl border border-slate-200 p-8 text-center space-y-3">
                   <div className="w-12 h-12 rounded-2xl bg-slate-100 text-slate-400 flex items-center justify-center mx-auto">
                     <ClipboardList className="w-6 h-6" />
                   </div>
                   <div className="space-y-1">
                     <p className="text-sm font-black text-slate-800">
-                      {nominationsByStudent.sentList.length === 0
-                        ? 'لا توجد طلبات ترشيح مرسلة بعد'
-                        : 'لا توجد طلبات ضمن هذه الحالة'}
+                      لا توجد طلبات ترشيح مرسلة بعد
                     </p>
                     <p className="text-xs text-slate-500 font-medium">
-                      {nominationsByStudent.sentList.length === 0
-                        ? 'بعد إرسال ترشيح الطلاب، يمكنك متابعة مراحل الطلب هنا خطوة بخطوة.'
-                        : 'جرّب اختيار تصفية أخرى لعرض جميع الطلبات المرسلة.'}
+                      بعد إرسال ترشيح الطلاب، يمكنك متابعة مراحل الطلب هنا خطوة بخطوة.
                     </p>
                   </div>
-                  {nominationsByStudent.sentList.length === 0 && (
-                    <button
-                      type="button"
-                      onClick={() => setActiveTab('nominate')}
-                      className="px-4 min-h-[40px] rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs font-black cursor-pointer transition-colors"
-                    >
-                      ترشيح طلاب الآن
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('nominate')}
+                    className="px-4 min-h-[40px] rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs font-black cursor-pointer transition-colors"
+                  >
+                    ترشيح طلاب الآن
+                  </button>
                 </div>
               ) : (
-                filteredSentNominations.map((nom) => (
+                nominationsByStudent.sentList.map((nom) => (
                   <ExamNominationStatusTracker key={nom.id} nomination={nom} />
                 ))
               )}

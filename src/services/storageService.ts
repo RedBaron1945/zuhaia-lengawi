@@ -881,6 +881,7 @@ export interface IRepository {
     nominationTime?: string;
   }): { success: boolean; message: string };
   deleteExamNomination(nominationId: string, handledBy?: string): { success: boolean; message: string };
+  refreshExamNominations(force?: boolean): Promise<void>;
 
   // Support Tickets (الدعم الفني)
   getSupportTickets(): SupportTicket[];
@@ -951,6 +952,9 @@ class FirestoreConnectedRepository implements IRepository {
   private staticWriteSeq = new Map<string, number>();
   private studentLedgerFetchedAt = new Map<string, number>();
   private purgedPreStartDocKeys = new Set<string>();
+  private pendingLocalExamNominations = new Map<string, ExamNomination>();
+  private examNominationsSyncedSessionKey: string | null = null;
+  private examNominationsInFlight: Promise<void> | null = null;
 
   constructor() {
     // 0 Firestore reads at module boot / LoginView — listeners and cached static fetches start only in setSessionUser()
@@ -1549,10 +1553,13 @@ class FirestoreConnectedRepository implements IRepository {
       return;
     }
 
+    const prevUserId = this.activeUser?.id;
     this.teardownListeners();
     this.activeSessionKey = nextKey;
     this.activeAuthUid = user ? currentAuthUid : null;
     this.activeUser = user;
+    this.examNominationsSyncedSessionKey = null;
+    this.examNominationsInFlight = null;
 
     if (!user || !nextKey) {
       this.ledgerScope = 'none';
@@ -1560,6 +1567,7 @@ class FirestoreConnectedRepository implements IRepository {
       this.scopedStudentId = null;
       this.scopedCircleId = null;
       this.scopedCircleIds = new Set();
+      this.pendingLocalExamNominations.clear();
       if (typeof localStorage !== 'undefined') {
         localStorage.removeItem(STORAGE_KEYS.SESSION_OWNER);
       }
@@ -1569,6 +1577,10 @@ class FirestoreConnectedRepository implements IRepository {
         errorMessage: undefined,
       });
       return;
+    }
+
+    if (prevUserId && prevUserId !== user.id) {
+      this.pendingLocalExamNominations.clear();
     }
 
     // Clear stale scoped data only if switching to a DIFFERENT account on this device
@@ -2235,7 +2247,33 @@ class FirestoreConnectedRepository implements IRepository {
         );
         this.unsubscribers.push(unsubEvals);
 
-        // 3. Own support tickets only
+        // 3. Teacher's circle(s) exam nominations (scoped live sync)
+        if (teacherCircleIds.length > 0) {
+          const nominationsQuery =
+            teacherCircleIds.length > 1
+              ? query(collection(db, 'exam_nominations'), where('circleId', 'in', teacherCircleIds))
+              : query(collection(db, 'exam_nominations'), where('circleId', '==', teacherCircleIds[0]));
+
+          const unsubNominations = onSnapshot(
+            nominationsQuery,
+            { includeMetadataChanges: false },
+            (snapshot) => {
+              if (snapshot.metadata.hasPendingWrites) return;
+              recordSnapshotReceived(snapshot.metadata.fromCache);
+              const docs: Array<{ id: string; data: ExamNomination }> = [];
+              if (!snapshot.empty) {
+                snapshot.forEach((d) => {
+                  docs.push({ id: d.id, data: d.data() as ExamNomination });
+                });
+              }
+              this.applyExamNominationDocs(docs);
+            },
+            handleSnapshotError('exam_nominations')
+          );
+          this.unsubscribers.push(unsubNominations);
+        }
+
+        // 4. Own support tickets only
         const senderIds = buildSenderIds(user);
         if (senderIds.length > 0) {
           subscribeSupportTickets(
@@ -2243,7 +2281,7 @@ class FirestoreConnectedRepository implements IRepository {
           );
         }
 
-        // 4. Support messages & read receipts via TTL-cached query
+        // 5. Support messages & read receipts via TTL-cached query
         void this.refreshSupportInbox(false);
         return;
       }
@@ -2372,12 +2410,13 @@ class FirestoreConnectedRepository implements IRepository {
           (snapshot) => {
             if (snapshot.metadata.hasPendingWrites) return;
             recordSnapshotReceived(snapshot.metadata.fromCache);
-            const list: ExamNomination[] = [];
+            const docs: Array<{ id: string; data: ExamNomination }> = [];
             if (!snapshot.empty) {
-              snapshot.forEach((d) => list.push(d.data() as ExamNomination));
+              snapshot.forEach((d) => {
+                docs.push({ id: d.id, data: d.data() as ExamNomination });
+              });
             }
-            saveItem(STORAGE_KEYS.EXAM_NOMINATIONS, list);
-            debouncedNotifySubscribers();
+            this.applyExamNominationDocs(docs);
           },
           handleSnapshotError('exam_nominations')
         );
@@ -4426,10 +4465,120 @@ class FirestoreConnectedRepository implements IRepository {
   }
 
   // Exam Nominations (ترشيح للاختبار)
+  private applyExamNominationDocs(rawDocs: Array<{ id: string; data: ExamNomination }>): void {
+    const mergedMap = new Map<string, ExamNomination>();
+
+    for (const entry of rawDocs) {
+      const raw = entry.data;
+      const resolvedId = entry.id || raw?.id;
+      if (!raw || !resolvedId || deletedDocIds.has(resolvedId)) continue;
+
+      const normalizedNom: ExamNomination = {
+        ...raw,
+        id: resolvedId,
+        ...(raw.circleId ? { circleId: normalizeCircleId(raw.circleId) } : {}),
+      };
+
+      const pending = this.pendingLocalExamNominations.get(resolvedId);
+      if (pending) {
+        const pendingTs = new Date(pending.updatedAt || pending.createdAt || 0).getTime() || 0;
+        const remoteTs = new Date(normalizedNom.updatedAt || normalizedNom.createdAt || 0).getTime() || 0;
+        if (remoteTs >= pendingTs) {
+          this.pendingLocalExamNominations.delete(resolvedId);
+          mergedMap.set(resolvedId, normalizedNom);
+        } else {
+          mergedMap.set(resolvedId, pending);
+        }
+      } else {
+        mergedMap.set(resolvedId, normalizedNom);
+      }
+    }
+
+    if (this.pendingLocalExamNominations.size > 0) {
+      this.pendingLocalExamNominations.forEach((pendingNom, pendingId) => {
+        if (deletedDocIds.has(pendingId)) {
+          this.pendingLocalExamNominations.delete(pendingId);
+          return;
+        }
+        if (
+          this.activeUser?.role === 'teacher' &&
+          this.scopedCircleIds.size > 0 &&
+          !this.scopedCircleIds.has(normalizeCircleId(pendingNom.circleId))
+        ) {
+          return;
+        }
+        if (!mergedMap.has(pendingId)) {
+          mergedMap.set(pendingId, pendingNom);
+        }
+      });
+    }
+
+    const list = Array.from(mergedMap.values()).sort(
+      (a, b) =>
+        (new Date(b.createdAt || b.requestDate || 0).getTime() || 0) -
+        (new Date(a.createdAt || a.requestDate || 0).getTime() || 0)
+    );
+
+    saveItem(STORAGE_KEYS.EXAM_NOMINATIONS, list);
+    this.examNominationsSyncedSessionKey = this.activeSessionKey;
+    debouncedNotifySubscribers();
+  }
+
+  async refreshExamNominations(force = false): Promise<void> {
+    const user = this.activeUser;
+    if (!user || !auth.currentUser || auth.currentUser.isAnonymous) return;
+    if (user.role !== 'teacher' && user.role !== 'supervisor' && user.role !== 'admin') return;
+
+    const sessionKeyAtStart = this.activeSessionKey;
+    if (!force && sessionKeyAtStart && this.examNominationsSyncedSessionKey === sessionKeyAtStart) {
+      return;
+    }
+    if (this.examNominationsInFlight && !force) {
+      return this.examNominationsInFlight;
+    }
+
+    let fetchPromise: Promise<void> | undefined;
+    fetchPromise = (async () => {
+      try {
+        let nominationsQuery: ReturnType<typeof query> | ReturnType<typeof collection>;
+        if (user.role === 'teacher') {
+          const teacherCircleIds = this.getTeacherCircleIds(user).slice(0, 10);
+          if (teacherCircleIds.length === 0) return;
+          nominationsQuery =
+            teacherCircleIds.length > 1
+              ? query(collection(db, 'exam_nominations'), where('circleId', 'in', teacherCircleIds))
+              : query(collection(db, 'exam_nominations'), where('circleId', '==', teacherCircleIds[0]));
+        } else {
+          nominationsQuery = collection(db, 'exam_nominations');
+        }
+
+        const snapshot = await getDocs(nominationsQuery as any);
+        if (this.activeSessionKey !== sessionKeyAtStart) return;
+        const docs: Array<{ id: string; data: ExamNomination }> = [];
+        snapshot.forEach((d: any) => {
+          docs.push({ id: d.id, data: d.data() as ExamNomination });
+        });
+        this.applyExamNominationDocs(docs);
+      } catch (err: any) {
+        console.warn('Exam nominations refresh notice:', err?.message || err);
+      } finally {
+        if (this.examNominationsInFlight === fetchPromise) {
+          this.examNominationsInFlight = null;
+        }
+      }
+    })();
+
+    this.examNominationsInFlight = fetchPromise;
+    await fetchPromise;
+  }
+
   getExamNominations(filter?: { circleId?: string; status?: string; studentId?: string }): ExamNomination[] {
-    let list = loadItem<ExamNomination[]>(STORAGE_KEYS.EXAM_NOMINATIONS, []);
+    let list = loadItem<ExamNomination[]>(STORAGE_KEYS.EXAM_NOMINATIONS, []).filter(
+      (n) => n && n.id && !deletedDocIds.has(n.id)
+    );
     if (filter?.circleId && filter.circleId !== 'all') {
-      list = list.filter((n) => n.circleId === filter.circleId);
+      const targetCircleId = normalizeCircleId(filter.circleId);
+      list = list.filter((n) => normalizeCircleId(n.circleId) === targetCircleId);
     }
     if (filter?.status && filter.status !== 'all') {
       list = list.filter((n) => n.status === filter.status);
@@ -4465,18 +4614,20 @@ class FirestoreConnectedRepository implements IRepository {
     const createdList: ExamNomination[] = [];
 
     nominations.forEach((item) => {
+      const normalizedCircleId = normalizeCircleId(item.circleId);
+      const trimmedNotes = item.notes?.trim();
       const newNomination: ExamNomination = {
         id: `exam_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
         studentId: item.studentId,
         studentName: item.studentName,
-        circleId: item.circleId,
+        circleId: normalizedCircleId,
         circleName: item.circleName,
         teacherId: item.teacherId,
         teacherName: item.teacherName,
-        partsCount: Math.max(1, item.partsCount),
+        partsCount: Math.min(30, Math.max(1, Math.round(item.partsCount || 1))),
         partsDescription: item.partsDescription?.trim() || undefined,
         ...(item.examType ? { examType: item.examType } : {}),
-        notes: item.notes?.trim() || undefined,
+        notes: trimmedNotes ? trimmedNotes.slice(0, 1000) : undefined,
         status: 'pending',
         requestDate: today,
         createdAt: nowIso,
@@ -4484,7 +4635,8 @@ class FirestoreConnectedRepository implements IRepository {
 
       createdList.push(newNomination);
       currentList.unshift(newNomination);
-      syncToFirestore('exam_nominations', newNomination);
+      this.pendingLocalExamNominations.set(newNomination.id, newNomination);
+      void syncToFirestore('exam_nominations', newNomination);
 
       const examTypeSuffix = item.examType ? ` - ${EXAM_TYPE_LABELS[item.examType]}` : '';
       this.addAuditLog({
@@ -4560,6 +4712,7 @@ class FirestoreConnectedRepository implements IRepository {
 
     list[idx] = item;
     saveItem(STORAGE_KEYS.EXAM_NOMINATIONS, list);
+    this.pendingLocalExamNominations.set(item.id, item);
     syncToFirestore('exam_nominations', item);
 
     const resultArabic =
@@ -4629,6 +4782,7 @@ class FirestoreConnectedRepository implements IRepository {
 
     const filtered = list.filter((n) => n.id !== nominationId);
     saveItem(STORAGE_KEYS.EXAM_NOMINATIONS, filtered);
+    this.pendingLocalExamNominations.delete(nominationId);
     deleteFromFirestore('exam_nominations', nominationId);
     deletedDocIds.add(nominationId);
 
