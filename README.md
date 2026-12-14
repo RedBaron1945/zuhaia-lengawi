@@ -10,7 +10,6 @@
 
 ```bash
 npm install
-cp .env.example .env   # ثم املأ قيم Firebase
 npm run dev            # http://localhost:3000
 ```
 
@@ -25,8 +24,9 @@ npm run dev            # http://localhost:3000
 
 ## متغيرات البيئة
 
-تُقرأ إعدادات Firebase من متغيرات `VITE_FIREBASE_*` (انظر `.env.example`).
-القيم موجودة في: Firebase Console ← Project settings ← Your apps ← Web app.
+إعدادات Firebase مضمّنة في `src/lib/firebase.ts`، فلا يلزم إعداد أي متغير للبناء أو النشر.
+هذه القيم عامة بطبيعتها، والحماية تتم عبر `firestore.rules`.
+يمكن استبدالها اختياريًا بمتغيرات `VITE_FIREBASE_*` (انظر `.env.example`).
 
 ## النشر على Cloudflare
 
@@ -36,8 +36,7 @@ npm run dev            # http://localhost:3000
 2. إعدادات البناء:
    - Build command: `npm run build`
    - Deploy command (Workers): `npx wrangler deploy` — أو Output directory (Pages): `dist`
-3. أضف متغيرات `VITE_FIREBASE_*` في **Settings ← Variables and Secrets** (كمتغيرات بناء Build variables).
-4. أضف نطاق Cloudflare (مثل `xxx.workers.dev` أو `xxx.pages.dev` أو نطاقك الخاص) إلى
+3. أضف نطاق Cloudflare (مثل `xxx.workers.dev` أو `xxx.pages.dev` أو نطاقك الخاص) إلى
    **Firebase Console ← Authentication ← Settings ← Authorized domains** حتى يعمل تسجيل الدخول.
 
 ### الطريقة 2: من جهازك

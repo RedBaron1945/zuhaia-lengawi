@@ -10,23 +10,18 @@ import {
 import { getAuth } from 'firebase/auth';
 import { getAnalytics, isSupported } from 'firebase/analytics';
 
-// Firebase web config is read from VITE_FIREBASE_* environment variables (see .env.example).
+// Firebase web config. These values are public by design (access is enforced by
+// firestore.rules); VITE_FIREBASE_* environment variables override them (see .env.example).
 const env = import.meta.env;
 const firebaseConfig = {
-  apiKey: env.VITE_FIREBASE_API_KEY,
-  authDomain: env.VITE_FIREBASE_AUTH_DOMAIN,
-  projectId: env.VITE_FIREBASE_PROJECT_ID,
-  storageBucket: env.VITE_FIREBASE_STORAGE_BUCKET,
-  messagingSenderId: env.VITE_FIREBASE_MESSAGING_SENDER_ID,
-  appId: env.VITE_FIREBASE_APP_ID,
-  measurementId: env.VITE_FIREBASE_MEASUREMENT_ID,
+  apiKey: env.VITE_FIREBASE_API_KEY || 'AIzaSyDuRXRbI8Qwj7rYllCwhVEJOeqEm3cqnro',
+  authDomain: env.VITE_FIREBASE_AUTH_DOMAIN || 'zuhaia-lengawi.firebaseapp.com',
+  projectId: env.VITE_FIREBASE_PROJECT_ID || 'zuhaia-lengawi',
+  storageBucket: env.VITE_FIREBASE_STORAGE_BUCKET || 'zuhaia-lengawi.firebasestorage.app',
+  messagingSenderId: env.VITE_FIREBASE_MESSAGING_SENDER_ID || '926937604159',
+  appId: env.VITE_FIREBASE_APP_ID || '1:926937604159:web:56bfbcf376e7d6a8cd988a',
+  measurementId: env.VITE_FIREBASE_MEASUREMENT_ID || 'G-TDRM5SJJ25',
 };
-
-if (!firebaseConfig.apiKey || !firebaseConfig.projectId) {
-  throw new Error(
-    'Missing Firebase configuration: set the VITE_FIREBASE_* environment variables (see .env.example).'
-  );
-}
 
 export const app = getApps().length ? getApp() : initializeApp(firebaseConfig);
 
