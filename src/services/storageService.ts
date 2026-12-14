@@ -379,6 +379,48 @@ function computeStudentBalancesMap(transactions: PointTransaction[]): Map<string
   return balances;
 }
 
+function isStoreSpendingOrRefundTx(tx: PointTransaction): boolean {
+  if (tx.type === 'reward_redemption' || tx.type === 'refund') return true;
+  const reason = (tx.reason || '').trim();
+  return (
+    reason.startsWith('استرداد مكافأة:') ||
+    reason.startsWith('استرجاع نقاط طلب مرفوض') ||
+    reason.startsWith('إلغاء وحذف طلب مكافأة')
+  );
+}
+
+function computeStudentCumulativeEarnedPoints(
+  student: Student,
+  transactions: PointTransaction[]
+): number {
+  const validTxs = transactions.filter(
+    (tx) =>
+      tx.studentId === student.id &&
+      !deletedDocIds.has(tx.id) &&
+      !isTransactionBeforeStart(tx) &&
+      typeof tx.amount === 'number' &&
+      !isStoreSpendingOrRefundTx(tx)
+  );
+
+  // Fallback when ledger transactions are not yet synced or empty
+  if (validTxs.length === 0) {
+    return Math.max(0, student.currentPoints || 0);
+  }
+
+  const sorted = [...validTxs].sort((a, b) => {
+    const da = (a.date || '').split('T')[0];
+    const db = (b.date || '').split('T')[0];
+    if (da !== db) return da.localeCompare(db);
+    return (b.amount || 0) - (a.amount || 0);
+  });
+
+  let cumulative = 0;
+  for (const tx of sorted) {
+    cumulative = Math.max(0, cumulative + tx.amount);
+  }
+  return cumulative;
+}
+
 // Helper to strip undefined values so Firestore setDoc never throws Unsupported field value: undefined
 function sanitizeForFirestore<T>(data: T): Record<string, any> {
   return JSON.parse(JSON.stringify(data));
@@ -4340,6 +4382,16 @@ class FirestoreConnectedRepository implements IRepository {
     saveItem(STORAGE_KEYS.REDEMPTIONS, requests);
     syncToFirestore('redemptions', request);
 
+    this.addAuditLog({
+      actorId: student.id,
+      actorName: student.name,
+      actorRole: 'student',
+      action: 'رفع طلب استرداد',
+      details: `تم رفع طلب استرداد (${reward.title}) للطالب ${student.name} [${reward.costPoints} نقطة] وهو بانتظار موافقة المشرف`,
+      targetType: 'redemption',
+      targetId: request.id,
+    });
+
     notifySubscribers();
     return {
       success: true,
@@ -4425,9 +4477,19 @@ class FirestoreConnectedRepository implements IRepository {
   }
 
   deleteRedemptionRequest(requestId: string, handledBy?: string): { success: boolean; message: string } {
+    if (this.activeUser?.role === 'student') {
+      return {
+        success: false,
+        message: 'إلغاء أو حذف طلب الاسترداد يتم من قِبل مدير المجمع فقط.',
+      };
+    }
+
     const requests = this.getRedemptionRequests();
     const req = requests.find((r) => r.id === requestId);
     if (!req) return { success: false, message: 'طلب المطالبة غير موجود' };
+
+    const actorRole: Role = this.activeUser?.role === 'admin' ? 'admin' : 'supervisor';
+    const actorName = handledBy || (actorRole === 'admin' ? 'الدعم الفني' : 'المشرف');
 
     // If pending and not refunded yet, return the points to the student upon deletion
     if (req.status === 'pending' && !req.refunded) {
@@ -4439,8 +4501,8 @@ class FirestoreConnectedRepository implements IRepository {
           amount: req.rewardCost,
           type: 'refund',
           reason: `إلغاء وحذف طلب مكافأة: ${req.rewardTitle} (إعادة ${req.rewardCost} نقطة)`,
-          createdBy: handledBy || 'المشرف',
-          createdByRole: 'supervisor',
+          createdBy: actorName,
+          createdByRole: actorRole,
         });
       }
     }
@@ -4451,9 +4513,9 @@ class FirestoreConnectedRepository implements IRepository {
     deletedDocIds.add(requestId);
 
     this.addAuditLog({
-      actorId: handledBy || 'supervisor',
-      actorName: handledBy || 'المشرف',
-      actorRole: 'supervisor',
+      actorId: this.activeUser?.id || actorName,
+      actorName,
+      actorRole,
       action: 'حذف طلب استرداد',
       details: `تم حذف طلب ${req.rewardTitle} للطالب ${req.studentName} من سجل وتاريخ المطالبات`,
       targetType: 'redemption',
@@ -4896,26 +4958,21 @@ class FirestoreConnectedRepository implements IRepository {
     const stats = this.getStudentAttendanceStats(student.id);
     // Student can only qualify for streak badges if they have recorded attendance sessions and reached the required streak
     const effectiveStreak = stats.hasRecords ? Math.max(student.streakDays || 0, stats.maxStreakDays || 0) : 0;
+    const studentTransactions = this.getTransactions({ studentId: student.id });
+    const cumulativeEarnedPoints = computeStudentCumulativeEarnedPoints(student, studentTransactions);
 
     return base.map((ach) => {
       let isUnlocked = false;
       let currentValue: number | undefined = undefined;
 
       if (ach.requiredPoints) {
-        currentValue = student.currentPoints;
-        if (student.currentPoints >= ach.requiredPoints) {
+        currentValue = cumulativeEarnedPoints;
+        if (cumulativeEarnedPoints >= ach.requiredPoints) {
           isUnlocked = true;
         }
       } else if (ach.requiredStreak) {
         currentValue = effectiveStreak;
         if (effectiveStreak >= ach.requiredStreak) {
-          isUnlocked = true;
-        }
-      }
-
-      if (ach.code === 'first_100') {
-        currentValue = student.currentPoints;
-        if (student.currentPoints >= 100) {
           isUnlocked = true;
         }
       }

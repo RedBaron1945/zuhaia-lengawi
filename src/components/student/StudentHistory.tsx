@@ -1,5 +1,4 @@
 import React, { useState } from 'react';
-import { RedemptionRequest } from '../../types';
 import { repository } from '../../services/storageService';
 import {
   Clock,
@@ -9,9 +8,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { groupTransactionsByDay, DailyPointsGroup } from '../../utils/pointUtils';
-import { ConfirmationModal } from '../common/ConfirmationModal';
 import { RedemptionStatusTracker } from './RedemptionStatusTracker';
-import { useToast } from '../../context/ToastContext';
 
 interface StudentHistoryProps {
   studentId: string;
@@ -20,8 +17,6 @@ interface StudentHistoryProps {
 export const StudentHistory: React.FC<StudentHistoryProps> = ({ studentId }) => {
   const [activeTab, setActiveTab] = useState<'points' | 'rewards'>('points');
   const [expandedDays, setExpandedDays] = useState<Record<string, boolean>>({});
-  const [deleteConfirmReq, setDeleteConfirmReq] = useState<RedemptionRequest | null>(null);
-  const { showToast } = useToast();
 
   const student = repository.getStudentById(studentId);
   const transactions = repository.getTransactions({ studentId });
@@ -401,35 +396,10 @@ export const StudentHistory: React.FC<StudentHistoryProps> = ({ studentId }) => 
               <RedemptionStatusTracker
                 key={req.id}
                 request={req}
-                onDelete={(item) => setDeleteConfirmReq(item)}
               />
             ))
           )}
         </div>
-      )}
-
-      {/* Delete / X Confirmation Modal */}
-      {deleteConfirmReq && (
-        <ConfirmationModal
-          isOpen={!!deleteConfirmReq}
-          onClose={() => setDeleteConfirmReq(null)}
-          onConfirm={() => {
-            const res = repository.deleteRedemptionRequest(deleteConfirmReq.id, student?.name || 'الطالب');
-            if (res.success) {
-              showToast(res.message, 'info');
-              setDeleteConfirmReq(null);
-            }
-          }}
-          title="حذف المطالبة من السجل"
-          message={`هل أنت متأكد من حذف مطالبة (${deleteConfirmReq.rewardTitle}) من السجل؟${
-            deleteConfirmReq.status === 'pending' && !deleteConfirmReq.refunded
-              ? ` سيتم استرداد (${deleteConfirmReq.rewardCost} نقطة) تلقائياً لرصيدك.`
-              : ''
-          }`}
-          confirmText="نعم، حذف"
-          cancelText="إلغاء"
-          type="danger"
-        />
       )}
     </div>
   );

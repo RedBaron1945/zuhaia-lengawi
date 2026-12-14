@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Reward, Student, RedemptionRequest } from '../../types';
+import { Reward, Student } from '../../types';
 import { repository } from '../../services/storageService';
 import { ConfirmationModal } from '../common/ConfirmationModal';
 import { RewardVisual } from '../common/RewardVisual';
@@ -16,7 +16,6 @@ export const RewardsCatalog: React.FC<RewardsCatalogProps> = ({ student, onRedee
   const [selectedReward, setSelectedReward] = useState<Reward | null>(null);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [showAllRedemptions, setShowAllRedemptions] = useState(false);
-  const [deleteConfirmReq, setDeleteConfirmReq] = useState<RedemptionRequest | null>(null);
   const { showToast } = useToast();
 
   useEffect(() => {
@@ -120,7 +119,6 @@ export const RewardsCatalog: React.FC<RewardsCatalogProps> = ({ student, onRedee
               <RedemptionStatusTracker
                 key={req.id}
                 request={req}
-                onDelete={(item) => setDeleteConfirmReq(item)}
               />
             ))}
           </div>
@@ -235,31 +233,6 @@ export const RewardsCatalog: React.FC<RewardsCatalogProps> = ({ student, onRedee
           type="reward"
           iconEmoji={selectedReward.emoji}
           imageUrl={selectedReward.imageUrl}
-        />
-      )}
-
-      {/* Delete / Cancel Request Confirmation Modal */}
-      {deleteConfirmReq && (
-        <ConfirmationModal
-          isOpen={!!deleteConfirmReq}
-          onClose={() => setDeleteConfirmReq(null)}
-          onConfirm={() => {
-            const res = repository.deleteRedemptionRequest(deleteConfirmReq.id, student.name);
-            if (res.success) {
-              showToast(res.message, 'info');
-              setDeleteConfirmReq(null);
-              if (onRedeemSuccess) onRedeemSuccess();
-            }
-          }}
-          title="حذف طلب المكافأة"
-          message={`هل أنت متأكد من حذف طلب (${deleteConfirmReq.rewardTitle}) من السجل؟${
-            deleteConfirmReq.status === 'pending' && !deleteConfirmReq.refunded
-              ? ` سيتم إعادة (${deleteConfirmReq.rewardCost} نقطة) تلقائياً لرصيدك.`
-              : ''
-          }`}
-          confirmText="نعم، حذف"
-          cancelText="إلغاء"
-          type="danger"
         />
       )}
     </div>

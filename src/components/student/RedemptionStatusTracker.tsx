@@ -8,7 +8,6 @@ import { formatOfficialActorName } from '../../utils/pointUtils';
 
 interface RedemptionStatusTrackerProps {
   request: RedemptionRequest;
-  onDelete?: (req: RedemptionRequest) => void;
 }
 
 interface TrackerStep {
@@ -86,7 +85,6 @@ function getStatusPresentation(req: RedemptionRequest): {
 
 export const RedemptionStatusTracker: React.FC<RedemptionStatusTrackerProps> = ({
   request,
-  onDelete,
 }) => {
   const presentation = getStatusPresentation(request);
   const reward = repository.getRewardById(request.rewardId);
@@ -118,18 +116,6 @@ export const RedemptionStatusTracker: React.FC<RedemptionStatusTrackerProps> = (
             </p>
           </div>
         </div>
-
-        {onDelete && (
-          <button
-            type="button"
-            onClick={() => onDelete(request)}
-            title="حذف الطلب من السجل"
-            aria-label="حذف الطلب من السجل"
-            className="min-w-[44px] min-h-[44px] -my-1.5 -ml-1.5 rounded-xl text-slate-400 hover:text-rose-600 hover:bg-rose-50 flex items-center justify-center transition-colors cursor-pointer shrink-0"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        )}
       </div>
 
       {/* Centered Current Stage Headline & Subtitle (matching reference tracker layout) */}

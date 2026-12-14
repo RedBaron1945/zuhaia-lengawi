@@ -53,6 +53,7 @@ function getStatusPresentation(nomination: ExamNomination): {
   subtitle: string;
   progressWidthPercent: number;
   isCancelled: boolean;
+  isFailed: boolean;
   isFinalNominated: boolean;
 } {
   switch (nomination.status) {
@@ -63,19 +64,21 @@ function getStatusPresentation(nomination: ExamNomination): {
         subtitle: 'تم استلام طلب الترشيح وهو الآن بانتظار اختبار الطالب من المشرف العام',
         progressWidthPercent: 18,
         isCancelled: false,
+        isFailed: false,
         isFinalNominated: false,
       };
     case 'completed': {
+      const isFailed = nomination.examResult === 'failed';
       const resultSuffix =
         nomination.examResult === 'passed'
           ? ' — اجتاز'
-          : nomination.examResult === 'failed'
+          : isFailed
           ? ' — لم يجتز'
           : '';
       const defaultSubtitle =
         nomination.examResult === 'passed'
           ? 'اجتاز الطالب الاختبار بنجاح وبانتظار ترشيحه للجمعية وتحديد الموعد'
-          : nomination.examResult === 'failed'
+          : isFailed
           ? 'لم يجتز الطالب الاختبار'
           : nomination.handledBy
           ? `تم اختبار الطالب بواسطة ${formatOfficialActorName(nomination.handledBy)}`
@@ -86,6 +89,7 @@ function getStatusPresentation(nomination: ExamNomination): {
         subtitle: nomination.examResultNote || defaultSubtitle,
         progressWidthPercent: 50,
         isCancelled: false,
+        isFailed,
         isFinalNominated: false,
       };
     }
@@ -98,6 +102,7 @@ function getStatusPresentation(nomination: ExamNomination): {
           : 'تم اعتماد ترشيح الطالب للجمعية وتحديد موعد الاختبار',
         progressWidthPercent: 100,
         isCancelled: false,
+        isFailed: false,
         isFinalNominated: true,
       };
     case 'cancelled':
@@ -107,6 +112,7 @@ function getStatusPresentation(nomination: ExamNomination): {
         subtitle: nomination.cancellationReason || 'تم إلغاء طلب الترشيح للاختبار',
         progressWidthPercent: 0,
         isCancelled: true,
+        isFailed: false,
         isFinalNominated: false,
       };
   }
@@ -142,7 +148,7 @@ export const ExamNominationStatusTracker: React.FC<ExamNominationStatusTrackerPr
         <div className="flex items-center gap-3 min-w-0">
           <div
             className={`w-10 h-10 rounded-xl border flex items-center justify-center shrink-0 ${
-              presentation.isCancelled
+              presentation.isCancelled || presentation.isFailed
                 ? 'bg-rose-50 border-rose-200 text-rose-600'
                 : presentation.isFinalNominated
                 ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
@@ -179,7 +185,7 @@ export const ExamNominationStatusTracker: React.FC<ExamNominationStatusTrackerPr
       <div className="text-center pt-4 pb-5 px-2">
         <h5
           className={`text-base sm:text-lg font-extrabold tracking-tight ${
-            presentation.isCancelled
+            presentation.isCancelled || presentation.isFailed
               ? 'text-rose-700'
               : presentation.isFinalNominated
               ? 'text-emerald-700'
@@ -232,7 +238,11 @@ export const ExamNominationStatusTracker: React.FC<ExamNominationStatusTrackerPr
           {!presentation.isCancelled && (
             <div
               className={`h-full rounded-full transition-all duration-300 ${
-                presentation.isFinalNominated ? 'bg-emerald-700' : 'bg-sky-700'
+                presentation.isFailed
+                  ? 'bg-rose-600'
+                  : presentation.isFinalNominated
+                  ? 'bg-emerald-700'
+                  : 'bg-sky-700'
               }`}
               style={{ width: `${presentation.progressWidthPercent}%` }}
             />
@@ -243,6 +253,7 @@ export const ExamNominationStatusTracker: React.FC<ExamNominationStatusTrackerPr
         <div className="relative z-10 grid grid-cols-3 gap-1.5">
           {TRACKER_STEPS.map((step, index) => {
             const isFirstCancelled = presentation.isCancelled && index === 0;
+            const isFailedExamStep = presentation.isFailed && index === 1;
             const isDoneOrCurrent =
               !presentation.isCancelled && index <= presentation.activeStepIndex;
             const isCurrent =
@@ -251,7 +262,9 @@ export const ExamNominationStatusTracker: React.FC<ExamNominationStatusTrackerPr
             const circleClass = isFirstCancelled
               ? 'bg-rose-600 border-rose-600 text-white'
               : isDoneOrCurrent
-              ? presentation.isFinalNominated
+              ? presentation.isFailed
+                ? 'bg-rose-600 border-rose-600 text-white'
+                : presentation.isFinalNominated
                 ? 'bg-emerald-700 border-emerald-700 text-white'
                 : 'bg-sky-700 border-sky-700 text-white'
               : 'bg-white border-2 border-slate-300 text-transparent';
@@ -263,7 +276,7 @@ export const ExamNominationStatusTracker: React.FC<ExamNominationStatusTrackerPr
                 <div
                   className={`w-7 h-7 rounded-full flex items-center justify-center transition-colors shadow-2xs ${circleClass}`}
                 >
-                  {isFirstCancelled ? (
+                  {isFirstCancelled || isFailedExamStep ? (
                     <X className="w-3.5 h-3.5 stroke-[2.75]" />
                   ) : isDoneOrCurrent ? (
                     <Check className="w-3.5 h-3.5 stroke-[2.75]" />
@@ -271,7 +284,7 @@ export const ExamNominationStatusTracker: React.FC<ExamNominationStatusTrackerPr
                 </div>
                 <span
                   className={`mt-2 text-[11px] sm:text-xs leading-snug px-0.5 ${
-                    isFirstCancelled
+                    isFirstCancelled || isFailedExamStep
                       ? 'font-extrabold text-rose-700'
                       : isCurrent
                       ? 'font-extrabold text-slate-900'
