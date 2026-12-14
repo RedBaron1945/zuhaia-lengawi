@@ -1,72 +1,75 @@
 # منصة حلقات زهية لنجاوي
 
-نظام ويب عربي (RTL) لإدارة وتحفيز طلاب حلقات القرآن الكريم بمسجد زهية لنجاوي، بنظام النقاط والمكافآت التفاعلي والتحضير السريع من الهاتف. يعمل كتطبيق ويب تقدمي (PWA) قابل للتثبيت.
+منظومة متكاملة لمتابعة وتحفيز طلاب حلقات القرآن الكريم بجامع ومسجد زهية لنجاوي، بنظام النقاط والمكافآت والتحضير السريع من الهاتف (تطبيق ويب PWA).
 
-## الأدوار
-
-- **الطالب:** متابعة النقاط والإنجازات وسجل التقييم واستبدال المكافآت.
-- **المعلم:** التحضير السريع وتقييم الطلاب يوميًا وملخص أسبوعي.
-- **المشرف:** إحصائيات الحلقات والمتصدرين والطلاب المحتاجين للمتابعة وطلبات الاستبدال.
-- **الإدارة والدعم الفني:** إدارة الطلاب والمكافآت وقواعد النقاط وسجل التدقيق وتذاكر الدعم.
-- **ترشيح الاختبارات:** يرشّح المعلم الطلاب للاختبار ويراجع المشرف الطلبات.
-
-## التقنيات
-
-- React 19 و TypeScript
-- Vite و Tailwind CSS 4
-- Firebase: المصادقة وقاعدة بيانات Firestore
-- vite-plugin-pwa لتطبيق الويب التقدمي
+**التقنيات:** React 19 · Vite 8 · TypeScript · Tailwind CSS 4 · Firebase (Auth / Firestore / Storage) · Cloudflare
 
 ## التشغيل محليًا
 
-المتطلبات: Node.js 20 أو أحدث.
+المتطلبات: Node.js 20.19 أو أحدث.
 
 ```bash
 npm install
-npm run dev
+cp .env.example .env   # ثم املأ قيم Firebase
+npm run dev            # http://localhost:3000
 ```
-
-يعمل التطبيق على `http://localhost:3000`.
-
-## الأوامر
 
 | الأمر | الوظيفة |
 | --- | --- |
-| `npm run dev` | تشغيل خادم التطوير |
-| `npm run build` | بناء النسخة النهائية في مجلد `dist` |
-| `npm run preview` | معاينة النسخة المبنية |
-| `npm run lint` | فحص الأنواع عبر TypeScript |
-| `npm run generate-icons` | توليد أيقونات PWA من `public/branding` |
-| `npm run generate-assets` | توليد أيقونات PWA وصور المشاركة الاجتماعية من شعار المسجد |
+| `npm run dev` | خادم التطوير |
+| `npm run build` | بناء نسخة الإنتاج في `dist/` |
+| `npm run preview` | معاينة نسخة الإنتاج |
+| `npm run lint` | فحص الأنواع (TypeScript) |
+| `npm run deploy` | البناء والنشر على Cloudflare عبر Wrangler |
+| `npm run generate:icons` | توليد أيقونات PWA وصور المشاركة من الشعار |
 
-## هيكل المشروع
+## متغيرات البيئة
+
+تُقرأ إعدادات Firebase من متغيرات `VITE_FIREBASE_*` (انظر `.env.example`).
+القيم موجودة في: Firebase Console ← Project settings ← Your apps ← Web app.
+
+## النشر على Cloudflare
+
+### الطريقة 1: ربط مستودع GitHub (موصى بها)
+
+1. في لوحة Cloudflare: **Workers & Pages ← Create ← Import a repository** واختر المستودع.
+2. إعدادات البناء:
+   - Build command: `npm run build`
+   - Deploy command (Workers): `npx wrangler deploy` — أو Output directory (Pages): `dist`
+3. أضف متغيرات `VITE_FIREBASE_*` في **Settings ← Variables and Secrets** (كمتغيرات بناء Build variables).
+4. أضف نطاق Cloudflare (مثل `xxx.workers.dev` أو `xxx.pages.dev` أو نطاقك الخاص) إلى
+   **Firebase Console ← Authentication ← Settings ← Authorized domains** حتى يعمل تسجيل الدخول.
+
+### الطريقة 2: من جهازك
+
+```bash
+npx wrangler login
+npm run deploy
+```
+
+ملفات الإعداد:
+- `wrangler.jsonc`: نشر الملفات الثابتة مع توجيه كل المسارات إلى `index.html` (تطبيق صفحة واحدة).
+- `public/_headers`: سياسات التخزين المؤقت (ملفات `assets/` دائمة، و`sw.js` و`index.html` بدون تخزين).
+
+## قواعد Firestore
+
+قواعد الأمان في `firestore.rules`، وتُنشر من Firebase CLI:
+
+```bash
+npx firebase-tools deploy --only firestore:rules --project zuhaia-lengawi
+```
+
+## بنية المشروع
 
 ```
 src/
-  components/   admin, auth, common, student, supervisor, teacher
-  context/      سياق المصادقة والإشعارات
-  data/         البيانات الأولية (الحلقات والمعلمون والمكافآت)
-  hooks/        خطافات React
+  components/   واجهات الأدوار (admin, supervisor, teacher, student) والمكوّنات المشتركة
+  context/      سياق المصادقة والتنبيهات
+  data/         البيانات الأولية (الحلقات، المعلمون، الطلاب)
+  hooks/        خطافات PWA وحالة المزامنة
   lib/          تهيئة Firebase
-  services/     طبقة التخزين والمزامنة
-  types/        الأنواع المشتركة
-  utils/        التواريخ والنقاط
-public/         الأيقونات وشعارات PWA
-branding/       الشعارات الأصلية
-scripts/        سكربتات توليد الأيقونات وصور المشاركة
-firestore.rules قواعد أمان Firestore
+  services/     طبقة التخزين والمزامنة مع Firestore
+  utils/        أدوات التاريخ والنقاط والحضور والتقارير
+branding/       الشعار المصدر لتوليد الأيقونات
+scripts/        سكربتات توليد الأيقونات
 ```
-
-## إعداد Firebase
-
-رفع صور المكافآت يستخدم Firebase Storage (`src/utils/rewardImage.ts`)، وقواعد Storage تُضبط من لوحة Firebase وليست ضمن هذا المستودع.
-
-إعدادات Firebase للويب في `src/lib/firebase.ts`. مفتاح الويب معرّف عام وليس سرًّا، والحماية الفعلية تأتي من `firestore.rules`. انشر القواعد بعد أي تعديل:
-
-```bash
-firebase deploy --only firestore:rules
-```
-
-## النشر
-
-شغّل `npm run build` ثم ارفع محتوى `dist/` على أي استضافة ثابتة.

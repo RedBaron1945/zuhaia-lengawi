@@ -2,7 +2,7 @@ import sharp from 'sharp';
 import fs from 'fs';
 import path from 'path';
 
-const srcImage = path.resolve('public/branding/logo-zuhaia-trimmed.png');
+const srcImage = path.resolve('branding/logo-zuhaia-trimmed.png');
 
 async function generate() {
   console.log('Generating PWA icons from', srcImage);

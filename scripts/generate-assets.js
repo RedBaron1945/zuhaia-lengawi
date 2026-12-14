@@ -3,7 +3,7 @@ import fs from 'fs';
 import path from 'path';
 
 async function generateAssets() {
-  const sourceLogoPath = path.resolve('public/branding/logo-zuhaia-transparent.png');
+  const sourceLogoPath = path.resolve('src/assets/logo-zuhaia-transparent.png');
   if (!fs.existsSync(sourceLogoPath)) {
     console.error('Source logo does not exist at:', sourceLogoPath);
     process.exit(1);

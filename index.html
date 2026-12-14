@@ -59,26 +59,6 @@
       "image": "/og-image.png"
     }
     </script>
-    <script>
-      // Automatically resolve absolute URL for og:image and og:url for WhatsApp and social sharing
-      (function() {
-        try {
-          var origin = window.location.origin;
-          var ogImg = document.querySelector('meta[property="og:image"]');
-          var ogSec = document.querySelector('meta[property="og:image:secure_url"]');
-          var twImg = document.querySelector('meta[name="twitter:image"]');
-          if (ogImg && !ogImg.content.startsWith('http')) {
-            ogImg.content = origin + '/og-image.png';
-          }
-          if (ogSec && !ogSec.content.startsWith('http')) {
-            ogSec.content = origin + '/og-image.png';
-          }
-          if (twImg && !twImg.content.startsWith('http')) {
-            twImg.content = origin + '/og-image.png';
-          }
-        } catch(e) {}
-      })();
-    </script>
   </head>
   <body class="bg-slate-50 text-slate-800 antialiased selection:bg-teal-600 selection:text-white w-full">
     <div id="root"></div>
