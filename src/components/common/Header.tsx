@@ -41,6 +41,11 @@ export const Header: React.FC<HeaderProps> = () => {
 
   const userInitial = (currentUser?.name || 'م').trim().charAt(0) || 'م';
   const roleLabel = currentUser ? ROLE_LABELS[currentUser.role] || currentUser.role : '';
+  const headerSubtitle = currentUser
+    ? currentUser.role === 'student'
+      ? currentUser.name?.trim() || roleLabel
+      : roleLabel
+    : '';
 
   return (
     <header className="sticky top-0 z-40 h-14 md:h-16 bg-gradient-to-l from-[#064e45] to-[#0b6b5e] border-b border-[#d4af37] shadow-xs">
@@ -96,9 +101,9 @@ export const Header: React.FC<HeaderProps> = () => {
             <span className="text-[16px] sm:text-[18px] font-extrabold text-white leading-tight truncate">
               حلقات زهية لنجاوي
             </span>
-            {roleLabel && (
+            {headerSubtitle && (
               <span className="text-[10.5px] font-medium text-teal-100/80 leading-tight truncate mt-0.5">
-                {roleLabel}
+                {headerSubtitle}
               </span>
             )}
           </div>
