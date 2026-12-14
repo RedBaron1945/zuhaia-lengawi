@@ -50,6 +50,7 @@ import {
   collection,
   doc,
   setDoc,
+  updateDoc,
   deleteDoc,
   onSnapshot,
   getDoc,
@@ -288,10 +289,10 @@ function loadItem<T>(key: string, defaultValue: T): T {
 }
 
 function saveItem<T>(key: string, data: T): void {
+  memoryCache.set(key, Array.isArray(data) ? [...data] : data);
+  bumpStorageKey(key);
   try {
     localStorage.setItem(key, JSON.stringify(data));
-    memoryCache.set(key, Array.isArray(data) ? [...data] : data);
-    bumpStorageKey(key);
   } catch (e) {
     console.error(`Failed to save ${key} to storage:`, e);
   }
@@ -424,6 +425,40 @@ function computeStudentCumulativeEarnedPoints(
 // Helper to strip undefined values so Firestore setDoc never throws Unsupported field value: undefined
 function sanitizeForFirestore<T>(data: T): Record<string, any> {
   return JSON.parse(JSON.stringify(data));
+}
+
+function clampStudentAge(age: unknown): number | undefined {
+  if (typeof age !== 'number' || !Number.isFinite(age)) return undefined;
+  return Math.max(0, Math.min(120, Math.floor(age)));
+}
+
+function buildStudentSelfProfilePatch(student: Student): Record<string, any> {
+  const validIdType =
+    student.idType === 'national_id' ||
+    student.idType === 'visit_visa' ||
+    student.idType === 'passport'
+      ? student.idType
+      : 'national_id';
+  const clampedAge = clampStudentAge(student.age);
+
+  return sanitizeForFirestore({
+    fullNameQuad: (student.fullNameQuad || student.name || '').trim().slice(0, 240),
+    idType: validIdType,
+    nationalId: (student.nationalId || '').trim().slice(0, 120),
+    nationality: (student.nationality || '').trim().slice(0, 80),
+    birthDate: (student.birthDate || '').trim().slice(0, 40),
+    birthPlace: (student.birthPlace || '').trim().slice(0, 120),
+    ...(clampedAge !== undefined ? { age: clampedAge } : {}),
+    schoolName: (student.schoolName || '').trim().slice(0, 200),
+    educationalLevel: (student.educationalLevel || '').trim().slice(0, 80),
+    address: (student.address || '').trim().slice(0, 300),
+    guardianName: (student.guardianName || '').trim().slice(0, 200),
+    guardianRelation: (student.guardianRelation || '').trim().slice(0, 60),
+    guardianPhone: (student.guardianPhone || '').trim().slice(0, 40),
+    parentPhone: (student.parentPhone || student.guardianPhone || '').trim().slice(0, 40),
+    phone: (student.phone || '').trim().slice(0, 40),
+    profileCompleted: Boolean(student.profileCompleted),
+  });
 }
 
 // In-memory cache of synced items to eliminate redundant writes and downstream read cycles
@@ -753,6 +788,10 @@ export interface IRepository {
   getStudents(): Student[];
   getStudentById(id: string): Student | undefined;
   saveStudent(student: Student, actor: { id: string; name: string; role: Role }): { success: boolean; message: string };
+  saveStudentProfileAsync(
+    student: Student,
+    actor: { id: string; name: string; role: Role }
+  ): Promise<{ success: boolean; message: string; firestoreSynced: boolean }>;
   saveStudentAsync(
     student: Student,
     actor: { id: string; name: string; role: Role },
@@ -2062,10 +2101,12 @@ class FirestoreConnectedRepository implements IRepository {
             if (docSnap.metadata.hasPendingWrites) return;
             recordSnapshotReceived(docSnap.metadata.fromCache);
             if (docSnap.exists()) {
-              const s = docSnap.data() as Student;
-              if (s && s.id && !deletedDocIds.has(s.id)) {
+              const raw = docSnap.data() as Student;
+              const resolvedId = docSnap.id || raw?.id;
+              if (raw && resolvedId && !deletedDocIds.has(resolvedId)) {
+                const s: Student = { ...raw, id: resolvedId };
                 const existing = loadItem<Student[]>(STORAGE_KEYS.STUDENTS, INITIAL_STUDENTS);
-                const idx = existing.findIndex((item) => item.id === s.id);
+                const idx = existing.findIndex((item) => item.id === resolvedId);
                 if (idx >= 0) {
                   existing[idx] = s;
                 } else {
@@ -2617,7 +2658,14 @@ class FirestoreConnectedRepository implements IRepository {
     }
 
     saveItem(STORAGE_KEYS.STUDENTS, students);
-    syncToFirestore('students', student);
+    if (actor.role === 'student') {
+      const profilePatch = buildStudentSelfProfilePatch(student);
+      void updateDoc(doc(db, 'students', student.id), profilePatch).catch((err: any) => {
+        console.warn("Firestore sync notice on 'students':", err?.message || err);
+      });
+    } else {
+      syncToFirestore('students', student);
+    }
 
     // Sync users/{uid} document so UID-linked students can log in immediately without code deploys
     if (
@@ -2657,6 +2705,77 @@ class FirestoreConnectedRepository implements IRepository {
 
     notifySubscribers();
     return { success: true, message: isNew ? 'تمت إضافة الطالب وربط حسابه بنجاح' : 'تم تحديث بيانات الطالب' };
+  }
+
+  async saveStudentProfileAsync(
+    student: Student,
+    actor: { id: string; name: string; role: Role }
+  ): Promise<{ success: boolean; message: string; firestoreSynced: boolean }> {
+    if (!auth.currentUser || auth.currentUser.isAnonymous) {
+      return {
+        success: false,
+        firestoreSynced: false,
+        message: 'جلسة المصادقة غير نشطة — يرجى إعادة تسجيل الدخول والمحاولة مرة أخرى.',
+      };
+    }
+
+    const profilePatch = buildStudentSelfProfilePatch(student);
+
+    try {
+      await updateDoc(doc(db, 'students', student.id), profilePatch);
+
+      const students = this.getStudents();
+      const existingIndex = students.findIndex((s) => s.id === student.id);
+      const mergedStudent: Student =
+        existingIndex >= 0
+          ? { ...students[existingIndex], ...profilePatch }
+          : { ...student, ...profilePatch };
+
+      if (existingIndex >= 0) {
+        students[existingIndex] = mergedStudent;
+      } else {
+        students.push(mergedStudent);
+      }
+
+      saveItem(STORAGE_KEYS.STUDENTS, students);
+      syncedHashes.set(`students_${student.id}`, JSON.stringify(sanitizeForFirestore(mergedStudent)));
+
+      updateSyncState({
+        status: 'connected',
+        lastUpdated: new Date(),
+        errorMessage: undefined,
+      });
+
+      this.addAuditLog({
+        actorId: actor.id,
+        actorName: actor.name,
+        actorRole: actor.role,
+        action: 'تحديث بيانات طالب',
+        details: `تم تحديث واستكمال البيانات الرسمية للطالب ${mergedStudent.name} في ${this.getCircleById(mergedStudent.circleId)?.name || 'الحلقة'}`,
+        targetType: 'student',
+        targetId: mergedStudent.id,
+      });
+
+      notifySubscribers();
+      return {
+        success: true,
+        firestoreSynced: true,
+        message: 'تم حفظ بياناتك الرسمية بنجاح واكتمال التسجيل',
+      };
+    } catch (err: any) {
+      console.warn("Firestore sync notice on 'students':", err?.message || err);
+      const isPermissionError = err?.code === 'permission-denied';
+      const isOffline = typeof navigator !== 'undefined' && !navigator.onLine;
+      return {
+        success: false,
+        firestoreSynced: false,
+        message: isOffline
+          ? 'لا يوجد اتصال بالإنترنت — يرجى التحقق من الشبكة والمحاولة مرة أخرى.'
+          : isPermissionError
+          ? 'تعذر حفظ البيانات بسبب صلاحيات الحساب، يرجى تسجيل الخروج وإعادة الدخول أو التواصل مع الدعم الفني.'
+          : 'تعذر حفظ البيانات في الخادم حالياً، يرجى المحاولة مرة أخرى.',
+      };
+    }
   }
 
   async saveStudentAsync(
@@ -3268,7 +3387,16 @@ class FirestoreConnectedRepository implements IRepository {
     student.lastActivityDate = newTx.date;
     students[studentIndex] = student;
     saveItem(STORAGE_KEYS.STUDENTS, students);
-    syncToFirestore('students', student);
+    if (params.createdByRole === 'student') {
+      void updateDoc(doc(db, 'students', student.id), {
+        currentPoints: balanceAfter,
+        lastActivityDate: newTx.date,
+      }).catch((err: any) => {
+        console.warn("Firestore sync notice on 'students':", err?.message || err);
+      });
+    } else {
+      syncToFirestore('students', student);
+    }
 
     if (params.type === 'admin_bonus' || params.type === 'admin_correction' || params.createdByRole === 'admin') {
       const cleanNote = params.note?.trim();
@@ -4361,7 +4489,11 @@ class FirestoreConnectedRepository implements IRepository {
     reward.remainingQuantity = Math.max(0, reward.remainingQuantity - 1);
     saveItem(STORAGE_KEYS.REWARDS, rewards);
     this.markStaticCacheFresh('rewards');
-    syncToFirestore('rewards', reward);
+    void updateDoc(doc(db, 'rewards', reward.id), {
+      remainingQuantity: reward.remainingQuantity,
+    }).catch((err: any) => {
+      console.warn("Firestore sync notice on 'rewards':", err?.message || err);
+    });
 
     const circle = this.getCircleById(student.circleId);
     const request: RedemptionRequest = {

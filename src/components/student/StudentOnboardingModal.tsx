@@ -80,6 +80,7 @@ export const StudentOnboardingModal: React.FC<StudentOnboardingModalProps> = ({
 
   // Validation error banner for current step
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [isSaving, setIsSaving] = useState<boolean>(false);
 
   // Automatic Age Calculation from birthDate
   const computedAge = useMemo(() => calculateAge(birthDate), [birthDate]);
@@ -178,42 +179,60 @@ export const StudentOnboardingModal: React.FC<StudentOnboardingModalProps> = ({
     setStep((prev) => Math.max(1, prev - 1));
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSaving) return;
     if (!validateStep(3)) return;
+
+    const compiledAddress = [addressCity.trim(), addressDistrict.trim(), addressStreet.trim()]
+      .filter(Boolean)
+      .join(' - ')
+      .slice(0, 300);
+    const resolvedAge = Math.max(0, Math.min(120, Math.floor(computedAge ?? (student.age || 0))));
 
     const updatedStudent: Student = {
       ...student,
-      fullNameQuad: fullNameQuad.trim(),
+      fullNameQuad: fullNameQuad.trim().slice(0, 240),
       idType,
       nationalId: nationalId.trim().slice(0, 120),
-      nationality: nationality.trim(),
-      birthDate: birthDate,
-      birthPlace: birthPlace.trim(),
-      age: computedAge ?? (student.age || 0),
-      schoolName: schoolName.trim(),
-      educationalLevel: educationalLevel.trim(),
-      address: [addressCity.trim(), addressDistrict.trim(), addressStreet.trim()].filter(Boolean).join(' - '),
-      guardianName: guardianName.trim(),
-      guardianRelation: (selectedRelationType === 'أخرى' ? customRelation.trim() : selectedRelationType) || '',
-      guardianPhone: guardianPhone.trim(),
-      parentPhone: guardianPhone.trim(),
-      phone: phone.trim() || '',
+      nationality: nationality.trim().slice(0, 80),
+      birthDate: birthDate.slice(0, 40),
+      birthPlace: birthPlace.trim().slice(0, 120),
+      age: resolvedAge,
+      schoolName: schoolName.trim().slice(0, 200),
+      educationalLevel: educationalLevel.trim().slice(0, 80),
+      address: compiledAddress,
+      guardianName: guardianName.trim().slice(0, 200),
+      guardianRelation: (
+        selectedRelationType === 'أخرى' ? customRelation.trim() : selectedRelationType
+      )
+        .slice(0, 60),
+      guardianPhone: guardianPhone.trim().slice(0, 40),
+      parentPhone: guardianPhone.trim().slice(0, 40),
+      phone: (phone.trim() || '').slice(0, 40),
       profileCompleted: true,
     };
 
-    const res = repository.saveStudent(updatedStudent, {
-      id: student.id,
-      name: student.name,
-      role: 'student',
-    });
+    setIsSaving(true);
+    setErrorMsg(null);
+    try {
+      const res = await repository.saveStudentProfileAsync(updatedStudent, {
+        id: student.id,
+        name: student.name,
+        role: 'student',
+      });
 
-    if (res.success) {
-      celebratePoints(10, 'اكتمال تسجيل وتحديث البيانات الرسمية بنجاح!');
-      showToast('حيّاك الله! تم حفظ بياناتك الرسمية بنجاح واكتمال التسجيل 🎉', 'success');
-      onComplete();
-    } else {
-      showToast(res.message || 'حدث خطأ أثناء حفظ البيانات', 'error');
+      if (res.success && res.firestoreSynced) {
+        celebratePoints(10, 'اكتمال تسجيل وتحديث البيانات الرسمية بنجاح!');
+        showToast('حيّاك الله! تم حفظ بياناتك الرسمية بنجاح واكتمال التسجيل 🎉', 'success');
+        onComplete();
+      } else {
+        const msg = res.message || 'حدث خطأ أثناء حفظ البيانات، يرجى المحاولة مرة أخرى';
+        setErrorMsg(msg);
+        showToast(msg, 'error');
+      }
+    } finally {
+      setIsSaving(false);
     }
   };
 
@@ -741,10 +760,11 @@ export const StudentOnboardingModal: React.FC<StudentOnboardingModalProps> = ({
               ) : (
                 <button
                   type="submit"
-                  className="px-6 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black flex items-center gap-1.5 shadow-md shadow-emerald-600/25 cursor-pointer transition-all active:scale-[0.98]"
+                  disabled={isSaving}
+                  className="px-6 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 disabled:cursor-not-allowed text-white text-xs font-black flex items-center gap-1.5 shadow-md shadow-emerald-600/25 cursor-pointer transition-all active:scale-[0.98]"
                 >
                   <CheckCircle2 className="w-4 h-4" />
-                  <span>حفظ واعتماد البيانات</span>
+                  <span>{isSaving ? 'جارٍ الحفظ...' : 'حفظ واعتماد البيانات'}</span>
                 </button>
               )}
             </div>

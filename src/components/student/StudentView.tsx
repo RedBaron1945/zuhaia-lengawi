@@ -25,6 +25,7 @@ export const StudentView: React.FC<StudentViewProps> = ({ currentUser }) => {
   const [activeTab, setActiveTab] = useState<'home' | 'rewards' | 'history' | 'achievements'>('home');
   const [showPointsModal, setShowPointsModal] = useState(false);
   const [showProfileModal, setShowProfileModal] = useState(false);
+  const [completedOnboardingStudentId, setCompletedOnboardingStudentId] = useState<string | null>(null);
   const [, setTick] = useState(0);
 
   // Subscribe to reactive data changes
@@ -367,8 +368,9 @@ export const StudentView: React.FC<StudentViewProps> = ({ currentUser }) => {
       {student && (
         <StudentOnboardingModal
           student={student}
-          isOpen={!student.profileCompleted || showProfileModal}
+          isOpen={(!student.profileCompleted && completedOnboardingStudentId !== student.id) || showProfileModal}
           onComplete={() => {
+            setCompletedOnboardingStudentId(student.id);
             setShowProfileModal(false);
             setTick((t) => t + 1);
           }}
