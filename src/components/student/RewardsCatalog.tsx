@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Reward, Student } from '../../types';
+import { RedemptionRequest, Reward, Student } from '../../types';
 import { repository } from '../../services/storageService';
 import { ConfirmationModal } from '../common/ConfirmationModal';
 import { RewardVisual } from '../common/RewardVisual';
@@ -12,11 +12,31 @@ interface RewardsCatalogProps {
   onRedeemSuccess?: () => void;
 }
 
+const getDismissedStorageKey = (studentId: string) =>
+  `dismissed_redemption_trackers_${studentId}`;
+
+const loadDismissedIds = (studentId: string): string[] => {
+  try {
+    const raw = localStorage.getItem(getDismissedStorageKey(studentId));
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === 'string') : [];
+  } catch {
+    return [];
+  }
+};
+
 export const RewardsCatalog: React.FC<RewardsCatalogProps> = ({ student, onRedeemSuccess }) => {
   const [selectedReward, setSelectedReward] = useState<Reward | null>(null);
   const [isModalOpen, setIsModalOpen] = useState(false);
+  const [isRedeeming, setIsRedeeming] = useState(false);
   const [showAllRedemptions, setShowAllRedemptions] = useState(false);
+  const [dismissedIds, setDismissedIds] = useState<string[]>(() => loadDismissedIds(student.id));
   const { showToast } = useToast();
+
+  useEffect(() => {
+    setDismissedIds(loadDismissedIds(student.id));
+  }, [student.id]);
 
   useEffect(() => {
     void repository.refreshRewards(false);
@@ -32,21 +52,41 @@ export const RewardsCatalog: React.FC<RewardsCatalogProps> = ({ student, onRedee
     return timeB - timeA;
   });
 
-  const activeRedemptions = sortedRedemptions.filter(
+  const dismissedSet = new Set(dismissedIds);
+  const trackerRedemptions = sortedRedemptions.filter(
+    (r) => !(dismissedSet.has(r.id) && (r.status === 'delivered' || r.status === 'rejected'))
+  );
+
+  const activeRedemptions = trackerRedemptions.filter(
     (r) => r.status === 'pending' || r.status === 'approved' || r.status === 'ready'
   );
-  const completedOrRejectedRedemptions = sortedRedemptions.filter(
+  const completedOrRejectedRedemptions = trackerRedemptions.filter(
     (r) => r.status === 'delivered' || r.status === 'rejected'
   );
 
   // Show all active requests + latest completed/rejected request if no active ones (or when expanded)
   const visibleRedemptions = showAllRedemptions
-    ? sortedRedemptions
+    ? trackerRedemptions
     : activeRedemptions.length > 0
     ? activeRedemptions
-    : sortedRedemptions.slice(0, 1);
+    : trackerRedemptions.slice(0, 1);
 
-  const hiddenCount = sortedRedemptions.length - visibleRedemptions.length;
+  const hiddenCount = trackerRedemptions.length - visibleRedemptions.length;
+
+  const handleDismissTracker = (req: RedemptionRequest) => {
+    if (req.status !== 'delivered' && req.status !== 'rejected') return;
+    setDismissedIds((prev) => {
+      if (prev.includes(req.id)) return prev;
+      const next = [...prev, req.id];
+      try {
+        localStorage.setItem(getDismissedStorageKey(student.id), JSON.stringify(next));
+      } catch {
+        // Ignore storage quota errors
+      }
+      return next;
+    });
+    showToast('تم إغلاق النافذة مع الاحتفاظ بالطلب في سجل المتجر.', 'info');
+  };
 
   const handleOpenRedeem = (reward: Reward) => {
     if (student.currentPoints < reward.costPoints) {
@@ -61,17 +101,21 @@ export const RewardsCatalog: React.FC<RewardsCatalogProps> = ({ student, onRedee
   };
 
   const handleConfirmRedeem = () => {
-    if (!selectedReward) return;
+    if (!selectedReward || isRedeeming) return;
+    setIsRedeeming(true);
+    try {
+      const result = repository.createRedemptionRequest(student.id, selectedReward.id);
 
-    const result = repository.createRedemptionRequest(student.id, selectedReward.id);
-
-    if (result.success) {
-      showToast(`تم استرداد ${selectedReward.title} بنجاح! طلبك الآن بانتظار موافقة المشرف. 🎉`, 'success');
-      setIsModalOpen(false);
-      setSelectedReward(null);
-      if (onRedeemSuccess) onRedeemSuccess();
-    } else {
-      showToast(result.message, 'error');
+      if (result.success) {
+        showToast(`تم استرداد ${selectedReward.title} بنجاح! طلبك الآن بانتظار موافقة المشرف. 🎉`, 'success');
+        setIsModalOpen(false);
+        setSelectedReward(null);
+        if (onRedeemSuccess) onRedeemSuccess();
+      } else {
+        showToast(result.message, 'error');
+      }
+    } finally {
+      setIsRedeeming(false);
     }
   };
 
@@ -80,7 +124,7 @@ export const RewardsCatalog: React.FC<RewardsCatalogProps> = ({ student, onRedee
   return (
     <div className="space-y-6">
       {/* Redeemed Reward Status Tracking Section */}
-      {sortedRedemptions.length > 0 && (
+      {trackerRedemptions.length > 0 && (
         <section aria-label="حالة طلبات المتجر" className="space-y-3">
           <div className="flex items-center justify-between gap-2 px-1">
             <div>
@@ -90,11 +134,11 @@ export const RewardsCatalog: React.FC<RewardsCatalogProps> = ({ student, onRedee
                   ? `${activeRedemptions.length} ${
                       activeRedemptions.length === 1 ? 'طلب قيد المتابعة' : 'طلبات قيد المتابعة'
                     }`
-                  : `إجمالي الطلبات: ${sortedRedemptions.length}`}
+                  : `إجمالي الطلبات: ${trackerRedemptions.length}`}
               </p>
             </div>
 
-            {(hiddenCount > 0 || (showAllRedemptions && sortedRedemptions.length > 1 && completedOrRejectedRedemptions.length > 0)) && (
+            {(hiddenCount > 0 || (showAllRedemptions && trackerRedemptions.length > 1 && completedOrRejectedRedemptions.length > 0)) && (
               <button
                 type="button"
                 onClick={() => setShowAllRedemptions((prev) => !prev)}
@@ -103,7 +147,7 @@ export const RewardsCatalog: React.FC<RewardsCatalogProps> = ({ student, onRedee
                 <span>
                   {showAllRedemptions
                     ? 'إخفاء الطلبات السابقة'
-                    : `عرض جميع الطلبات (${sortedRedemptions.length})`}
+                    : `عرض جميع الطلبات (${trackerRedemptions.length})`}
                 </span>
                 {showAllRedemptions ? (
                   <ChevronUp className="w-4 h-4" />
@@ -119,6 +163,11 @@ export const RewardsCatalog: React.FC<RewardsCatalogProps> = ({ student, onRedee
               <RedemptionStatusTracker
                 key={req.id}
                 request={req}
+                onDismiss={
+                  req.status === 'delivered' || req.status === 'rejected'
+                    ? handleDismissTracker
+                    : undefined
+                }
               />
             ))}
           </div>
@@ -127,7 +176,7 @@ export const RewardsCatalog: React.FC<RewardsCatalogProps> = ({ student, onRedee
 
       {/* Rewards Grid */}
       <section aria-label="المتجر" className="space-y-3">
-        {sortedRedemptions.length > 0 && (
+        {trackerRedemptions.length > 0 && (
           <div className="px-1">
             <h3 className="text-sm font-extrabold text-slate-900">المعروض في المتجر</h3>
           </div>

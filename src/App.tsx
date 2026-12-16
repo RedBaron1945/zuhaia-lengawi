@@ -11,6 +11,7 @@ import { LoginView } from './components/auth/LoginView';
 import { PWAInstallBanner } from './components/common/PWAInstallBanner';
 import { Footer } from './components/common/Footer';
 import { SupportTicketModal } from './components/support/SupportTicketModal';
+import { ErrorBoundary } from './components/common/ErrorBoundary';
 
 const StudentView = lazy(() => import('./components/student/StudentView').then((m) => ({ default: m.StudentView })));
 const TeacherView = lazy(() => import('./components/teacher/TeacherView').then((m) => ({ default: m.TeacherView })));
@@ -67,11 +68,13 @@ function AppContent() {
 
 export default function App() {
   return (
-    <ToastProvider>
-      <AuthProvider>
-        <AppContent />
-        <PWAInstallBanner />
-      </AuthProvider>
-    </ToastProvider>
+    <ErrorBoundary>
+      <ToastProvider>
+        <AuthProvider>
+          <AppContent />
+          <PWAInstallBanner />
+        </AuthProvider>
+      </ToastProvider>
+    </ErrorBoundary>
   );
 }

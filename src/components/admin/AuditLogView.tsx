@@ -37,6 +37,7 @@ export const AuditLogView: React.FC<AuditLogViewProps> = ({ currentUser }) => {
     reverseAmount: number;
   } | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [, setTick] = useState(0);
   const { showToast } = useToast();
 
@@ -55,7 +56,19 @@ export const AuditLogView: React.FC<AuditLogViewProps> = ({ currentUser }) => {
     setRefreshing(false);
   };
 
+  const handleLoadOlder = async () => {
+    if (loadingMore) return;
+    setLoadingMore(true);
+    const res = await repository.loadOlderAuditLogs();
+    setTick((t) => t + 1);
+    setLoadingMore(false);
+    if (res.loadedCount === 0 && !res.hasMore) {
+      showToast('تم عرض جميع السجلات المحفوظة بالكامل.', 'info');
+    }
+  };
+
   const logs = repository.getAuditLogs();
+  const hasMoreLogs = repository.hasMoreAuditLogs();
 
   const filteredLogs = logs.filter((log) => {
     if (filterType !== 'all' && log.targetType !== filterType) return false;
@@ -249,6 +262,26 @@ export const AuditLogView: React.FC<AuditLogViewProps> = ({ currentUser }) => {
           })
         )}
       </div>
+
+      {/* Pagination Footer: All audit logs stay persisted in Firestore; load older pages on demand */}
+      {logs.length > 0 && (
+        <div className="flex items-center justify-between gap-3 pt-1">
+          <span className="text-[11px] font-bold text-slate-500">
+            السجلات المعروضة: {filteredLogs.length} (المحفوظة محلياً: {logs.length})
+          </span>
+          {hasMoreLogs && (
+            <button
+              type="button"
+              onClick={() => void handleLoadOlder()}
+              disabled={loadingMore}
+              className="px-3.5 py-2 rounded-xl bg-white hover:bg-slate-50 disabled:opacity-60 text-slate-700 border border-slate-200 text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loadingMore ? 'animate-spin' : ''}`} />
+              <span>{loadingMore ? 'جارٍ تحميل السجلات الأقدم...' : 'تحميل سجلات أقدم'}</span>
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Confirmation Modal: Reverse Point Operation */}
       {reverseTarget && (

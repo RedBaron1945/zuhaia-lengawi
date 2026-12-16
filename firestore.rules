@@ -461,6 +461,30 @@ service cloud.firestore {
       );
     }
 
+    function isValidErrorLog(data) {
+      return data.keys().hasAll(['id', 'source', 'severity', 'message', 'status', 'timestamp']) &&
+        data.keys().hasOnly([
+          'id', 'source', 'severity', 'message', 'code', 'stack', 'context', 'url',
+          'userId', 'userName', 'userRole', 'userAgent', 'status', 'resolvedAt', 'resolvedBy', 'timestamp'
+        ]) &&
+        data.id is string && data.id.size() >= 1 && data.id.size() <= 128 &&
+        data.source in ['runtime', 'promise', 'react', 'firestore', 'network', 'auth'] &&
+        data.severity in ['error', 'warning'] &&
+        data.message is string && data.message.size() >= 1 && data.message.size() <= 500 &&
+        (!('code' in data) || data.code == null || (data.code is string && data.code.size() <= 100)) &&
+        (!('stack' in data) || data.stack == null || (data.stack is string && data.stack.size() <= 2500)) &&
+        (!('context' in data) || data.context == null || (data.context is string && data.context.size() <= 1000)) &&
+        (!('url' in data) || data.url == null || (data.url is string && data.url.size() <= 500)) &&
+        (!('userId' in data) || data.userId == null || (data.userId is string && data.userId.size() <= 128)) &&
+        (!('userName' in data) || data.userName == null || (data.userName is string && data.userName.size() <= 200)) &&
+        (!('userRole' in data) || data.userRole == null || data.userRole in ['student', 'teacher', 'supervisor', 'admin', 'guest']) &&
+        (!('userAgent' in data) || data.userAgent == null || (data.userAgent is string && data.userAgent.size() <= 300)) &&
+        data.status in ['open', 'resolved'] &&
+        (!('resolvedAt' in data) || data.resolvedAt == null || (data.resolvedAt is string && data.resolvedAt.size() <= 64)) &&
+        (!('resolvedBy' in data) || data.resolvedBy == null || (data.resolvedBy is string && data.resolvedBy.size() <= 200)) &&
+        data.timestamp is string && data.timestamp.size() >= 1 && data.timestamp.size() <= 64;
+    }
+
     // -------------------------------------------------------------------------
     // Collection Security Rules
     // -------------------------------------------------------------------------
@@ -598,10 +622,12 @@ service cloud.firestore {
       allow get: if isValidId(transactionId) && (
         isAdmin() ||
         isSupervisor() ||
+        isTeacher() ||
         isOwnStudentId(existing().studentId)
       );
       allow list: if isAdmin() ||
         isSupervisor() ||
+        isTeacher() ||
         isOwnStudentId(existing().studentId);
       allow create: if isValidId(transactionId) && isAuthenticated() && isValidTransaction(incoming()) && (
         isAdmin() ||
@@ -741,6 +767,24 @@ service cloud.firestore {
       );
       allow update: if isValidId(readId) && isAuthenticated() && isValidSupportMessageRead(incoming()) && isAdmin();
       allow delete: if isValidId(readId) && isAdmin();
+    }
+
+    match /error_logs/{errorId} {
+      allow get: if isValidId(errorId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(errorId) && isAuthenticated() && isValidErrorLog(incoming()) &&
+        incoming().id == errorId &&
+        incoming().status == 'open' && (
+          isAdmin() ||
+          !('userId' in incoming()) ||
+          incoming().userId == null ||
+          incoming().userId == request.auth.uid
+        );
+      allow update: if isValidId(errorId) && isAdmin() && isValidErrorLog(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().timestamp == existing().timestamp &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'resolvedAt', 'resolvedBy']);
+      allow delete: if isValidId(errorId) && isAdmin();
     }
   }
 }

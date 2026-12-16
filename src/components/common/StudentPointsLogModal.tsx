@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Student } from '../../types';
 import { repository, subscribeToDataChanges } from '../../services/storageService';
+import { useAuth } from '../../context/AuthContext';
+import { useToast } from '../../context/ToastContext';
 import { groupTransactionsByDay, DailyPointsGroup, formatOfficialActorName } from '../../utils/pointUtils';
 import { formatGregorianArabicDate } from '../../utils/dateUtils';
 import {
@@ -11,7 +13,10 @@ import {
   Sparkles,
   ChevronDown,
   ChevronUp,
-  RefreshCw,
+  Trash2,
+  RotateCcw,
+  AlertTriangle,
+  Loader2,
 } from 'lucide-react';
 
 interface StudentPointsLogModalProps {
@@ -70,31 +75,22 @@ export const StudentPointsLogModal: React.FC<StudentPointsLogModalProps> = ({
   student,
   onClose,
 }) => {
+  const { currentUser } = useAuth();
+  const { showToast } = useToast();
+  const isAdmin = currentUser?.role === 'admin';
+
   const [sortOrder, setSortOrder] = useState<SortOrder>('newest');
   const [expandedDays, setExpandedDays] = useState<Record<string, boolean>>({});
   const [syncTick, setSyncTick] = useState(0);
-  const [isLedgerReady, setIsLedgerReady] = useState(false);
-  const [isSyncingBalance, setIsSyncingBalance] = useState(false);
-  const [syncFeedback, setSyncFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [confirmAction, setConfirmAction] = useState<'additional' | 'reset_all' | null>(null);
+  const [isProcessingAction, setIsProcessingAction] = useState(false);
 
   useEffect(() => {
     if (!student) return;
-    let active = true;
     setSortOrder('newest');
     setExpandedDays({});
-    setSyncFeedback(null);
-    const activeUser = repository.getActiveUser();
-    if (activeUser?.role === 'admin') {
-      setIsLedgerReady(false);
-      void repository.refreshStudentLedger(student.id, true).finally(() => {
-        if (active) setIsLedgerReady(true);
-      });
-    } else {
-      setIsLedgerReady(true);
-    }
-    return () => {
-      active = false;
-    };
+    setConfirmAction(null);
+    void repository.refreshStudentLedger(student.id, false);
   }, [student?.id]);
 
   useEffect(() => {
@@ -134,47 +130,11 @@ export const StudentPointsLogModal: React.FC<StudentPointsLogModalProps> = ({
     if (!liveStudent) return [];
     const transactions = repository.getTransactions({ studentId: liveStudent.id });
     const evaluations = repository.getEvaluationsHistory(liveStudent.id);
-    return groupTransactionsByDay(transactions, evaluations, liveStudent.currentPoints);
+    return groupTransactionsByDay(transactions, evaluations);
   }, [liveStudent, syncTick]);
 
-  const recordedDaysCount = useMemo(
-    () => dailyGroups.filter((g) => !g.isOpeningBalance).length,
-    [dailyGroups]
-  );
-
-  const ledgerActualTotal = useMemo(() => {
-    const realDays = dailyGroups
-      .filter((g) => !g.isOpeningBalance)
-      .sort((a, b) => a.dateKey.localeCompare(b.dateKey));
-    let running = 0;
-    for (const day of realDays) {
-      running = Math.max(0, running + day.totalPoints);
-    }
-    return running;
-  }, [dailyGroups]);
-
-  const activeUser = repository.getActiveUser();
-  const canSyncBalance =
-    isLedgerReady &&
-    Boolean(liveStudent) &&
-    activeUser?.role === 'admin' &&
-    recordedDaysCount > 0 &&
-    liveStudent!.currentPoints !== ledgerActualTotal;
-
-  const handleSyncBalanceToLedger = async () => {
-    if (!liveStudent || isSyncingBalance) return;
-    setIsSyncingBalance(true);
-    setSyncFeedback(null);
-    try {
-      const res = await repository.syncStudentBalanceToLedgerAsync(
-        liveStudent.id,
-        ledgerActualTotal
-      );
-      setSyncFeedback({ ok: res.success, text: res.message });
-    } finally {
-      setIsSyncingBalance(false);
-    }
-  };
+  const recordedDaysCount = dailyGroups.length;
+  const ledgerBalance = dailyGroups[0]?.cumulativePointsSoFar ?? 0;
 
   const dayEntries = useMemo(() => {
     if (!liveStudent) return [];
@@ -293,6 +253,31 @@ export const StudentPointsLogModal: React.FC<StudentPointsLogModalProps> = ({
     setExpandedDays(next);
   };
 
+  const handleConfirmAdminAction = async () => {
+    if (!liveStudent || !confirmAction || isProcessingAction) return;
+    setIsProcessingAction(true);
+    try {
+      if (confirmAction === 'additional') {
+        const res = await repository.deleteStudentAdditionalTransactionsAsync(liveStudent.id);
+        showToast(res.message, res.success ? 'success' : 'error');
+        if (res.success) {
+          setConfirmAction(null);
+          setSyncTick((t) => t + 1);
+        }
+      } else {
+        const res = await repository.resetStudentPointsAndLedgerAsync(liveStudent.id);
+        showToast(res.message, res.success ? 'success' : 'error');
+        if (res.success) {
+          setConfirmAction(null);
+          setExpandedDays({});
+          setSyncTick((t) => t + 1);
+        }
+      }
+    } finally {
+      setIsProcessingAction(false);
+    }
+  };
+
   if (!liveStudent) return null;
 
   return (
@@ -345,9 +330,9 @@ export const StudentPointsLogModal: React.FC<StudentPointsLogModalProps> = ({
             <div className="bg-white rounded-xl border border-slate-200 px-3 py-2">
               <span className="text-[11px] text-slate-500 font-bold block">الرصيد الحالي</span>
               <div className="text-base sm:text-lg font-black text-teal-800 tabular-nums mt-0.5">
-                {liveStudent.currentPoints}{' '}
+                {ledgerBalance}{' '}
                 <span className="text-[11px] font-bold text-slate-500">
-                  {formatPointsArabicUnit(Math.abs(liveStudent.currentPoints))}
+                  {formatPointsArabicUnit(Math.abs(ledgerBalance))}
                 </span>
               </div>
             </div>
@@ -360,41 +345,33 @@ export const StudentPointsLogModal: React.FC<StudentPointsLogModalProps> = ({
             </div>
           </div>
 
-          {canSyncBalance && (
-            <div className="bg-amber-50 border border-amber-200 rounded-xl px-3 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-              <div className="text-xs font-bold text-amber-950 leading-relaxed">
-                الرصيد المحفوظ في ملف الطالب (<span className="font-black tabular-nums">{liveStudent.currentPoints}</span>) يختلف عن مجموع السجل الفعلي (<span className="font-black tabular-nums">{ledgerActualTotal}</span>).
+          {/* Expand/Collapse + Sort Toggle + Admin Reset Actions */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            {isAdmin ? (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setConfirmAction('additional')}
+                  disabled={isProcessingAction}
+                  className="px-2.5 py-1.5 rounded-xl bg-amber-50 border border-amber-200 hover:bg-amber-100 text-[11px] font-bold text-amber-900 inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer transition-colors disabled:opacity-50"
+                >
+                  <Trash2 className="w-3.5 h-3.5 text-amber-700" />
+                  <span>حذف العمليات الإضافية</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmAction('reset_all')}
+                  disabled={isProcessingAction}
+                  className="px-2.5 py-1.5 rounded-xl bg-rose-50 border border-rose-200 hover:bg-rose-100 text-[11px] font-bold text-rose-800 inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer transition-colors disabled:opacity-50"
+                >
+                  <RotateCcw className="w-3.5 h-3.5 text-rose-700" />
+                  <span>تصفير الرصيد والسجل إلى 0</span>
+                </button>
               </div>
-              <button
-                type="button"
-                onClick={handleSyncBalanceToLedger}
-                disabled={isSyncingBalance}
-                className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white text-xs font-extrabold inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${isSyncingBalance ? 'animate-spin' : ''}`} />
-                <span>
-                  {isSyncingBalance
-                    ? 'جارٍ المطابقة...'
-                    : `مطابقة الرصيد مع السجل (${ledgerActualTotal} ن)`}
-                </span>
-              </button>
-            </div>
-          )}
+            ) : (
+              <div />
+            )}
 
-          {syncFeedback && (
-            <div
-              className={`rounded-xl px-3 py-2 text-xs font-bold border ${
-                syncFeedback.ok
-                  ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
-                  : 'bg-rose-50 border-rose-200 text-rose-900'
-              }`}
-            >
-              {syncFeedback.text}
-            </div>
-          )}
-
-          {/* Expand/Collapse + Sort Toggle */}
-          <div className="flex flex-wrap items-center justify-end gap-2">
             <div className="flex items-center gap-2 shrink-0">
               {filteredEntries.length > 0 && (
                 <button
@@ -704,6 +681,74 @@ export const StudentPointsLogModal: React.FC<StudentPointsLogModalProps> = ({
             إغلاق
           </button>
         </div>
+
+        {/* Admin Confirmation Overlay */}
+        {isAdmin && confirmAction && (
+          <div
+            className="fixed inset-0 z-[70] bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4 animate-fade-in"
+            onClick={() => !isProcessingAction && setConfirmAction(null)}
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-sm bg-white rounded-3xl border border-slate-200 shadow-2xl p-5 text-right space-y-4 animate-scale-up"
+            >
+              <div className="flex items-center gap-2.5">
+                <div
+                  className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+                    confirmAction === 'reset_all'
+                      ? 'bg-rose-50 text-rose-600 border border-rose-200'
+                      : 'bg-amber-50 text-amber-700 border border-amber-200'
+                  }`}
+                >
+                  <AlertTriangle className="w-5 h-5" />
+                </div>
+                <h4 className="text-sm font-black text-slate-900">
+                  {confirmAction === 'reset_all'
+                    ? 'تصفير الرصيد والسجل إلى 0'
+                    : 'حذف كافة العمليات الإضافية'}
+                </h4>
+              </div>
+
+              <p className="text-xs text-slate-600 leading-relaxed">
+                {confirmAction === 'reset_all'
+                  ? `سيتم حذف كافة العمليات الإضافية وتقييمات النقاط وطلبات المتجر المسجلة للطالب (${liveStudent.name}) نهائياً وضبط رصيده إلى 0 نقطة (مع الإبقاء على بيانات الحساب والحلقة والحضور كما هي)، لتتمكن من إضافة النقاط التي تريدها من البداية بشكل نظيف تماماً.`
+                  : `سيتم حذف كافة العمليات الإضافية (الاستبدالات والاسترجاعات والإضافات والخصومات الإدارية) المسجلة للطالب (${liveStudent.name}) نهائياً مع الإبقاء على تقييمات المعلم اليومية فقط.`}
+              </p>
+
+              <div className="flex flex-col gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={isProcessingAction}
+                  onClick={handleConfirmAdminAction}
+                  className={`w-full min-h-[44px] rounded-xl text-white font-bold text-xs inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors disabled:opacity-60 ${
+                    confirmAction === 'reset_all'
+                      ? 'bg-rose-600 hover:bg-rose-700'
+                      : 'bg-amber-600 hover:bg-amber-700'
+                  }`}
+                >
+                  {isProcessingAction ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>جارٍ التنفيذ...</span>
+                    </>
+                  ) : confirmAction === 'reset_all' ? (
+                    'نعم، تصفير الرصيد والسجل إلى 0'
+                  ) : (
+                    'نعم، حذف العمليات الإضافية'
+                  )}
+                </button>
+                <button
+                  type="button"
+                  disabled={isProcessingAction}
+                  onClick={() => setConfirmAction(null)}
+                  className="w-full min-h-[40px] rounded-xl border border-slate-200 text-slate-600 font-bold text-xs hover:bg-slate-50 cursor-pointer disabled:opacity-50"
+                >
+                  إلغاء
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

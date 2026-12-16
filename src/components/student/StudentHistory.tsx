@@ -18,12 +18,12 @@ export const StudentHistory: React.FC<StudentHistoryProps> = ({ studentId }) => 
   const [activeTab, setActiveTab] = useState<'points' | 'rewards'>('points');
   const [expandedDays, setExpandedDays] = useState<Record<string, boolean>>({});
 
-  const student = repository.getStudentById(studentId);
   const transactions = repository.getTransactions({ studentId });
   const redemptionRequests = repository.getRedemptionRequests({ studentId });
   const evaluations = repository.getEvaluationsHistory(studentId);
-  const dailyGroups = groupTransactionsByDay(transactions, evaluations, student?.currentPoints);
-  const recordedDaysCount = dailyGroups.filter((g) => !g.isOpeningBalance).length;
+  const dailyGroups = groupTransactionsByDay(transactions, evaluations);
+  const recordedDaysCount = dailyGroups.length;
+  const ledgerBalance = dailyGroups[0]?.cumulativePointsSoFar ?? 0;
 
   const toggleDayExpanded = (dateKey: string) => {
     setExpandedDays((prev) => ({
@@ -95,7 +95,7 @@ export const StudentHistory: React.FC<StudentHistoryProps> = ({ studentId }) => 
                 </div>
                 <div className="flex items-baseline gap-2">
                   <span className="text-3xl sm:text-4xl font-black tracking-tight text-white tabular-nums drop-shadow-sm">
-                    {student?.currentPoints ?? 0}
+                    {ledgerBalance}
                   </span>
                   <span className="text-sm font-bold text-teal-200">نقطة تراكمية</span>
                 </div>

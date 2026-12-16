@@ -398,3 +398,27 @@ export interface SupportMessageRead {
   userRole: Role;
   readAt: string; // ISO string
 }
+
+export type ErrorLogSource = 'runtime' | 'promise' | 'react' | 'firestore' | 'network' | 'auth';
+export type ErrorLogSeverity = 'error' | 'warning';
+export type ErrorLogStatus = 'open' | 'resolved';
+
+export interface ErrorLog {
+  id: string;
+  source: ErrorLogSource;
+  severity: ErrorLogSeverity;
+  message: string;
+  code?: string;
+  stack?: string;
+  context?: string;
+  url?: string;
+  userId?: string;
+  userName?: string;
+  userRole?: Role | 'guest';
+  userAgent?: string;
+  status: ErrorLogStatus;
+  resolvedAt?: string;
+  resolvedBy?: string;
+  timestamp: string; // ISO string
+}
+

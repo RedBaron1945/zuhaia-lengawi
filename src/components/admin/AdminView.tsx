@@ -5,16 +5,19 @@ import { StudentsManagement } from './StudentsManagement';
 import { RewardsManagement } from './RewardsManagement';
 import { PointRulesSettings } from './PointRulesSettings';
 import { AuditLogView } from './AuditLogView';
+import { ErrorLogsView } from './ErrorLogsView';
 import { SupportTicketsManager } from './SupportTicketsManager';
 import { BottomNav } from '../common/BottomNav';
-import { Users, Gift, Settings, ShieldCheck, LifeBuoy, Terminal } from 'lucide-react';
+import { Users, Gift, Settings, ShieldCheck, LifeBuoy, Terminal, AlertTriangle } from 'lucide-react';
 
 interface AdminViewProps {
   currentUser: User;
 }
 
 export const AdminView: React.FC<AdminViewProps> = ({ currentUser }) => {
-  const [activeTab, setActiveTab] = useState<'students' | 'points' | 'rewards_mgmt' | 'tickets' | 'settings' | 'audit'>('students');
+  const [activeTab, setActiveTab] = useState<
+    'students' | 'points' | 'rewards_mgmt' | 'tickets' | 'settings' | 'audit' | 'errors'
+  >('students');
   const [, setTick] = useState(0);
 
   useEffect(() => {
@@ -26,9 +29,11 @@ export const AdminView: React.FC<AdminViewProps> = ({ currentUser }) => {
 
   const tickets = repository.getSupportTickets();
   const students = repository.getStudents();
+  const errorLogs = repository.getErrorLogs();
   const activeStudentsCount = students.filter((s) => s.active).length;
   const openTicketsCount = tickets.filter((t) => t.status !== 'resolved').length;
   const pendingRedemptionsCount = repository.getRedemptionRequests({ status: 'pending' }).length;
+  const openErrorsCount = errorLogs.filter((e) => e.status === 'open').length;
 
   return (
     <div className="pb-24 max-w-5xl mx-auto px-3 sm:px-4 pt-3">
@@ -93,11 +98,25 @@ export const AdminView: React.FC<AdminViewProps> = ({ currentUser }) => {
             <button
               type="button"
               onClick={() => setActiveTab('rewards_mgmt')}
-              className="px-3.5 py-2 text-right hover:bg-white/5 transition-colors cursor-pointer rounded-l-xl"
+              className="px-3.5 py-2 text-right hover:bg-white/5 transition-colors cursor-pointer"
             >
               <span className="block text-[10px] font-medium text-slate-400">طلبات مكافآت</span>
               <span className="block text-sm font-black text-indigo-200 tabular-nums font-mono">
                 {pendingRedemptionsCount}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('errors')}
+              className="px-3.5 py-2 text-right hover:bg-white/5 transition-colors cursor-pointer rounded-l-xl"
+            >
+              <span className="block text-[10px] font-medium text-slate-400">أخطاء مفتوحة</span>
+              <span
+                className={`block text-sm font-black tabular-nums font-mono ${
+                  openErrorsCount > 0 ? 'text-rose-300' : 'text-emerald-300'
+                }`}
+              >
+                {openErrorsCount}
               </span>
             </button>
           </div>
@@ -154,7 +173,21 @@ export const AdminView: React.FC<AdminViewProps> = ({ currentUser }) => {
           }`}
         >
           <ShieldCheck className="w-4 h-4" />
-          <span>سجل العمليات (Audit)</span>
+          <span>سجل العمليات</span>
+        </button>
+        <button
+          onClick={() => setActiveTab('errors')}
+          className={`flex-1 py-2 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
+            activeTab === 'errors' ? 'bg-indigo-900 text-white shadow-xs' : 'text-slate-600 hover:text-slate-900'
+          }`}
+        >
+          <AlertTriangle className="w-4 h-4" />
+          <span>سجلات الأخطاء</span>
+          {openErrorsCount > 0 && (
+            <span className="bg-rose-500 text-white text-[10px] px-1.5 py-0.2 rounded-full font-black tabular-nums">
+              {openErrorsCount}
+            </span>
+          )}
         </button>
       </div>
 
@@ -176,13 +209,14 @@ export const AdminView: React.FC<AdminViewProps> = ({ currentUser }) => {
         <PointRulesSettings adminUser={currentUser} onUpdate={() => setTick((t) => t + 1)} />
       )}
       {activeTab === 'audit' && <AuditLogView currentUser={currentUser} />}
+      {activeTab === 'errors' && <ErrorLogsView currentUser={currentUser} />}
 
       {/* Mobile Bottom Navigation */}
       <BottomNav
         role="admin"
         activeTab={activeTab}
         onTabChange={(t) => setActiveTab(t as any)}
-        badges={{ tickets: tickets.length }}
+        badges={{ tickets: tickets.length, errors: openErrorsCount }}
       />
     </div>
   );

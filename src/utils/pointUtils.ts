@@ -352,6 +352,9 @@ export function groupTransactionsByDay(
         if (tx.type === 'reward_redemption') {
           label = 'استبدال مكافأة';
           badgeClass = 'bg-rose-50 text-rose-800 border-rose-200';
+        } else if (tx.type === 'refund') {
+          label = 'استرجاع نقاط';
+          badgeClass = 'bg-teal-50 text-teal-800 border-teal-200';
         } else if (tx.type === 'admin_bonus') {
           label = 'إضافة إدارية';
           badgeClass = 'bg-emerald-50 text-emerald-800 border-emerald-200';
@@ -386,6 +389,9 @@ export function groupTransactionsByDay(
         } else if (tx.type === 'reward_redemption') {
           label = 'استبدال مكافأة';
           badgeClass = 'bg-rose-50 text-rose-800 border-rose-200';
+        } else if (tx.type === 'refund') {
+          label = 'استرجاع نقاط';
+          badgeClass = 'bg-teal-50 text-teal-800 border-teal-200';
         } else if (tx.type === 'admin_bonus') {
           label = 'إضافة إدارية';
           badgeClass = 'bg-emerald-50 text-emerald-800 border-emerald-200';
@@ -474,22 +480,25 @@ export function groupTransactionsByDay(
   // 1. Sort chronologically (oldest first) to calculate running cumulative balance across days
   groups.sort((a, b) => a.dateKey.localeCompare(b.dateKey));
 
+  // Track true algebraic running balance across days (never clamp intermediate deficits to 0,
+  // otherwise an overspend on day 1 followed by a refund on day 2 would generate phantom points).
   let ledgerOnlyRunning = 0;
   groups.forEach((g) => {
-    ledgerOnlyRunning = Math.max(0, ledgerOnlyRunning + g.totalPoints);
+    ledgerOnlyRunning += g.totalPoints;
   });
+  const clampedLedgerTotal = Math.max(0, ledgerOnlyRunning);
 
   const openingBalance =
     typeof authoritativeBalance === 'number' &&
     Number.isFinite(authoritativeBalance) &&
-    authoritativeBalance > ledgerOnlyRunning
-      ? authoritativeBalance - ledgerOnlyRunning
+    authoritativeBalance > clampedLedgerTotal
+      ? authoritativeBalance - clampedLedgerTotal
       : 0;
 
   let runningCumulative = openingBalance;
   groups.forEach((g) => {
-    runningCumulative = Math.max(0, runningCumulative + g.totalPoints);
-    g.cumulativePointsSoFar = runningCumulative;
+    runningCumulative += g.totalPoints;
+    g.cumulativePointsSoFar = Math.max(0, runningCumulative);
   });
 
   if (openingBalance > 0) {
@@ -536,4 +545,17 @@ export function groupTransactionsByDay(
   groups.sort((a, b) => b.dateKey.localeCompare(a.dateKey));
 
   return groups;
+}
+
+/**
+ * Single source of truth for a student's points balance:
+ * Returns the exact cumulative total computed by groupTransactionsByDay
+ * from the student's transactions and evaluations (with no synthetic opening balance).
+ */
+export function computeLedgerPointsTotal(
+  transactions: PointTransaction[],
+  evaluations?: EvaluationRecord[]
+): number {
+  const groups = groupTransactionsByDay(transactions, evaluations);
+  return groups[0]?.cumulativePointsSoFar ?? 0;
 }

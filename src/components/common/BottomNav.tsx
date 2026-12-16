@@ -1,5 +1,5 @@
 import React from 'react';
-import { Home, Gift, Clock, Award, Users, BookOpen, BarChart3, Settings, LifeBuoy, Trophy } from 'lucide-react';
+import { Home, Gift, Clock, Award, Users, BookOpen, BarChart3, Settings, LifeBuoy, Trophy, AlertTriangle } from 'lucide-react';
 import { Role } from '../../types';
 
 interface BottomNavProps {
@@ -41,6 +41,7 @@ export const BottomNav: React.FC<BottomNavProps> = ({ role, activeTab, onTabChan
           { id: 'tickets', label: 'الدعم', icon: LifeBuoy },
           { id: 'settings', label: 'القواعد', icon: Settings },
           { id: 'audit', label: 'السجل', icon: Clock },
+          { id: 'errors', label: 'الأخطاء', icon: AlertTriangle },
         ];
       default:
         return [];

@@ -42,7 +42,7 @@ export const StudentView: React.FC<StudentViewProps> = ({ currentUser }) => {
   const circle = student?.circleId ? repository.getCircleById(student.circleId) : null;
   const allTransactions = student ? repository.getTransactions({ studentId: student.id }) : [];
   const allEvaluations = student ? repository.getEvaluationsHistory(student.id) : [];
-  const dailyGroups = groupTransactionsByDay(allTransactions, allEvaluations, student?.currentPoints);
+  const dailyGroups = groupTransactionsByDay(allTransactions, allEvaluations);
   const recentDays = dailyGroups.slice(0, 5);
 
   if (!student) {

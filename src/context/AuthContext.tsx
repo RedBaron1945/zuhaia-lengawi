@@ -3,6 +3,7 @@ import { User, Role, Student, Teacher } from '../types';
 import { INITIAL_USERS, SUPERVISOR_UID, TECH_SUPPORT_UID } from '../data/mockData';
 import { repository } from '../services/storageService';
 import { auth, db } from '../lib/firebase';
+import { reportAppError } from '../services/errorLogger';
 import { signInWithEmailAndPassword, signOut, onAuthStateChanged, User as FirebaseAuthUser } from 'firebase/auth';
 import { doc, getDoc, setDoc } from 'firebase/firestore';
 
@@ -261,6 +262,22 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         }
       } catch (err: any) {
         console.warn('Firebase login attempt:', err?.message);
+        const code = typeof err?.code === 'string' ? err.code : '';
+        const ignoredAuthCodes = new Set([
+          'auth/invalid-credential',
+          'auth/wrong-password',
+          'auth/user-not-found',
+          'auth/invalid-email',
+        ]);
+        if (code && !ignoredAuthCodes.has(code)) {
+          reportAppError({
+            source: 'auth',
+            severity: 'warning',
+            error: err,
+            code,
+            context: 'Firebase signInWithEmailAndPassword',
+          });
+        }
       }
     }
 

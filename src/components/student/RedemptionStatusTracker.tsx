@@ -8,6 +8,7 @@ import { formatOfficialActorName } from '../../utils/pointUtils';
 
 interface RedemptionStatusTrackerProps {
   request: RedemptionRequest;
+  onDismiss?: (req: RedemptionRequest) => void;
 }
 
 interface TrackerStep {
@@ -85,9 +86,11 @@ function getStatusPresentation(req: RedemptionRequest): {
 
 export const RedemptionStatusTracker: React.FC<RedemptionStatusTrackerProps> = ({
   request,
+  onDismiss,
 }) => {
   const presentation = getStatusPresentation(request);
   const reward = repository.getRewardById(request.rewardId);
+  const isFinished = request.status === 'delivered' || request.status === 'rejected';
 
   const metaParts: string[] = [`${request.rewardCost} نقطة`];
   if (request.requestDate) {
@@ -116,6 +119,18 @@ export const RedemptionStatusTracker: React.FC<RedemptionStatusTrackerProps> = (
             </p>
           </div>
         </div>
+
+        {onDismiss && isFinished && (
+          <button
+            type="button"
+            onClick={() => onDismiss(request)}
+            title="إغلاق النافذة (يبقى محفوظاً في سجل المتجر)"
+            aria-label="إغلاق نافذة متابعة الطلب"
+            className="min-w-[44px] min-h-[44px] -my-1.5 -ml-1.5 rounded-xl text-slate-400 hover:text-slate-700 hover:bg-slate-100 flex items-center justify-center transition-colors cursor-pointer shrink-0"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        )}
       </div>
 
       {/* Centered Current Stage Headline & Subtitle (matching reference tracker layout) */}

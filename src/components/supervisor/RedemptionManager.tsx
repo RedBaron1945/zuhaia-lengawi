@@ -13,7 +13,6 @@ import {
   MoreVertical,
   Trash2,
 } from 'lucide-react';
-import { ConfirmationModal } from '../common/ConfirmationModal';
 import { RewardVisual } from '../common/RewardVisual';
 import { formatHijriDateTime } from '../../utils/dateUtils';
 
@@ -48,6 +47,7 @@ export const RedemptionManager: React.FC<RedemptionManagerProps> = ({
     'نفاد الكوبونات لدى المتجر حالياً'
   );
   const [refundPoints, setRefundPoints] = useState(true);
+  const [deleteRefundPoints, setDeleteRefundPoints] = useState(true);
   const { showToast } = useToast();
 
   useEffect(() => {
@@ -153,6 +153,7 @@ export const RedemptionManager: React.FC<RedemptionManagerProps> = ({
 
   const handleOpenReject = (req: RedemptionRequest) => {
     setSelectedReq(req);
+    setRefundPoints(true);
     setRejectModalOpen(true);
   };
 
@@ -171,8 +172,8 @@ export const RedemptionManager: React.FC<RedemptionManagerProps> = ({
       showToast(
         `تم رفض الطلب${
           refundPoints
-            ? ` وإعادة ${selectedReq.rewardCost} نقطة لرصيد الطالب`
-            : ''
+            ? ` وإعادة ${selectedReq.rewardCost} نقطة للسجل`
+            : ' بدون إعادة نقاط'
         }`,
         'info'
       );
@@ -186,11 +187,13 @@ export const RedemptionManager: React.FC<RedemptionManagerProps> = ({
     if (!deleteConfirmReq) return;
     const res = repository.deleteRedemptionRequest(
       deleteConfirmReq.id,
-      supervisorName
+      supervisorName,
+      deleteRefundPoints
     );
     if (res.success) {
       showToast(res.message, 'info');
       setDeleteConfirmReq(null);
+      setDeleteRefundPoints(true);
       onUpdate?.();
     }
   };
@@ -534,15 +537,20 @@ export const RedemptionManager: React.FC<RedemptionManagerProps> = ({
               />
             </div>
 
-            <label className="flex items-center gap-2 p-3 bg-teal-50 border border-teal-200 rounded-xl cursor-pointer">
+            <label className="flex items-start gap-2 p-3 bg-teal-50 border border-teal-200 rounded-xl cursor-pointer">
               <input
                 type="checkbox"
                 checked={refundPoints}
                 onChange={(e) => setRefundPoints(e.target.checked)}
-                className="w-4 h-4 accent-teal-700 rounded-sm"
+                className="w-4 h-4 accent-teal-700 rounded-sm mt-0.5 shrink-0"
               />
-              <div className="text-xs font-bold text-teal-900">
-                إعادة النقاط ({selectedReq.rewardCost} نقطة) تلقائياً لرصيد الطالب
+              <div>
+                <div className="text-xs font-bold text-teal-900">
+                  إعادة النقاط ({selectedReq.rewardCost} نقطة) للسجل
+                </div>
+                <div className="text-[11px] text-teal-800/80 mt-0.5 leading-relaxed">
+                  تعكس عملية الخصم الأصلية فقط ليعود الطالب لرصيده الفعلي بدون أي زيادة إضافية.
+                </div>
               </div>
             </label>
 
@@ -568,20 +576,58 @@ export const RedemptionManager: React.FC<RedemptionManagerProps> = ({
 
       {/* Delete Confirmation Modal */}
       {deleteConfirmReq && (
-        <ConfirmationModal
-          isOpen={!!deleteConfirmReq}
-          onClose={() => setDeleteConfirmReq(null)}
-          onConfirm={handleConfirmDelete}
-          title="حذف المطالبة من السجل"
-          message={`هل أنت متأكد من حذف مطالبة (${deleteConfirmReq.rewardTitle}) للطالب (${deleteConfirmReq.studentName}) نهائياً؟${
-            deleteConfirmReq.status === 'pending' && !deleteConfirmReq.refunded
-              ? ` سيتم استرداد (${deleteConfirmReq.rewardCost} نقطة) تلقائياً لرصيد الطالب.`
-              : ''
-          }`}
-          confirmText="نعم، حذف"
-          cancelText="إلغاء"
-          type="danger"
-        />
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs animate-fade-in">
+          <div className="w-full max-w-sm bg-white rounded-3xl shadow-2xl border border-slate-200 overflow-hidden text-right p-5 animate-scale-up space-y-4">
+            <h3 className="text-sm font-extrabold text-slate-900 flex items-center gap-1.5">
+              <Trash2 className="w-4 h-4 text-rose-600" />
+              <span>حذف المطالبة من السجل</span>
+            </h3>
+
+            <p className="text-xs text-slate-600 leading-relaxed">
+              هل أنت متأكد من حذف مطالبة ({deleteConfirmReq.rewardTitle}) للطالب (
+              {deleteConfirmReq.studentName}) نهائياً؟
+            </p>
+
+            {deleteConfirmReq.status === 'pending' && !deleteConfirmReq.refunded && (
+              <label className="flex items-start gap-2 p-3 bg-teal-50 border border-teal-200 rounded-xl cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={deleteRefundPoints}
+                  onChange={(e) => setDeleteRefundPoints(e.target.checked)}
+                  className="w-4 h-4 accent-teal-700 rounded-sm mt-0.5 shrink-0"
+                />
+                <div>
+                  <div className="text-xs font-bold text-teal-900">
+                    إعادة النقاط ({deleteConfirmReq.rewardCost} نقطة) للسجل
+                  </div>
+                  <div className="text-[11px] text-teal-800/80 mt-0.5 leading-relaxed">
+                    تعكس عملية الخصم الأصلية في السجل ليعود الطالب لرصيده الفعلي فقط (يمكنك إلغاء التحديد لحذف الطلب دون إضافة نقاط).
+                  </div>
+                </div>
+              </label>
+            )}
+
+            <div className="flex flex-col gap-2 pt-1">
+              <button
+                type="button"
+                onClick={handleConfirmDelete}
+                className="w-full min-h-[44px] rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs cursor-pointer"
+              >
+                نعم، حذف
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setDeleteConfirmReq(null);
+                  setDeleteRefundPoints(true);
+                }}
+                className="w-full min-h-[40px] rounded-xl border border-slate-200 text-slate-600 font-medium text-xs hover:bg-slate-50 cursor-pointer"
+              >
+                إلغاء
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );
