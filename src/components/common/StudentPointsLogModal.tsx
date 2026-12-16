@@ -11,6 +11,7 @@ import {
   Sparkles,
   ChevronDown,
   ChevronUp,
+  RefreshCw,
 } from 'lucide-react';
 
 interface StudentPointsLogModalProps {
@@ -72,12 +73,28 @@ export const StudentPointsLogModal: React.FC<StudentPointsLogModalProps> = ({
   const [sortOrder, setSortOrder] = useState<SortOrder>('newest');
   const [expandedDays, setExpandedDays] = useState<Record<string, boolean>>({});
   const [syncTick, setSyncTick] = useState(0);
+  const [isLedgerReady, setIsLedgerReady] = useState(false);
+  const [isSyncingBalance, setIsSyncingBalance] = useState(false);
+  const [syncFeedback, setSyncFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
   useEffect(() => {
     if (!student) return;
+    let active = true;
     setSortOrder('newest');
     setExpandedDays({});
-    void repository.refreshStudentLedger(student.id);
+    setSyncFeedback(null);
+    const activeUser = repository.getActiveUser();
+    if (activeUser?.role === 'admin') {
+      setIsLedgerReady(false);
+      void repository.refreshStudentLedger(student.id, true).finally(() => {
+        if (active) setIsLedgerReady(true);
+      });
+    } else {
+      setIsLedgerReady(true);
+    }
+    return () => {
+      active = false;
+    };
   }, [student?.id]);
 
   useEffect(() => {
@@ -117,8 +134,47 @@ export const StudentPointsLogModal: React.FC<StudentPointsLogModalProps> = ({
     if (!liveStudent) return [];
     const transactions = repository.getTransactions({ studentId: liveStudent.id });
     const evaluations = repository.getEvaluationsHistory(liveStudent.id);
-    return groupTransactionsByDay(transactions, evaluations);
+    return groupTransactionsByDay(transactions, evaluations, liveStudent.currentPoints);
   }, [liveStudent, syncTick]);
+
+  const recordedDaysCount = useMemo(
+    () => dailyGroups.filter((g) => !g.isOpeningBalance).length,
+    [dailyGroups]
+  );
+
+  const ledgerActualTotal = useMemo(() => {
+    const realDays = dailyGroups
+      .filter((g) => !g.isOpeningBalance)
+      .sort((a, b) => a.dateKey.localeCompare(b.dateKey));
+    let running = 0;
+    for (const day of realDays) {
+      running = Math.max(0, running + day.totalPoints);
+    }
+    return running;
+  }, [dailyGroups]);
+
+  const activeUser = repository.getActiveUser();
+  const canSyncBalance =
+    isLedgerReady &&
+    Boolean(liveStudent) &&
+    activeUser?.role === 'admin' &&
+    recordedDaysCount > 0 &&
+    liveStudent!.currentPoints !== ledgerActualTotal;
+
+  const handleSyncBalanceToLedger = async () => {
+    if (!liveStudent || isSyncingBalance) return;
+    setIsSyncingBalance(true);
+    setSyncFeedback(null);
+    try {
+      const res = await repository.syncStudentBalanceToLedgerAsync(
+        liveStudent.id,
+        ledgerActualTotal
+      );
+      setSyncFeedback({ ok: res.success, text: res.message });
+    } finally {
+      setIsSyncingBalance(false);
+    }
+  };
 
   const dayEntries = useMemo(() => {
     if (!liveStudent) return [];
@@ -299,10 +355,43 @@ export const StudentPointsLogModal: React.FC<StudentPointsLogModalProps> = ({
             <div className="bg-white rounded-xl border border-slate-200 px-3 py-2">
               <span className="text-[11px] text-slate-500 font-bold block">الأيام المرصودة</span>
               <div className="text-base sm:text-lg font-black text-slate-900 tabular-nums mt-0.5">
-                {formatDaysArabic(dailyGroups.length)}
+                {formatDaysArabic(recordedDaysCount)}
               </div>
             </div>
           </div>
+
+          {canSyncBalance && (
+            <div className="bg-amber-50 border border-amber-200 rounded-xl px-3 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="text-xs font-bold text-amber-950 leading-relaxed">
+                الرصيد المحفوظ في ملف الطالب (<span className="font-black tabular-nums">{liveStudent.currentPoints}</span>) يختلف عن مجموع السجل الفعلي (<span className="font-black tabular-nums">{ledgerActualTotal}</span>).
+              </div>
+              <button
+                type="button"
+                onClick={handleSyncBalanceToLedger}
+                disabled={isSyncingBalance}
+                className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white text-xs font-extrabold inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isSyncingBalance ? 'animate-spin' : ''}`} />
+                <span>
+                  {isSyncingBalance
+                    ? 'جارٍ المطابقة...'
+                    : `مطابقة الرصيد مع السجل (${ledgerActualTotal} ن)`}
+                </span>
+              </button>
+            </div>
+          )}
+
+          {syncFeedback && (
+            <div
+              className={`rounded-xl px-3 py-2 text-xs font-bold border ${
+                syncFeedback.ok
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                  : 'bg-rose-50 border-rose-200 text-rose-900'
+              }`}
+            >
+              {syncFeedback.text}
+            </div>
+          )}
 
           {/* Expand/Collapse + Sort Toggle */}
           <div className="flex flex-wrap items-center justify-end gap-2">
@@ -368,13 +457,17 @@ export const StudentPointsLogModal: React.FC<StudentPointsLogModalProps> = ({
                 } = entry;
 
                 const isExpanded = Boolean(expandedDays[group.dateKey]);
-                const dayTitle = group.isToday
+                const dayTitle = group.isOpeningBalance
+                  ? group.arabicDayName
+                  : group.isToday
                   ? `اليوم · ${group.arabicDayName}`
                   : group.isYesterday
                   ? `أمس · ${group.arabicDayName}`
                   : group.arabicDayName;
 
-                const gregorianDate = formatGregorianArabicDate(group.dateKey);
+                const gregorianDate = group.isOpeningBalance
+                  ? ''
+                  : formatGregorianArabicDate(group.dateKey);
                 const pointsColor =
                   group.totalPoints > 0
                     ? 'text-emerald-700'
@@ -428,10 +521,14 @@ export const StudentPointsLogModal: React.FC<StudentPointsLogModalProps> = ({
                         </h4>
                         <div className="text-[11px] text-slate-500 font-medium tabular-nums mt-0.5 leading-relaxed">
                           <span>{group.hijriDate}</span>
-                          <span aria-hidden="true" className="mx-1 text-slate-300">
-                            ·
-                          </span>
-                          <span>{gregorianDate}</span>
+                          {gregorianDate && (
+                            <>
+                              <span aria-hidden="true" className="mx-1 text-slate-300">
+                                ·
+                              </span>
+                              <span>{gregorianDate}</span>
+                            </>
+                          )}
                         </div>
                       </div>
 

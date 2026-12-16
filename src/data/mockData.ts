@@ -2047,7 +2047,7 @@ export const INITIAL_STUDENTS: Student[] = [
     id: 'igBtkWFr38g9pB5eWtUePQi5t5m2',
     name: 'عبدالله جمال فاروق',
     email: '',
-    circleId: 'circle_awf',
+    circleId: 'circle_abbas',
     currentPoints: 0,
     streakDays: 0,
     attendanceRate: 100,

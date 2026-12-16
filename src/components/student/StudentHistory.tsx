@@ -22,7 +22,8 @@ export const StudentHistory: React.FC<StudentHistoryProps> = ({ studentId }) => 
   const transactions = repository.getTransactions({ studentId });
   const redemptionRequests = repository.getRedemptionRequests({ studentId });
   const evaluations = repository.getEvaluationsHistory(studentId);
-  const dailyGroups = groupTransactionsByDay(transactions, evaluations);
+  const dailyGroups = groupTransactionsByDay(transactions, evaluations, student?.currentPoints);
+  const recordedDaysCount = dailyGroups.filter((g) => !g.isOpeningBalance).length;
 
   const toggleDayExpanded = (dateKey: string) => {
     setExpandedDays((prev) => ({
@@ -63,8 +64,8 @@ export const StudentHistory: React.FC<StudentHistoryProps> = ({ studentId }) => 
         >
           <Clock className="w-4 h-4 text-teal-700" />
           <span>
-            سجل النقاط ({dailyGroups.length}{' '}
-            {dailyGroups.length === 1 ? 'يوم' : dailyGroups.length > 10 ? 'يوماً' : 'أيام'})
+            سجل النقاط ({recordedDaysCount}{' '}
+            {recordedDaysCount === 1 ? 'يوم' : recordedDaysCount > 10 ? 'يوماً' : 'أيام'})
           </span>
         </button>
         <button
@@ -107,7 +108,7 @@ export const StudentHistory: React.FC<StudentHistoryProps> = ({ studentId }) => 
                 <div className="bg-white/10 backdrop-blur-xs rounded-2xl px-3.5 py-2 text-center border border-white/15">
                   <span className="text-[10px] text-teal-200 block font-semibold">سجل الأيام</span>
                   <span className="text-base font-black text-white tabular-nums">
-                    {dailyGroups.length} {dailyGroups.length === 1 ? 'يوم' : 'أيام'}
+                    {recordedDaysCount} {recordedDaysCount === 1 ? 'يوم' : 'أيام'}
                   </span>
                 </div>
               </div>
@@ -200,12 +201,13 @@ export const StudentHistory: React.FC<StudentHistoryProps> = ({ studentId }) => 
               }
               const summaryLine = summaryParts.join(' · ');
 
-              const dayTitle =
-                group.dayLabel === 'اليوم'
-                  ? `اليوم (${group.arabicDayName})`
-                  : group.dayLabel === 'أمس'
-                  ? `أمس (${group.arabicDayName})`
-                  : group.arabicDayName;
+              const dayTitle = group.isOpeningBalance
+                ? group.arabicDayName
+                : group.dayLabel === 'اليوم'
+                ? `اليوم (${group.arabicDayName})`
+                : group.dayLabel === 'أمس'
+                ? `أمس (${group.arabicDayName})`
+                : group.arabicDayName;
 
               return (
                 <div
@@ -261,7 +263,11 @@ export const StudentHistory: React.FC<StudentHistoryProps> = ({ studentId }) => 
                     <div className="mt-3 pt-3 border-t border-slate-100">
                       {/* Checkpoint banner showing running cumulative balance */}
                       <div className="flex items-center justify-between text-xs font-bold bg-teal-50/80 text-teal-950 px-3 py-1.5 rounded-xl border border-teal-200/80 mb-2.5">
-                        <span>الرصيد التراكمي المحقق حتى هذا اليوم:</span>
+                        <span>
+                          {group.isOpeningBalance
+                            ? 'الرصيد السابق المعتمد في ملف الطالب:'
+                            : 'الرصيد التراكمي المحقق حتى هذا اليوم:'}
+                        </span>
                         <span className="font-black tabular-nums">{group.cumulativePointsSoFar} نقطة</span>
                       </div>
 

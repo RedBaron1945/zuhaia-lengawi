@@ -42,7 +42,7 @@ export const StudentView: React.FC<StudentViewProps> = ({ currentUser }) => {
   const circle = student?.circleId ? repository.getCircleById(student.circleId) : null;
   const allTransactions = student ? repository.getTransactions({ studentId: student.id }) : [];
   const allEvaluations = student ? repository.getEvaluationsHistory(student.id) : [];
-  const dailyGroups = groupTransactionsByDay(allTransactions, allEvaluations);
+  const dailyGroups = groupTransactionsByDay(allTransactions, allEvaluations, student?.currentPoints);
   const recentDays = dailyGroups.slice(0, 5);
 
   if (!student) {
@@ -228,7 +228,9 @@ export const StudentView: React.FC<StudentViewProps> = ({ currentUser }) => {
                     <div className="flex flex-col gap-0.5 max-w-[65%]">
                       <div className="flex items-center gap-1.5">
                         <span className="font-bold text-slate-800">
-                          {day.dayLabel === 'اليوم'
+                          {day.isOpeningBalance
+                            ? day.arabicDayName
+                            : day.dayLabel === 'اليوم'
                             ? `نقاط اليوم (${day.arabicDayName})`
                             : day.dayLabel === 'أمس'
                             ? `نقاط أمس (${day.arabicDayName})`

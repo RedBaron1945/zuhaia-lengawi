@@ -52,6 +52,7 @@ import {
   setDoc,
   updateDoc,
   deleteDoc,
+  increment,
   onSnapshot,
   getDoc,
   getDocs,
@@ -338,46 +339,67 @@ function isEvaluationBeforeStart(ev: EvaluationRecord): boolean {
 }
 
 function isTransactionBeforeStart(tx: PointTransaction): boolean {
-  const refDate = extractRecordISODate(undefined, [tx.idempotencyKey, tx.id, tx.reason]);
-  if (refDate && refDate < RECORDING_START_DATE) {
-    return true;
+  const isNonEvalType =
+    tx.type === 'admin_bonus' ||
+    tx.type === 'admin_correction' ||
+    tx.type === 'reward_redemption' ||
+    tx.type === 'refund';
+
+  if (!isNonEvalType) {
+    const refDate = extractRecordISODate(undefined, [tx.idempotencyKey, tx.id, tx.reason]);
+    if (refDate && refDate < RECORDING_START_DATE) {
+      return true;
+    }
   }
   const txDate = extractRecordISODate(tx.date);
   return !!txDate && txDate < RECORDING_START_DATE;
 }
 
+function getEvaluationPointsValue(e: EvaluationRecord): number {
+  return typeof e.totalPoints === 'number' ? e.totalPoints : e.pointsAwarded || 0;
+}
+
+/**
+ * Resolves the authoritative evaluation when multiple records exist for the same (studentId, date)
+ * (e.g., after a student transfers circles and a previous circle recorded a 0-point absent entry).
+ * Drops ghost 0-point evaluations from non-current circles when the student's current circle is known.
+ */
+function pickAuthoritativeEvaluation(
+  candidates: EvaluationRecord[],
+  studentCurrentCircleId?: string
+): EvaluationRecord | undefined {
+  if (!candidates || candidates.length === 0) return undefined;
+  const normalizedStudentCircle = studentCurrentCircleId
+    ? normalizeCircleId(studentCurrentCircleId)
+    : null;
+
+  const filtered = normalizedStudentCircle
+    ? candidates.filter((e) => {
+        const evalCircle = e.circleId ? normalizeCircleId(e.circleId) : null;
+        if (!evalCircle || evalCircle === normalizedStudentCircle) return true;
+        // Ignore ghost 0-point / absent evaluations written by a previous circle
+        return getEvaluationPointsValue(e) > 0;
+      })
+    : candidates;
+
+  if (filtered.length === 0) return undefined;
+  if (filtered.length === 1) return filtered[0];
+
+  return [...filtered].sort((a, b) => {
+    if (normalizedStudentCircle) {
+      const aOwn = a.circleId && normalizeCircleId(a.circleId) === normalizedStudentCircle ? 1 : 0;
+      const bOwn = b.circleId && normalizeCircleId(b.circleId) === normalizedStudentCircle ? 1 : 0;
+      if (bOwn !== aOwn) return bOwn - aOwn;
+    }
+    const ptsDiff = getEvaluationPointsValue(b) - getEvaluationPointsValue(a);
+    if (ptsDiff !== 0) return ptsDiff;
+    return (b.timestamp || '').localeCompare(a.timestamp || '');
+  })[0];
+}
+
 function isAttendanceBeforeStart(att: AttendanceRecord): boolean {
   const iso = extractRecordISODate(att.date, [att.id, att.timestamp]);
   return !!iso && iso < RECORDING_START_DATE;
-}
-
-function computeStudentBalancesMap(transactions: PointTransaction[]): Map<string, number> {
-  const byStudent = new Map<string, PointTransaction[]>();
-  transactions.forEach((tx) => {
-    if (isTransactionBeforeStart(tx)) return;
-    if (tx.studentId && typeof tx.amount === 'number') {
-      const list = byStudent.get(tx.studentId);
-      if (list) list.push(tx);
-      else byStudent.set(tx.studentId, [tx]);
-    }
-  });
-
-  const balances = new Map<string, number>();
-  byStudent.forEach((txs, studentId) => {
-    const sorted = [...txs].sort((a, b) => {
-      const da = (a.date || '').split('T')[0];
-      const db = (b.date || '').split('T')[0];
-      if (da !== db) return da.localeCompare(db);
-      return (b.amount || 0) - (a.amount || 0);
-    });
-    let balance = 0;
-    for (const tx of sorted) {
-      balance = Math.max(0, balance + tx.amount);
-    }
-    balances.set(studentId, balance);
-  });
-
-  return balances;
 }
 
 function isStoreSpendingOrRefundTx(tx: PointTransaction): boolean {
@@ -394,21 +416,33 @@ function computeStudentCumulativeEarnedPoints(
   student: Student,
   transactions: PointTransaction[]
 ): number {
-  const validTxs = transactions.filter(
+  const studentTxs = transactions.filter(
     (tx) =>
       tx.studentId === student.id &&
       !deletedDocIds.has(tx.id) &&
       !isTransactionBeforeStart(tx) &&
-      typeof tx.amount === 'number' &&
-      !isStoreSpendingOrRefundTx(tx)
+      typeof tx.amount === 'number'
   );
 
+  // Net points spent in the store (redemptions are negative, refunds are positive so refunds cancel out)
+  let storeFlowSum = 0;
+  const earningTxs: PointTransaction[] = [];
+  for (const tx of studentTxs) {
+    if (isStoreSpendingOrRefundTx(tx)) {
+      storeFlowSum += tx.amount;
+    } else {
+      earningTxs.push(tx);
+    }
+  }
+  const netStoreSpent = Math.max(0, -storeFlowSum);
+  const balancePlusSpent = Math.max(0, (student.currentPoints || 0) + netStoreSpent);
+
   // Fallback when ledger transactions are not yet synced or empty
-  if (validTxs.length === 0) {
-    return Math.max(0, student.currentPoints || 0);
+  if (earningTxs.length === 0) {
+    return balancePlusSpent;
   }
 
-  const sorted = [...validTxs].sort((a, b) => {
+  const sorted = [...earningTxs].sort((a, b) => {
     const da = (a.date || '').split('T')[0];
     const db = (b.date || '').split('T')[0];
     if (da !== db) return da.localeCompare(db);
@@ -419,7 +453,7 @@ function computeStudentCumulativeEarnedPoints(
   for (const tx of sorted) {
     cumulative = Math.max(0, cumulative + tx.amount);
   }
-  return cumulative;
+  return Math.max(cumulative, balancePlusSpent);
 }
 
 // Helper to strip undefined values so Firestore setDoc never throws Unsupported field value: undefined
@@ -797,6 +831,10 @@ export interface IRepository {
     actor: { id: string; name: string; role: Role },
     previousId?: string
   ): Promise<{ success: boolean; message: string; firestoreSynced: boolean }>;
+  syncStudentBalanceToLedgerAsync(
+    studentId: string,
+    targetPoints: number
+  ): Promise<{ success: boolean; message: string }>;
   deleteStudent(id: string, actor: { id: string; name: string; role: Role }): { success: boolean; message: string };
   deleteStudentAsync(
     id: string,
@@ -1010,6 +1048,7 @@ export interface IRepository {
 
   // Session & Cache Control
   setSessionUser(user: User | null): void;
+  getActiveUser(): User | null;
   refreshStaticCaches(force?: boolean): Promise<void>;
   refreshSupportInbox(force?: boolean, ttlMs?: number): Promise<void>;
   refreshStudentLedger(studentId: string, force?: boolean): Promise<void>;
@@ -1026,6 +1065,9 @@ class FirestoreConnectedRepository implements IRepository {
   private activeUser: User | null = null;
   private ledgerScope: 'none' | 'student' | 'all' = 'none';
   private hasEvaluationsScope = false;
+  private studentsSnapshotLoaded = false;
+  private evalsSnapshotLoaded = false;
+  private txsSnapshotLoaded = false;
   private scopedStudentId: string | null = null;
   private scopedCircleId: string | null = null;
   private scopedCircleIds: Set<string> = new Set();
@@ -1059,6 +1101,9 @@ class FirestoreConnectedRepository implements IRepository {
       }
     });
     this.unsubscribers = [];
+    this.studentsSnapshotLoaded = false;
+    this.evalsSnapshotLoaded = false;
+    this.txsSnapshotLoaded = false;
   }
 
   private clearScopedRuntimeCaches() {
@@ -1437,9 +1482,13 @@ class FirestoreConnectedRepository implements IRepository {
 
         const fetchedTxs: PointTransaction[] = [];
         txSnap.forEach((d) => {
-          const tx = d.data() as PointTransaction;
-          if (tx && tx.id && !deletedDocIds.has(tx.id) && !isTransactionBeforeStart(tx)) {
-            fetchedTxs.push(tx);
+          const raw = d.data() as PointTransaction;
+          const resolvedId = d.id || raw?.id;
+          if (raw && resolvedId && !deletedDocIds.has(resolvedId)) {
+            const tx: PointTransaction = { ...raw, id: resolvedId };
+            if (!isTransactionBeforeStart(tx)) {
+              fetchedTxs.push(tx);
+            }
           }
         });
         const existingOtherTxs = loadItem<PointTransaction[]>(
@@ -1450,9 +1499,13 @@ class FirestoreConnectedRepository implements IRepository {
 
         const fetchedEvals: EvaluationRecord[] = [];
         evalSnap.forEach((d) => {
-          const ev = d.data() as EvaluationRecord;
-          if (ev && ev.id && !deletedDocIds.has(ev.id) && !isEvaluationBeforeStart(ev)) {
-            fetchedEvals.push(ev);
+          const raw = d.data() as EvaluationRecord;
+          const resolvedId = d.id || raw?.id;
+          if (raw && resolvedId && !deletedDocIds.has(resolvedId)) {
+            const ev: EvaluationRecord = { ...raw, id: resolvedId };
+            if (!isEvaluationBeforeStart(ev)) {
+              fetchedEvals.push(ev);
+            }
           }
         });
         const existingOtherEvals = loadItem<EvaluationRecord[]>(
@@ -1626,6 +1679,10 @@ class FirestoreConnectedRepository implements IRepository {
     return `${user.role}:${user.id}`;
   }
 
+  public getActiveUser(): User | null {
+    return this.activeUser;
+  }
+
   public setSessionUser(user: User | null): void {
     const nextKey = this.getSessionKeyForUser(user);
     const currentAuthUid =
@@ -1753,8 +1810,9 @@ class FirestoreConnectedRepository implements IRepository {
       let txModified = rawTransactions.length !== loadedTransactions.length;
       let finalTxs = rawTransactions;
 
-      // Cross-check evaluation transactions against evaluations ONLY when evaluations are synced for this scope
-      if (this.hasEvaluationsScope) {
+      // Cross-check evaluation transactions against evaluations ONLY after BOTH Firestore snapshots have loaded
+      // so an earlier transactions snapshot never wipes daily eval transactions while evaluations are still empty.
+      if (this.hasEvaluationsScope && this.evalsSnapshotLoaded && this.txsSnapshotLoaded) {
         const scopedId = this.ledgerScope === 'student' ? this.scopedStudentId : null;
         const evalMap = new Map<string, { studentId: string; date: string; txs: PointTransaction[] }>();
         const otherTxs: PointTransaction[] = [];
@@ -1805,7 +1863,7 @@ class FirestoreConnectedRepository implements IRepository {
               entry.txs.push(tx);
               evalMap.set(key, entry);
             } else {
-              txModified = true;
+              otherTxs.push(tx);
             }
           } else {
             otherTxs.push(tx);
@@ -1814,19 +1872,34 @@ class FirestoreConnectedRepository implements IRepository {
 
         const consolidatedTxs: PointTransaction[] = [...otherTxs];
 
+        const currentStudentsForCircleLookup = loadItem<Student[]>(STORAGE_KEYS.STUDENTS, INITIAL_STUDENTS);
+        const studentCircleById = new Map<string, string>();
+        currentStudentsForCircleLookup.forEach((st) => {
+          if (st?.id && st.circleId) {
+            studentCircleById.set(st.id, normalizeCircleId(st.circleId));
+          }
+        });
+
         evalMap.forEach(({ studentId: sId, date: dKey, txs: list }) => {
-          const matchingEval = evals.find((e) => {
+          const dayCandidates = evals.filter((e) => {
             const eDate = e.date?.includes('T') ? e.date.split('T')[0] : e.date;
             return e.studentId === sId && eDate === dKey;
           });
+          const matchingEval = pickAuthoritativeEvaluation(dayCandidates, studentCircleById.get(sId));
 
-          const evalScore = matchingEval
-            ? typeof matchingEval.totalPoints === 'number'
-              ? matchingEval.totalPoints
-              : matchingEval.pointsAwarded || 0
-            : 0;
+          // Never destructively drop real Firestore evaluation transactions if the matching evaluation doc is absent
+          if (!matchingEval) {
+            const kept = list.filter((t) => !t.reason?.startsWith('إلغاء وحذف تقييم يوم'));
+            if (kept.length !== list.length) {
+              txModified = true;
+            }
+            consolidatedTxs.push(...kept);
+            return;
+          }
 
-          if (!matchingEval || evalScore <= 0) {
+          const evalScore = getEvaluationPointsValue(matchingEval);
+
+          if (evalScore <= 0) {
             txModified = true;
             return;
           }
@@ -1900,31 +1973,13 @@ class FirestoreConnectedRepository implements IRepository {
           saveItem(STORAGE_KEYS.TRANSACTIONS, consolidatedTxs);
         }
         finalTxs = txModified ? consolidatedTxs : rawTransactions;
-      }
-
-      // 3. Reconcile student balances with transactions ledger LOCALLY (only for students in scope)
-      const students = loadItem<Student[]>(STORAGE_KEYS.STUDENTS, INITIAL_STUDENTS);
-      const txPointsByStudent = computeStudentBalancesMap(finalTxs);
-
-      let modified = false;
-      students.forEach((s) => {
-        if (this.ledgerScope === 'student' && s.id !== this.scopedStudentId) {
-          return;
-        }
-        const truePoints = txPointsByStudent.get(s.id) || 0;
-        if (s.currentPoints !== truePoints) {
-          s.currentPoints = truePoints;
-          modified = true;
-        }
-      });
-
-      if (txModified && !this.hasEvaluationsScope) {
+      } else if (txModified) {
         saveItem(STORAGE_KEYS.TRANSACTIONS, finalTxs);
       }
 
-      if (modified) {
-        saveItem(STORAGE_KEYS.STUDENTS, students);
-      }
+      // Preserve Firestore students/{id}.currentPoints as the single source of truth across
+      // Admin, Teacher, Supervisor, and Student views so a student's balance never drifts
+      // below their official Firestore balance due to missing or pre-start ledger rows.
     } catch (e) {
       console.warn('Reconciliation notice:', e);
     }
@@ -2113,6 +2168,7 @@ class FirestoreConnectedRepository implements IRepository {
                   existing.push(s);
                 }
                 saveItem(STORAGE_KEYS.STUDENTS, existing);
+                this.studentsSnapshotLoaded = true;
                 this.reconcileStudentPointsFromTransactions();
                 debouncedNotifySubscribers();
               }
@@ -2132,13 +2188,18 @@ class FirestoreConnectedRepository implements IRepository {
             const list: EvaluationRecord[] = [];
             if (!snapshot.empty) {
               snapshot.forEach((d) => {
-                const rec = d.data() as EvaluationRecord;
-                if (rec && rec.id && !deletedDocIds.has(rec.id) && !isEvaluationBeforeStart(rec)) {
-                  list.push(rec);
+                const raw = d.data() as EvaluationRecord;
+                const resolvedId = d.id || raw?.id;
+                if (raw && resolvedId && !deletedDocIds.has(resolvedId)) {
+                  const rec: EvaluationRecord = { ...raw, id: resolvedId };
+                  if (!isEvaluationBeforeStart(rec)) {
+                    list.push(rec);
+                  }
                 }
               });
             }
             saveItem(STORAGE_KEYS.EVALUATIONS, list);
+            this.evalsSnapshotLoaded = true;
             this.reconcileStudentPointsFromTransactions();
             this.reconcileStudentAttendance();
             debouncedNotifySubscribers();
@@ -2157,13 +2218,18 @@ class FirestoreConnectedRepository implements IRepository {
             const list: PointTransaction[] = [];
             if (!snapshot.empty) {
               snapshot.forEach((d) => {
-                const tx = d.data() as PointTransaction;
-                if (tx && tx.id && !deletedDocIds.has(tx.id) && !isTransactionBeforeStart(tx)) {
-                  list.push(tx);
+                const raw = d.data() as PointTransaction;
+                const resolvedId = d.id || raw?.id;
+                if (raw && resolvedId && !deletedDocIds.has(resolvedId)) {
+                  const tx: PointTransaction = { ...raw, id: resolvedId };
+                  if (!isTransactionBeforeStart(tx)) {
+                    list.push(tx);
+                  }
                 }
               });
             }
             saveItem(STORAGE_KEYS.TRANSACTIONS, list);
+            this.txsSnapshotLoaded = true;
             this.reconcileStudentPointsFromTransactions();
             debouncedNotifySubscribers();
           },
@@ -2228,10 +2294,10 @@ class FirestoreConnectedRepository implements IRepository {
           (snapshot) => {
             if (snapshot.metadata.hasPendingWrites) return;
             recordSnapshotReceived(snapshot.metadata.fromCache);
+            const deletedIds = getPersistedDeletedStudentIds();
+            const remoteCircleStudents: Student[] = [];
+            const remoteIds = new Set<string>();
             if (!snapshot.empty) {
-              const deletedIds = getPersistedDeletedStudentIds();
-              const remoteCircleStudents: Student[] = [];
-              const remoteIds = new Set<string>();
               snapshot.forEach((d) => {
                 const raw = d.data() as Student;
                 const resolvedId = d.id || raw?.id;
@@ -2240,19 +2306,20 @@ class FirestoreConnectedRepository implements IRepository {
                   remoteIds.add(resolvedId);
                 }
               });
-              const existing = loadItem<Student[]>(STORAGE_KEYS.STUDENTS, INITIAL_STUDENTS);
-              const otherCircleStudents = existing.filter(
-                (s) =>
-                  !deletedIds.has(s.id) &&
-                  !deletedDocIds.has(s.id) &&
-                  !teacherCircleSet.has(normalizeCircleId(s.circleId)) &&
-                  !remoteIds.has(s.id)
-              );
-              saveItem(STORAGE_KEYS.STUDENTS, [...otherCircleStudents, ...remoteCircleStudents]);
-              this.reconcileStudentAttendance();
-              this.recalculateCircleStudentCounts();
-              debouncedNotifySubscribers();
             }
+            const existing = loadItem<Student[]>(STORAGE_KEYS.STUDENTS, INITIAL_STUDENTS);
+            const otherCircleStudents = existing.filter(
+              (s) =>
+                !deletedIds.has(s.id) &&
+                !deletedDocIds.has(s.id) &&
+                !teacherCircleSet.has(normalizeCircleId(s.circleId)) &&
+                !remoteIds.has(s.id)
+            );
+            this.studentsSnapshotLoaded = true;
+            saveItem(STORAGE_KEYS.STUDENTS, [...otherCircleStudents, ...remoteCircleStudents]);
+            this.reconcileStudentAttendance();
+            this.recalculateCircleStudentCounts();
+            debouncedNotifySubscribers();
           },
           handleSnapshotError('students')
         );
@@ -2387,6 +2454,7 @@ class FirestoreConnectedRepository implements IRepository {
                   list.push({ ...raw, id: resolvedId });
                 }
               });
+              this.studentsSnapshotLoaded = true;
               saveItem(STORAGE_KEYS.STUDENTS, list);
               this.reconcileStudentPointsFromTransactions();
               this.reconcileStudentAttendance();
@@ -2408,21 +2476,16 @@ class FirestoreConnectedRepository implements IRepository {
             const list: EvaluationRecord[] = [];
             if (!snapshot.empty) {
               snapshot.forEach((d) => {
-                const rec = d.data() as EvaluationRecord;
-                if (!rec || !rec.id || deletedDocIds.has(rec.id)) return;
-                if (isEvaluationBeforeStart(rec)) {
-                  const key = `evaluations:${rec.id}`;
-                  if (!this.purgedPreStartDocKeys.has(key)) {
-                    this.purgedPreStartDocKeys.add(key);
-                    deletedDocIds.add(rec.id);
-                    void deleteFromFirestore('evaluations', rec.id);
-                  }
-                  return;
-                }
+                const raw = d.data() as EvaluationRecord;
+                const resolvedId = d.id || raw?.id;
+                if (!raw || !resolvedId || deletedDocIds.has(resolvedId)) return;
+                const rec: EvaluationRecord = { ...raw, id: resolvedId };
+                if (isEvaluationBeforeStart(rec)) return;
                 list.push(rec);
               });
             }
             saveItem(STORAGE_KEYS.EVALUATIONS, list);
+            this.evalsSnapshotLoaded = true;
             this.reconcileStudentPointsFromTransactions();
             this.reconcileStudentAttendance();
             debouncedNotifySubscribers();
@@ -2441,21 +2504,16 @@ class FirestoreConnectedRepository implements IRepository {
             const list: PointTransaction[] = [];
             if (!snapshot.empty) {
               snapshot.forEach((d) => {
-                const tx = d.data() as PointTransaction;
-                if (!tx || !tx.id || deletedDocIds.has(tx.id)) return;
-                if (isTransactionBeforeStart(tx)) {
-                  const key = `transactions:${tx.id}`;
-                  if (!this.purgedPreStartDocKeys.has(key)) {
-                    this.purgedPreStartDocKeys.add(key);
-                    deletedDocIds.add(tx.id);
-                    void deleteFromFirestore('transactions', tx.id);
-                  }
-                  return;
-                }
+                const raw = d.data() as PointTransaction;
+                const resolvedId = d.id || raw?.id;
+                if (!raw || !resolvedId || deletedDocIds.has(resolvedId)) return;
+                const tx: PointTransaction = { ...raw, id: resolvedId };
+                if (isTransactionBeforeStart(tx)) return;
                 list.push(tx);
               });
             }
             saveItem(STORAGE_KEYS.TRANSACTIONS, list);
+            this.txsSnapshotLoaded = true;
             this.reconcileStudentPointsFromTransactions();
             debouncedNotifySubscribers();
           },
@@ -2532,6 +2590,7 @@ class FirestoreConnectedRepository implements IRepository {
                 list.push({ ...raw, id: resolvedId });
               }
             });
+            this.studentsSnapshotLoaded = true;
             saveItem(STORAGE_KEYS.STUDENTS, list);
             this.recalculateCircleStudentCounts();
             debouncedNotifySubscribers();
@@ -2570,34 +2629,24 @@ class FirestoreConnectedRepository implements IRepository {
       }
     });
 
-    // Merge any INITIAL_STUDENTS not yet present in loaded (skip IDs explicitly deleted)
-    const loadedIds = new Set(loaded.map((s) => s.id));
-    INITIAL_STUDENTS.forEach((initialStudent) => {
-      if (
-        !loadedIds.has(initialStudent.id) &&
-        !deletedDocIds.has(initialStudent.id) &&
-        !deletedStudentIds.has(initialStudent.id)
-      ) {
-        loaded.push(initialStudent);
-        modified = true;
-      }
-    });
-
-    // Reconcile currentPoints against transactions ledger ONLY when ledger is loaded for that student's scope
-    if (this.ledgerScope === 'all' || (this.ledgerScope === 'student' && this.scopedStudentId)) {
-      const transactions = loadItem<PointTransaction[]>(STORAGE_KEYS.TRANSACTIONS, INITIAL_TRANSACTIONS);
-      const txPointsByStudent = computeStudentBalancesMap(transactions);
-      loaded.forEach((s) => {
-        if (this.ledgerScope === 'student' && s.id !== this.scopedStudentId) return;
-        if (txPointsByStudent.has(s.id)) {
-          const truePoints = txPointsByStudent.get(s.id)!;
-          if (s.currentPoints !== truePoints) {
-            s.currentPoints = truePoints;
-            modified = true;
-          }
+    // Only seed missing INITIAL_STUDENTS before Firestore has delivered live students (never resurrect
+    // transferred or removed students back into a teacher's circle after Firestore sync!).
+    if (!this.studentsSnapshotLoaded && loaded.length === 0) {
+      const loadedIds = new Set(loaded.map((s) => s.id));
+      INITIAL_STUDENTS.forEach((initialStudent) => {
+        if (
+          !loadedIds.has(initialStudent.id) &&
+          !deletedDocIds.has(initialStudent.id) &&
+          !deletedStudentIds.has(initialStudent.id)
+        ) {
+          loaded.push(initialStudent);
+          modified = true;
         }
       });
     }
+
+    // Keep students/{id}.currentPoints from Firestore authoritative across all roles
+    // (Admin, Teacher, Supervisor, and Student) without overwriting locally from filtered ledger rows.
 
     // Reconcile attendance and streaks ONLY for students whose evaluation scope is actively loaded
     if (this.hasEvaluationsScope) {
@@ -2654,6 +2703,8 @@ class FirestoreConnectedRepository implements IRepository {
     if (isNew) {
       students.push(student);
     } else {
+      // Preserve live currentPoints so editing profile/circle info never clobbers recent teacher/admin points
+      student = { ...student, currentPoints: students[existingIndex].currentPoints };
       students[existingIndex] = student;
     }
 
@@ -2828,6 +2879,8 @@ class FirestoreConnectedRepository implements IRepository {
       deletedDocIds.add(previousId);
       deletedChanged = true;
     } else if (existingIndex >= 0) {
+      // Preserve live currentPoints so editing student profile/circle never overwrites concurrent points
+      student = { ...student, currentPoints: students[existingIndex].currentPoints };
       students[existingIndex] = student;
       saveItem(STORAGE_KEYS.STUDENTS, students);
     } else {
@@ -2943,6 +2996,59 @@ class FirestoreConnectedRepository implements IRepository {
         ? 'تم تحديث بيانات الطالب وتأكيد ربط حسابه في النظام'
         : 'تم تحديث بيانات الطالب بنجاح',
     };
+  }
+
+  async syncStudentBalanceToLedgerAsync(
+    studentId: string,
+    targetPoints: number
+  ): Promise<{ success: boolean; message: string }> {
+    const actor = this.activeUser;
+    if (!actor || actor.role !== 'admin') {
+      return { success: false, message: 'صلاحية مطابقة الرصيد متاحة للدعم الفني فقط.' };
+    }
+    const cleanPoints = Math.max(0, Math.min(1000000, Math.round(Number(targetPoints) || 0)));
+    const students = this.getStudents();
+    const idx = students.findIndex((s) => s.id === studentId);
+    if (idx === -1) {
+      return { success: false, message: 'الطالب غير موجود.' };
+    }
+
+    const prevPoints = students[idx].currentPoints || 0;
+    try {
+      if (!auth.currentUser) {
+        throw new Error('NO_FIREBASE_AUTH_SESSION');
+      }
+      await updateDoc(doc(db, 'students', studentId), {
+        currentPoints: cleanPoints,
+      });
+
+      students[idx] = { ...students[idx], currentPoints: cleanPoints };
+      saveItem(STORAGE_KEYS.STUDENTS, students);
+      syncedHashes.delete(`students_${studentId}`);
+
+      const actorName = actor.role === 'admin' ? 'الدعم الفني' : actor.name;
+      this.addAuditLog({
+        actorId: actor.id,
+        actorName,
+        actorRole: actor.role,
+        action: 'مطابقة رصيد الطالب مع السجل',
+        details: `الطالب: ${students[idx].name} | الرصيد: ${prevPoints} ← ${cleanPoints} | مطابقة مباشرة مع مجموع سجل النقاط الفعلي`,
+        targetType: 'point',
+        targetId: studentId,
+      });
+
+      notifySubscribers();
+      return {
+        success: true,
+        message: `تمت مطابقة رصيد ${students[idx].name} بنجاح إلى ${cleanPoints} نقطة ✓`,
+      };
+    } catch (err: any) {
+      console.warn("Firestore sync notice on 'students' balance sync:", err?.message || err);
+      return {
+        success: false,
+        message: 'تعذر تحديث الرصيد في قاعدة البيانات، يرجى المحاولة مرة أخرى.',
+      };
+    }
   }
 
   deleteStudent(id: string, actor: { id: string; name: string; role: Role }): { success: boolean; message: string } {
@@ -3584,6 +3690,13 @@ class FirestoreConnectedRepository implements IRepository {
 
     const evals = loadItem<EvaluationRecord[]>(STORAGE_KEYS.EVALUATIONS, INITIAL_EVALUATIONS);
     const attendance = loadItem<AttendanceRecord[]>(STORAGE_KEYS.ATTENDANCE, []);
+    const allStudents = loadItem<Student[]>(STORAGE_KEYS.STUDENTS, INITIAL_STUDENTS);
+    const studentCircleMap = new Map<string, string>();
+    allStudents.forEach((st) => {
+      if (st?.id && st.circleId) {
+        studentCircleMap.set(st.id, normalizeCircleId(st.circleId));
+      }
+    });
 
     const byStudent = new Map<string, Map<string, 'present' | 'absent' | 'excused'>>();
 
@@ -3611,11 +3724,21 @@ class FirestoreConnectedRepository implements IRepository {
 
       if (!isPresent && !isAbsent) continue;
 
+      // Skip ghost 0-point absent evaluations written by a previous circle after the student transferred
+      const currentCircle = studentCircleMap.get(e.studentId);
+      const evalCircle = e.circleId ? normalizeCircleId(e.circleId) : null;
+      if (isAbsent && !isPresent && currentCircle && evalCircle && evalCircle !== currentCircle && getEvaluationPointsValue(e) <= 0) {
+        continue;
+      }
+
       let dateStatusMap = byStudent.get(e.studentId);
       if (!dateStatusMap) {
         dateStatusMap = new Map<string, 'present' | 'absent' | 'excused'>();
         byStudent.set(e.studentId, dateStatusMap);
       }
+      // Never let a ghost/duplicate absent record overwrite a present record on the same day
+      const existingStatus = dateStatusMap.get(e.date);
+      if (existingStatus === 'present' && !isPresent) continue;
       dateStatusMap.set(e.date, isPresent ? 'present' : 'absent');
     }
 
@@ -3845,8 +3968,29 @@ class FirestoreConnectedRepository implements IRepository {
 
   getEvaluationsHistory(studentId?: string): EvaluationRecord[] {
     const records = this.getEvaluationsList();
-    if (studentId) return records.filter((r) => r.studentId === studentId);
-    return records;
+    if (!studentId) return records;
+
+    const student = loadItem<Student[]>(STORAGE_KEYS.STUDENTS, INITIAL_STUDENTS).find(
+      (s) => s.id === studentId
+    );
+    const currentCircleId = student?.circleId;
+
+    const byDate = new Map<string, EvaluationRecord[]>();
+    records.forEach((r) => {
+      if (r.studentId !== studentId) return;
+      const dateKey = r.date?.includes('T') ? r.date.split('T')[0] : r.date || '';
+      if (!dateKey) return;
+      const list = byDate.get(dateKey) || [];
+      list.push(r);
+      byDate.set(dateKey, list);
+    });
+
+    const cleaned: EvaluationRecord[] = [];
+    byDate.forEach((candidates) => {
+      const best = pickAuthoritativeEvaluation(candidates, currentCircleId);
+      if (best) cleaned.push(best);
+    });
+    return cleaned;
   }
 
   saveDailyEvaluation(params: {
@@ -4032,17 +4176,11 @@ class FirestoreConnectedRepository implements IRepository {
 
     saveItem(STORAGE_KEYS.TRANSACTIONS, remainingTxs);
 
-    // Compute exact balance using ledger when loaded, or accurate delta when Teacher skips loading full ledger
-    let studentTotalPoints: number;
+    // Compute exact balance using accurate delta on authoritative student.currentPoints across all roles
     if (this.ledgerScope === 'all' || (this.ledgerScope === 'student' && student.id === this.scopedStudentId)) {
       this.reconcileStudentPointsFromTransactions();
-      const reconciledBalances = computeStudentBalancesMap(
-        loadItem<PointTransaction[]>(STORAGE_KEYS.TRANSACTIONS, INITIAL_TRANSACTIONS)
-      );
-      studentTotalPoints = reconciledBalances.get(student.id) || 0;
-    } else {
-      studentTotalPoints = Math.max(0, (student.currentPoints || 0) + (totalPoints - oldEvalPoints));
     }
+    const studentTotalPoints = Math.max(0, (student.currentPoints || 0) + (totalPoints - oldEvalPoints));
 
     const freshStudents = this.getStudents();
     const sIdx = freshStudents.findIndex((s) => s.id === params.studentId);
@@ -4073,7 +4211,26 @@ class FirestoreConnectedRepository implements IRepository {
 
       saveItem(STORAGE_KEYS.STUDENTS, freshStudents);
       if (studentDocChanged) {
-        writePromises.push(syncToFirestore('students', currentTarget));
+        const evalPointsDelta = totalPoints - oldEvalPoints;
+        if (evalPointsDelta > 0) {
+          const atomicPatch: Record<string, any> = sanitizeForFirestore({
+            daysWithoutLog: 0,
+            lastActivityDate: params.date,
+            attendanceRate: stats.attendanceRate,
+            streakDays: stats.streakDays,
+            consecutiveAbsences: stats.consecutiveAbsences,
+            ...(nextAttentionReason !== undefined ? { attentionReason: nextAttentionReason } : {}),
+          });
+          atomicPatch.currentPoints = increment(evalPointsDelta);
+          syncedHashes.delete(`students_${currentTarget.id}`);
+          writePromises.push(
+            updateDoc(doc(db, 'students', currentTarget.id), atomicPatch)
+              .then(() => ({ ok: true as const }))
+              .catch(() => syncToFirestore('students', currentTarget))
+          );
+        } else {
+          writePromises.push(syncToFirestore('students', currentTarget));
+        }
       }
     }
 
@@ -4146,16 +4303,10 @@ class FirestoreConnectedRepository implements IRepository {
     const freshStudents = loadItem<Student[]>(STORAGE_KEYS.STUDENTS, INITIAL_STUDENTS);
     const sIdx = freshStudents.findIndex((s) => s.id === params.studentId);
     if (sIdx >= 0) {
-      let studentTotalPoints: number;
       if (this.ledgerScope === 'all' || (this.ledgerScope === 'student' && params.studentId === this.scopedStudentId)) {
         this.reconcileStudentPointsFromTransactions();
-        const reconciledBalances = computeStudentBalancesMap(
-          loadItem<PointTransaction[]>(STORAGE_KEYS.TRANSACTIONS, INITIAL_TRANSACTIONS)
-        );
-        studentTotalPoints = reconciledBalances.get(params.studentId) || 0;
-      } else {
-        studentTotalPoints = Math.max(0, (freshStudents[sIdx].currentPoints || 0) - oldEvalPoints);
       }
+      const studentTotalPoints = Math.max(0, (freshStudents[sIdx].currentPoints || 0) - oldEvalPoints);
 
       const stats = this.getStudentAttendanceStats(freshStudents[sIdx].id);
       const studentDocChanged =
@@ -4189,8 +4340,16 @@ class FirestoreConnectedRepository implements IRepository {
   }
 
   getEvaluationForStudentAndDate(studentId: string, date: string): EvaluationRecord | undefined {
-    const evals = this.getEvaluationsList();
-    return evals.find((e) => e.studentId === studentId && e.date === date);
+    const dateKey = date?.includes('T') ? date.split('T')[0] : date;
+    const candidates = this.getEvaluationsList().filter((e) => {
+      const eDate = e.date?.includes('T') ? e.date.split('T')[0] : e.date;
+      return e.studentId === studentId && eDate === dateKey;
+    });
+    if (candidates.length === 0) return undefined;
+    const student = loadItem<Student[]>(STORAGE_KEYS.STUDENTS, INITIAL_STUDENTS).find(
+      (s) => s.id === studentId
+    );
+    return pickAuthoritativeEvaluation(candidates, student?.circleId);
   }
 
   getEvaluationsForCircleAndDate(circleId: string | string[], date: string): EvaluationRecord[] {

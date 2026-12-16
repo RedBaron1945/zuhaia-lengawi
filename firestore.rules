@@ -126,9 +126,11 @@ service cloud.firestore {
         (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 64));
     }
 
-    function isValidStudent(data) {
-      return data.keys().hasAll(['id', 'name', 'circleId', 'currentPoints', 'active']) &&
-        data.keys().hasOnly([
+    // Validates the given student fields. `keys` is every key on create, but only the
+    // changed keys on update: re-validating all ~30 fields of a filled-in record on every
+    // update exceeds Firestore's 1000-expression limit (teachers could no longer save).
+    function isValidStudentFields(data, keys) {
+      return keys.hasOnly([
           'id', 'name', 'email', 'circleId', 'currentPoints', 'level', 'memorizedParts', 'streakDays',
           'attendanceRate', 'memorizationRating', 'active', 'phone', 'parentPhone',
           'fullNameQuad', 'idType', 'nationalId', 'nationality', 'birthDate', 'birthPlace', 'age',
@@ -136,37 +138,85 @@ service cloud.firestore {
           'guardianRelation', 'profileCompleted', 'lastActivityDate', 'consecutiveAbsences',
           'daysWithoutLog', 'attentionReason'
         ]) &&
-        data.id is string && data.id.size() >= 1 && data.id.size() <= 128 &&
-        data.name is string && data.name.size() >= 1 && data.name.size() <= 200 &&
-        data.circleId is string && data.circleId.size() >= 1 && data.circleId.size() <= 128 &&
-        data.currentPoints is number && data.currentPoints >= 0 && data.currentPoints <= 1000000 &&
-        data.active is bool &&
-        (!('email' in data) || data.email == null || (data.email is string && data.email.size() <= 200)) &&
-        (!('level' in data) || data.level == null || (data.level is string && data.level.size() <= 120)) &&
-        (!('memorizedParts' in data) || data.memorizedParts == null || (data.memorizedParts is number && data.memorizedParts >= 0 && data.memorizedParts <= 30)) &&
-        (!('streakDays' in data) || data.streakDays == null || (data.streakDays is number && data.streakDays >= 0 && data.streakDays <= 10000)) &&
-        (!('attendanceRate' in data) || data.attendanceRate == null || (data.attendanceRate is number && data.attendanceRate >= 0 && data.attendanceRate <= 100)) &&
-        (!('memorizationRating' in data) || data.memorizationRating == null || (data.memorizationRating is string && data.memorizationRating.size() <= 64)) &&
-        (!('consecutiveAbsences' in data) || data.consecutiveAbsences == null || (data.consecutiveAbsences is number && data.consecutiveAbsences >= 0 && data.consecutiveAbsences <= 10000)) &&
-        (!('daysWithoutLog' in data) || data.daysWithoutLog == null || (data.daysWithoutLog is number && data.daysWithoutLog >= 0 && data.daysWithoutLog <= 10000)) &&
-        (!('phone' in data) || data.phone == null || (data.phone is string && data.phone.size() <= 40)) &&
-        (!('parentPhone' in data) || data.parentPhone == null || (data.parentPhone is string && data.parentPhone.size() <= 40)) &&
-        (!('fullNameQuad' in data) || data.fullNameQuad == null || (data.fullNameQuad is string && data.fullNameQuad.size() <= 240)) &&
-        (!('idType' in data) || data.idType == null || data.idType == '' || data.idType in ['national_id', 'visit_visa', 'passport']) &&
-        (!('nationalId' in data) || data.nationalId == null || (data.nationalId is string && data.nationalId.size() <= 120)) &&
-        (!('nationality' in data) || data.nationality == null || (data.nationality is string && data.nationality.size() <= 80)) &&
-        (!('birthDate' in data) || data.birthDate == null || (data.birthDate is string && data.birthDate.size() <= 40)) &&
-        (!('birthPlace' in data) || data.birthPlace == null || (data.birthPlace is string && data.birthPlace.size() <= 120)) &&
-        (!('age' in data) || data.age == null || (data.age is number && data.age >= 0 && data.age <= 120)) &&
-        (!('schoolName' in data) || data.schoolName == null || (data.schoolName is string && data.schoolName.size() <= 200)) &&
-        (!('educationalLevel' in data) || data.educationalLevel == null || (data.educationalLevel is string && data.educationalLevel.size() <= 80)) &&
-        (!('address' in data) || data.address == null || (data.address is string && data.address.size() <= 300)) &&
-        (!('guardianName' in data) || data.guardianName == null || (data.guardianName is string && data.guardianName.size() <= 200)) &&
-        (!('guardianPhone' in data) || data.guardianPhone == null || (data.guardianPhone is string && data.guardianPhone.size() <= 40)) &&
-        (!('guardianRelation' in data) || data.guardianRelation == null || (data.guardianRelation is string && data.guardianRelation.size() <= 60)) &&
-        (!('profileCompleted' in data) || data.profileCompleted == null || data.profileCompleted is bool) &&
-        (!('lastActivityDate' in data) || data.lastActivityDate == null || (data.lastActivityDate is string && data.lastActivityDate.size() <= 64)) &&
-        (!('attentionReason' in data) || data.attentionReason == null || (data.attentionReason is string && data.attentionReason.size() <= 300));
+        (!('id' in keys) || (data.id is string && data.id.size() >= 1 && data.id.size() <= 128)) &&
+        (!('name' in keys) || (data.name is string && data.name.size() >= 1 && data.name.size() <= 200)) &&
+        (!('circleId' in keys) || (data.circleId is string && data.circleId.size() >= 1 && data.circleId.size() <= 128)) &&
+        (!('currentPoints' in keys) || (data.currentPoints is number && data.currentPoints >= 0 && data.currentPoints <= 1000000)) &&
+        (!('active' in keys) || data.active is bool) &&
+        (!('email' in keys) || data.email == null || (data.email is string && data.email.size() <= 200)) &&
+        (!('level' in keys) || data.level == null || (data.level is string && data.level.size() <= 120)) &&
+        (!('memorizedParts' in keys) || data.memorizedParts == null || (data.memorizedParts is number && data.memorizedParts >= 0 && data.memorizedParts <= 30)) &&
+        (!('streakDays' in keys) || data.streakDays == null || (data.streakDays is number && data.streakDays >= 0 && data.streakDays <= 10000)) &&
+        (!('attendanceRate' in keys) || data.attendanceRate == null || (data.attendanceRate is number && data.attendanceRate >= 0 && data.attendanceRate <= 100)) &&
+        (!('memorizationRating' in keys) || data.memorizationRating == null || (data.memorizationRating is string && data.memorizationRating.size() <= 64)) &&
+        (!('consecutiveAbsences' in keys) || data.consecutiveAbsences == null || (data.consecutiveAbsences is number && data.consecutiveAbsences >= 0 && data.consecutiveAbsences <= 10000)) &&
+        (!('daysWithoutLog' in keys) || data.daysWithoutLog == null || (data.daysWithoutLog is number && data.daysWithoutLog >= 0 && data.daysWithoutLog <= 10000)) &&
+        (!('phone' in keys) || data.phone == null || (data.phone is string && data.phone.size() <= 40)) &&
+        (!('parentPhone' in keys) || data.parentPhone == null || (data.parentPhone is string && data.parentPhone.size() <= 40)) &&
+        (!('fullNameQuad' in keys) || data.fullNameQuad == null || (data.fullNameQuad is string && data.fullNameQuad.size() <= 240)) &&
+        (!('idType' in keys) || data.idType == null || data.idType == '' || data.idType in ['national_id', 'visit_visa', 'passport']) &&
+        (!('nationalId' in keys) || data.nationalId == null || (data.nationalId is string && data.nationalId.size() <= 120)) &&
+        (!('nationality' in keys) || data.nationality == null || (data.nationality is string && data.nationality.size() <= 80)) &&
+        (!('birthDate' in keys) || data.birthDate == null || (data.birthDate is string && data.birthDate.size() <= 40)) &&
+        (!('birthPlace' in keys) || data.birthPlace == null || (data.birthPlace is string && data.birthPlace.size() <= 120)) &&
+        (!('age' in keys) || data.age == null || (data.age is number && data.age >= 0 && data.age <= 120)) &&
+        (!('schoolName' in keys) || data.schoolName == null || (data.schoolName is string && data.schoolName.size() <= 200)) &&
+        (!('educationalLevel' in keys) || data.educationalLevel == null || (data.educationalLevel is string && data.educationalLevel.size() <= 80)) &&
+        (!('address' in keys) || data.address == null || (data.address is string && data.address.size() <= 300)) &&
+        (!('guardianName' in keys) || data.guardianName == null || (data.guardianName is string && data.guardianName.size() <= 200)) &&
+        (!('guardianPhone' in keys) || data.guardianPhone == null || (data.guardianPhone is string && data.guardianPhone.size() <= 40)) &&
+        (!('guardianRelation' in keys) || data.guardianRelation == null || (data.guardianRelation is string && data.guardianRelation.size() <= 60)) &&
+        (!('profileCompleted' in keys) || data.profileCompleted == null || data.profileCompleted is bool) &&
+        (!('lastActivityDate' in keys) || data.lastActivityDate == null || (data.lastActivityDate is string && data.lastActivityDate.size() <= 64)) &&
+        (!('attentionReason' in keys) || data.attentionReason == null || (data.attentionReason is string && data.attentionReason.size() <= 300));
+    }
+
+    function isValidStudent(data) {
+      return data.keys().hasAll(['id', 'name', 'circleId', 'currentPoints', 'active']) &&
+        isValidStudentFields(data, data.keys());
+    }
+
+    function isValidStudentUpdate() {
+      return incoming().keys().hasAll(['id', 'name', 'circleId', 'currentPoints', 'active']) &&
+        isValidStudentFields(incoming(), incoming().diff(existing()).affectedKeys());
+    }
+
+    // Optional field: absent, null, or a string of at most `max` characters.
+    function isOptString(data, key, max) {
+      return !(key in data) || data[key] == null || (data[key] is string && data[key].size() <= max);
+    }
+
+    // A student updating their own record: only spending points, activity date and the
+    // onboarding profile fields may change, and only those changed fields are validated.
+    function isValidStudentSelfUpdate() {
+      let changed = incoming().diff(existing()).affectedKeys();
+      let d = incoming();
+      return changed.hasOnly([
+          'currentPoints', 'lastActivityDate', 'fullNameQuad', 'idType', 'nationalId', 'nationality',
+          'birthDate', 'birthPlace', 'age', 'schoolName', 'educationalLevel', 'address',
+          'guardianName', 'guardianRelation', 'guardianPhone', 'parentPhone', 'phone',
+          'profileCompleted'
+        ]) &&
+        (!('currentPoints' in changed) ||
+          (d.currentPoints is number && d.currentPoints >= 0 && d.currentPoints <= existing().currentPoints)) &&
+        (!('lastActivityDate' in changed) || isOptString(d, 'lastActivityDate', 64)) &&
+        (!('fullNameQuad' in changed) || isOptString(d, 'fullNameQuad', 240)) &&
+        (!('idType' in changed) || d.idType == null || d.idType == '' ||
+          d.idType in ['national_id', 'visit_visa', 'passport']) &&
+        (!('nationalId' in changed) || isOptString(d, 'nationalId', 120)) &&
+        (!('nationality' in changed) || isOptString(d, 'nationality', 80)) &&
+        (!('birthDate' in changed) || isOptString(d, 'birthDate', 40)) &&
+        (!('birthPlace' in changed) || isOptString(d, 'birthPlace', 120)) &&
+        (!('age' in changed) || d.age == null || (d.age is number && d.age >= 0 && d.age <= 120)) &&
+        (!('schoolName' in changed) || isOptString(d, 'schoolName', 200)) &&
+        (!('educationalLevel' in changed) || isOptString(d, 'educationalLevel', 80)) &&
+        (!('address' in changed) || isOptString(d, 'address', 300)) &&
+        (!('guardianName' in changed) || isOptString(d, 'guardianName', 200)) &&
+        (!('guardianRelation' in changed) || isOptString(d, 'guardianRelation', 60)) &&
+        (!('guardianPhone' in changed) || isOptString(d, 'guardianPhone', 40)) &&
+        (!('parentPhone' in changed) || isOptString(d, 'parentPhone', 40)) &&
+        (!('phone' in changed) || isOptString(d, 'phone', 40)) &&
+        (!('profileCompleted' in changed) || d.profileCompleted == null || d.profileCompleted is bool);
     }
 
     function isValidCircle(data) {
@@ -454,23 +504,18 @@ service cloud.firestore {
         isSupervisor() ||
         isTeacherOfCircle(incoming().circleId)
       );
-      allow update: if isValidId(studentId) && isAuthenticated() && isValidStudent(incoming()) && (
-        isAdmin() ||
-        isSupervisor() ||
-        (isTeacherOfCircle(existing().circleId) &&
-          incoming().id == existing().id &&
-          incoming().circleId == existing().circleId) ||
-        (isOwnStudentId(studentId) &&
-          incoming().id == existing().id &&
-          incoming().circleId == existing().circleId &&
-          incoming().active == existing().active &&
-          incoming().currentPoints <= existing().currentPoints &&
-          incoming().diff(existing()).affectedKeys().hasOnly([
-            'currentPoints', 'lastActivityDate', 'fullNameQuad', 'idType', 'nationalId', 'nationality',
-            'birthDate', 'birthPlace', 'age', 'schoolName', 'educationalLevel', 'address',
-            'guardianName', 'guardianRelation', 'guardianPhone', 'parentPhone', 'phone',
-            'profileCompleted'
-          ]))
+      // The student's own update is checked first with a light validation of the changed
+      // fields only: running the full isValidStudent() for students exceeds Firestore's
+      // 1000-expression limit and rejects every profile save.
+      allow update: if isValidId(studentId) && isAuthenticated() && (
+        (isOwnStudentId(studentId) && isValidStudentSelfUpdate()) ||
+        (isValidStudentUpdate() && (
+          isAdmin() ||
+          isSupervisor() ||
+          (isTeacherOfCircle(existing().circleId) &&
+            incoming().id == existing().id &&
+            incoming().circleId == existing().circleId)
+        ))
       );
       allow delete: if isValidId(studentId) && (isAdmin() || isSupervisor());
     }
@@ -505,14 +550,18 @@ service cloud.firestore {
       allow create: if isValidId(evalId) && isAuthenticated() && isValidEvaluation(incoming()) && (
         isAdmin() ||
         isSupervisor() ||
-        isTeacherOfCircle(incoming().circleId)
+        (isTeacherOfCircle(incoming().circleId) &&
+          exists(/databases/$(database)/documents/students/$(incoming().studentId)) &&
+          get(/databases/$(database)/documents/students/$(incoming().studentId)).data.circleId == incoming().circleId)
       );
       allow update: if isValidId(evalId) && isAuthenticated() && isValidEvaluation(incoming()) && (
         isAdmin() ||
         isSupervisor() ||
         (isTeacherOfCircle(existing().circleId) &&
           incoming().circleId == existing().circleId &&
-          incoming().studentId == existing().studentId)
+          incoming().studentId == existing().studentId &&
+          exists(/databases/$(database)/documents/students/$(incoming().studentId)) &&
+          get(/databases/$(database)/documents/students/$(incoming().studentId)).data.circleId == incoming().circleId)
       );
       allow delete: if isValidId(evalId) && (
         isAdmin() ||

@@ -48,6 +48,7 @@ export interface DailyPointsGroup {
   evaluationTotal?: number;
   additionalTransactions: PointTransaction[];
   cumulativePointsSoFar: number; // Running cumulative total points up to this day
+  isOpeningBalance?: boolean; // Carryover balance entry when authoritative balance exceeds logged transactions
 }
 
 /**
@@ -168,11 +169,29 @@ function parseEvaluationBreakdown(reasonText: string): EvaluationCriterionDetail
  */
 export function groupTransactionsByDay(
   transactions: PointTransaction[],
-  evaluations?: EvaluationRecord[]
+  evaluations?: EvaluationRecord[],
+  authoritativeBalance?: number
 ): DailyPointsGroup[] {
   const map = new Map<string, PointTransaction[]>();
+  const seenTxIds = new Set<string>();
+
+  const isDailyEvalTx = (t: PointTransaction) =>
+    t.type !== 'admin_bonus' &&
+    t.type !== 'admin_correction' &&
+    t.type !== 'reward_redemption' &&
+    t.type !== 'refund' &&
+    t.type !== 'attendance' &&
+    Boolean(
+      t.idempotencyKey?.includes('daily_eval') ||
+        t.id?.includes('eval') ||
+        t.reason?.startsWith('تقييم يوم')
+    );
 
   (transactions || []).forEach((tx) => {
+    if (tx.id && seenTxIds.has(tx.id)) return;
+    if (tx.id) seenTxIds.add(tx.id);
+    if (tx.reason?.startsWith('إلغاء وحذف تقييم يوم')) return;
+
     let key = tx.date;
     if (!key) {
       key = formatISODate(new Date());
@@ -180,17 +199,63 @@ export function groupTransactionsByDay(
       key = key.split('T')[0];
     }
     const list = map.get(key) || [];
+    // Prevent duplicate daily evaluation transactions on the same day
+    if (isDailyEvalTx(tx) && list.some(isDailyEvalTx)) {
+      return;
+    }
     list.push(tx);
     map.set(key, list);
   });
 
-  // If evaluation records are provided, guarantee that any evaluated date is present in the map
+  // If evaluation records are provided, guarantee that every evaluated date includes its evaluation
+  // even when other transactions (e.g., admin bonus or reward redemption) already exist on that date.
+  // When duplicate evaluation records exist on the same date, prefer higher points then latest timestamp.
   if (evaluations && evaluations.length > 0) {
+    const bestEvalByDate = new Map<string, EvaluationRecord>();
     evaluations.forEach((e) => {
       if (!e.date) return;
       const key = e.date.includes('T') ? e.date.split('T')[0] : e.date;
-      if (!map.has(key)) {
-        const totalPts = typeof e.totalPoints === 'number' ? e.totalPoints : e.pointsAwarded || 0;
+      const existing = bestEvalByDate.get(key);
+      if (!existing) {
+        bestEvalByDate.set(key, e);
+        return;
+      }
+      const existingPts = typeof existing.totalPoints === 'number' ? existing.totalPoints : existing.pointsAwarded || 0;
+      const nextPts = typeof e.totalPoints === 'number' ? e.totalPoints : e.pointsAwarded || 0;
+      if (nextPts > existingPts || (nextPts === existingPts && (e.timestamp || '') > (existing.timestamp || ''))) {
+        bestEvalByDate.set(key, e);
+      }
+    });
+
+    bestEvalByDate.forEach((e, key) => {
+      const list = map.get(key) || [];
+      const hasEvalForDay = list.some(isDailyEvalTx);
+      const totalPts = typeof e.totalPoints === 'number' ? e.totalPoints : e.pointsAwarded || 0;
+      if (!hasEvalForDay && totalPts > 0) {
+        const accurateDay = e.dayName || getArabicDayName(key);
+        const att =
+          e.attendance === 'early'
+            ? 'مبكر (2ن)'
+            : e.attendance === 'late'
+            ? 'متأخر (1ن)'
+            : 'غائب (0ن)';
+        const synthReason = `تقييم يوم ${accurateDay} (${key}): حضور ${att}، حفظ ${e.memorizationScore || 0}ن، مراجعة ${e.revisionScore || 0}ن، انضباط ${e.disciplineScore || 0}ن، زي ${e.uniformScore || 0}ن`;
+        const synthTx: PointTransaction = {
+          id: `synth_eval_${e.id || key}`,
+          studentId: e.studentId,
+          studentName: e.studentName || '',
+          amount: totalPts,
+          type: 'memorization',
+          reason: synthReason,
+          date: key,
+          createdBy: e.recordedBy || 'المعلم',
+          createdByRole: 'teacher',
+          idempotencyKey: `daily_eval_${e.studentId}_${key}`,
+        };
+        list.push(synthTx);
+        map.set(key, list);
+      } else if (!hasEvalForDay && list.length === 0) {
+        // Still show 0-point absent evaluation day if no transactions exist on that date
         const synthTx: PointTransaction = {
           id: `synth_eval_${e.id || key}`,
           studentId: e.studentId,
@@ -203,6 +268,7 @@ export function groupTransactionsByDay(
           date: key,
           createdBy: e.recordedBy || 'المعلم',
           createdByRole: 'teacher',
+          idempotencyKey: `daily_eval_${e.studentId}_${key}`,
         };
         map.set(key, [synthTx]);
       }
@@ -407,13 +473,66 @@ export function groupTransactionsByDay(
 
   // 1. Sort chronologically (oldest first) to calculate running cumulative balance across days
   groups.sort((a, b) => a.dateKey.localeCompare(b.dateKey));
-  let runningCumulative = 0;
+
+  let ledgerOnlyRunning = 0;
   groups.forEach((g) => {
-    runningCumulative += g.totalPoints;
-    g.cumulativePointsSoFar = Math.max(0, runningCumulative);
+    ledgerOnlyRunning = Math.max(0, ledgerOnlyRunning + g.totalPoints);
   });
 
-  // 2. Sort newest day first for clean timeline display
+  const openingBalance =
+    typeof authoritativeBalance === 'number' &&
+    Number.isFinite(authoritativeBalance) &&
+    authoritativeBalance > ledgerOnlyRunning
+      ? authoritativeBalance - ledgerOnlyRunning
+      : 0;
+
+  let runningCumulative = openingBalance;
+  groups.forEach((g) => {
+    runningCumulative = Math.max(0, runningCumulative + g.totalPoints);
+    g.cumulativePointsSoFar = runningCumulative;
+  });
+
+  if (openingBalance > 0) {
+    const carryoverTx: PointTransaction = {
+      id: 'tx_opening_balance',
+      studentId: groups[0]?.transactions[0]?.studentId || '',
+      studentName: groups[0]?.transactions[0]?.studentName || '',
+      amount: openingBalance,
+      type: 'admin_bonus',
+      reason: 'رصيد نقاط سابق مُرحَّل ومعتمد في ملف الطالب',
+      date: '0000-00-00',
+      createdBy: 'النظام',
+      createdByRole: 'admin',
+    };
+    groups.unshift({
+      dateKey: '0000-00-00',
+      dayLabel: 'رصيد سابق',
+      arabicDayName: 'رصيد سابق مُرحَّل',
+      hijriDate: 'نقاط سابقة معتمدة في ملف الطالب',
+      fullDisplayDate: 'رصيد سابق مُرحَّل · نقاط سابقة معتمدة في ملف الطالب',
+      isToday: false,
+      isYesterday: false,
+      totalPoints: openingBalance,
+      positivePoints: openingBalance,
+      negativePoints: 0,
+      transactions: [carryoverTx],
+      chips: [
+        {
+          label: 'رصيد سابق',
+          amount: openingBalance,
+          type: 'admin_bonus',
+          badgeClass: 'bg-teal-50 text-teal-800 border-teal-200',
+        },
+      ],
+      conciseSummary: 'رصيد نقاط سابق مُرحَّل ومعتمد في ملف الطالب',
+      teachers: ['النظام'],
+      additionalTransactions: [carryoverTx],
+      cumulativePointsSoFar: openingBalance,
+      isOpeningBalance: true,
+    });
+  }
+
+  // 2. Sort newest day first for clean timeline display (opening balance naturally stays at the bottom)
   groups.sort((a, b) => b.dateKey.localeCompare(a.dateKey));
 
   return groups;
