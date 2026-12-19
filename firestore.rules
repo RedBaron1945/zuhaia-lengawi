@@ -91,6 +91,17 @@ service cloud.firestore {
         );
     }
 
+    function isSelfUid(id) {
+      return isAuthenticated() && id is string && id == request.auth.uid;
+    }
+
+    function isDirectOwnTicket(data) {
+      return isAuthenticated() && data.senderId is string && (
+        data.senderId == request.auth.uid ||
+        data.senderId == ('user_' + request.auth.uid)
+      );
+    }
+
     function isOwnStudentId(studentId) {
       return isAuthenticated() && studentId is string && (
         studentId == request.auth.uid ||
@@ -517,6 +528,7 @@ service cloud.firestore {
 
     match /students/{studentId} {
       allow get: if isValidId(studentId) && (
+        isSelfUid(studentId) ||
         isAdmin() ||
         isSupervisor() ||
         isOwnStudentId(studentId) ||
@@ -562,12 +574,14 @@ service cloud.firestore {
 
     match /evaluations/{evalId} {
       allow get: if isValidId(evalId) && (
+        isSelfUid(existing().studentId) ||
         isAdmin() ||
         isSupervisor() ||
         isTeacherOfCircle(existing().circleId) ||
         isOwnStudentId(existing().studentId)
       );
-      allow list: if isAdmin() ||
+      allow list: if isSelfUid(existing().studentId) ||
+        isAdmin() ||
         isSupervisor() ||
         isTeacherOfCircle(existing().circleId) ||
         isOwnStudentId(existing().studentId);
@@ -596,12 +610,14 @@ service cloud.firestore {
 
     match /attendance/{attendanceId} {
       allow get: if isValidId(attendanceId) && (
+        isSelfUid(existing().studentId) ||
         isAdmin() ||
         isSupervisor() ||
         isTeacherOfCircle(existing().circleId) ||
         isOwnStudentId(existing().studentId)
       );
-      allow list: if isAdmin() ||
+      allow list: if isSelfUid(existing().studentId) ||
+        isAdmin() ||
         isSupervisor() ||
         isTeacherOfCircle(existing().circleId) ||
         isOwnStudentId(existing().studentId);
@@ -620,12 +636,14 @@ service cloud.firestore {
 
     match /transactions/{transactionId} {
       allow get: if isValidId(transactionId) && (
+        isSelfUid(existing().studentId) ||
         isAdmin() ||
         isSupervisor() ||
         isTeacher() ||
         isOwnStudentId(existing().studentId)
       );
-      allow list: if isAdmin() ||
+      allow list: if isSelfUid(existing().studentId) ||
+        isAdmin() ||
         isSupervisor() ||
         isTeacher() ||
         isOwnStudentId(existing().studentId);
@@ -678,11 +696,13 @@ service cloud.firestore {
 
     match /redemptions/{redemptionId} {
       allow get: if isValidId(redemptionId) && (
+        isSelfUid(existing().studentId) ||
         isAdmin() ||
         isSupervisor() ||
         isOwnStudentId(existing().studentId)
       );
-      allow list: if isAdmin() ||
+      allow list: if isSelfUid(existing().studentId) ||
+        isAdmin() ||
         isSupervisor() ||
         isOwnStudentId(existing().studentId);
       allow create: if isValidId(redemptionId) && isAuthenticated() && isValidRedemption(incoming()) && (
@@ -695,12 +715,14 @@ service cloud.firestore {
 
     match /exam_nominations/{nominationId} {
       allow get: if isValidId(nominationId) && (
+        isSelfUid(existing().studentId) ||
         isAdmin() ||
         isSupervisor() ||
         isTeacherOfCircle(existing().circleId) ||
         isOwnStudentId(existing().studentId)
       );
-      allow list: if isAdmin() ||
+      allow list: if isSelfUid(existing().studentId) ||
+        isAdmin() ||
         isSupervisor() ||
         isTeacherOfCircle(existing().circleId) ||
         isOwnStudentId(existing().studentId);
@@ -729,11 +751,13 @@ service cloud.firestore {
 
     match /support_tickets/{ticketId} {
       allow get: if isValidId(ticketId) && (
+        isDirectOwnTicket(existing()) ||
         isAdmin() ||
         (isSupervisor() && existing().senderRole == 'supervisor') ||
         isOwnTicket(existing())
       );
-      allow list: if isAdmin() ||
+      allow list: if isDirectOwnTicket(existing()) ||
+        isAdmin() ||
         (isSupervisor() && existing().senderRole == 'supervisor') ||
         isOwnTicket(existing());
       allow create: if isValidId(ticketId) && isAuthenticated() && isValidSupportTicket(incoming()) && (
@@ -758,8 +782,14 @@ service cloud.firestore {
     }
 
     match /support_message_reads/{readId} {
-      allow get: if isValidId(readId) && (isAdmin() || isOwnMessageRead(existing()));
-      allow list: if isAdmin() || isOwnMessageRead(existing());
+      allow get: if isValidId(readId) && (
+        isSelfUid(existing().userId) ||
+        isAdmin() ||
+        isOwnMessageRead(existing())
+      );
+      allow list: if isSelfUid(existing().userId) ||
+        isAdmin() ||
+        isOwnMessageRead(existing());
       allow create: if isValidId(readId) && isAuthenticated() && isValidSupportMessageRead(incoming()) && (
         isAdmin() ||
         (isOwnMessageRead(incoming()) &&

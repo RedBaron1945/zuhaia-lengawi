@@ -80,6 +80,10 @@ export const ExamRequestsManager: React.FC<ExamRequestsManagerProps> = ({
   const nominations: ExamNomination[] = repository.getExamNominations();
 
   useEffect(() => {
+    void repository.refreshExamNominations(false);
+  }, []);
+
+  useEffect(() => {
     if (!openMenuId) return;
     const handleOutside = (e: MouseEvent) => {
       if (

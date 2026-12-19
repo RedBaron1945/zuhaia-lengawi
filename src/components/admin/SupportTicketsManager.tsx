@@ -107,6 +107,7 @@ export const SupportTicketsManager: React.FC = () => {
   const { showToast } = useToast();
 
   useEffect(() => {
+    void repository.refreshAdminSupportMessages(false);
     const unsub = subscribeToDataChanges(() => {
       setTick((t) => t + 1);
     });

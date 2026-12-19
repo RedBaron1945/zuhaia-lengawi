@@ -98,6 +98,13 @@ const AUDIT_LOGS_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const ERROR_LOGS_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
 const SUPPORT_INBOX_CACHE_TTL_MS = 15 * 60 * 1000; // 15 minutes
 const STUDENT_LEDGER_CACHE_TTL_MS = 2 * 60 * 1000; // 2 minutes
+const STUDENT_OWN_LEDGER_TTL_MS = 5 * 60 * 1000; // 5 minutes
+const STAFF_LEDGER_TTL_MS = 10 * 60 * 1000; // 10 minutes (Teacher / Supervisor)
+const ADMIN_LEDGER_TTL_MS = 15 * 60 * 1000; // 15 minutes (Admin)
+const EXAM_NOMINATIONS_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
+const ADMIN_SUPPORT_MESSAGES_TTL_MS = 5 * 60 * 1000; // 5 minutes
+const AUDIT_LOGS_PAGE_SIZE = 40;
+const ERROR_LOGS_PAGE_SIZE = 40;
 
 // Auto-purge any legacy mock data from browser localStorage once
 try {
@@ -550,6 +557,8 @@ const HARD_DELETED_SEED_STUDENT_IDS = [
   'Yvedsm4IcMW4V3wsLch3EaO8W6d2',
   'FIQ7BfvG2Yfdp9LIcRHrw199XWv1',
 ];
+const HARD_DELETED_SEED_STUDENT_SET = new Set<string>(HARD_DELETED_SEED_STUDENT_IDS);
+const inFlightStudentDeletions = new Set<string>();
 const deletedDocIds = new Set<string>([
   ...HARD_DELETED_SEED_STUDENT_IDS,
   ...(typeof localStorage !== 'undefined'
@@ -567,6 +576,14 @@ function getPersistedDeletedStudentIds(): Set<string> {
 }
 
 function savePersistedDeletedStudentIds(ids: Set<string>): void {
+  const previous = typeof localStorage !== 'undefined'
+    ? loadItem<string[]>(STORAGE_KEYS.DELETED_STUDENTS, [])
+    : [];
+  previous.forEach((oldId) => {
+    if (!ids.has(oldId) && !HARD_DELETED_SEED_STUDENT_SET.has(oldId)) {
+      deletedDocIds.delete(oldId);
+    }
+  });
   const arr = Array.from(ids);
   arr.forEach((id) => deletedDocIds.add(id));
   if (typeof localStorage !== 'undefined') {
@@ -576,28 +593,44 @@ function savePersistedDeletedStudentIds(ids: Set<string>): void {
 
 async function syncDeletedStudentsTombstonesToFirestore(
   ids: Set<string>,
-  options?: { removeIds?: string[] }
+  options?: { removeIds?: string[]; onlyWriteIfChanged?: boolean }
 ): Promise<void> {
   try {
-    const merged = new Set<string>(ids);
+    const removeSet = new Set<string>(
+      (options?.removeIds || []).map((rid) => rid.trim()).filter(Boolean)
+    );
     const snap = await getDoc(doc(db, 'rules', 'deleted_students')).catch(() => null);
+    const remoteSet = new Set<string>();
     if (snap && snap.exists()) {
       const remoteIds = snap.data()?.ids;
       if (Array.isArray(remoteIds)) {
         remoteIds.forEach((id) => {
           if (typeof id === 'string' && id.trim()) {
-            merged.add(id.trim());
+            remoteSet.add(id.trim());
           }
         });
       }
     }
-    if (options?.removeIds) {
-      options.removeIds.forEach((rid) => {
-        merged.delete(rid);
-        deletedDocIds.delete(rid);
-      });
-    }
+
+    // When explicitly removing restored IDs, start from authoritative remote set + local set
+    // minus removeIds so stale devices never resurrect removed IDs.
+    const merged = new Set<string>([...HARD_DELETED_SEED_STUDENT_IDS, ...remoteSet, ...ids]);
+    let remoteContainedRemoved = false;
+    removeSet.forEach((rid) => {
+      if (remoteSet.has(rid)) remoteContainedRemoved = true;
+      merged.delete(rid);
+      deletedDocIds.delete(rid);
+    });
+
     savePersistedDeletedStudentIds(merged);
+
+    if (options?.onlyWriteIfChanged) {
+      const hasAdded = Array.from(merged).some((id) => !remoteSet.has(id));
+      if (!remoteContainedRemoved && !hasAdded) {
+        return;
+      }
+    }
+
     await setDoc(doc(db, 'rules', 'deleted_students'), {
       id: 'deleted_students',
       ids: Array.from(merged),
@@ -1123,7 +1156,9 @@ export interface IRepository {
   setSessionUser(user: User | null): void;
   getActiveUser(): User | null;
   refreshStaticCaches(force?: boolean): Promise<void>;
+  refreshLedgerData(force?: boolean): Promise<void>;
   refreshSupportInbox(force?: boolean, ttlMs?: number): Promise<void>;
+  refreshAdminSupportMessages(force?: boolean): Promise<void>;
   refreshStudentLedger(studentId: string, force?: boolean): Promise<void>;
   lookupUserByEmail(email: string): Promise<User | null>;
 
@@ -1141,6 +1176,7 @@ class FirestoreConnectedRepository implements IRepository {
   private ledgerScope: 'none' | 'student' | 'circle' | 'all' = 'none';
   private hasEvaluationsScope = false;
   private studentsSnapshotLoaded = false;
+  private redemptionsSnapshotLoaded = false;
   private evalsSnapshotLoaded = false;
   private txsSnapshotLoaded = false;
   private scopedStudentId: string | null = null;
@@ -1149,7 +1185,6 @@ class FirestoreConnectedRepository implements IRepository {
   private staticInFlight = new Map<string, Promise<void>>();
   private staticWriteSeq = new Map<string, number>();
   private studentLedgerFetchedAt = new Map<string, number>();
-  private purgedPreStartDocKeys = new Set<string>();
   private pendingLocalExamNominations = new Map<string, ExamNomination>();
   private examNominationsSyncedSessionKey: string | null = null;
   private examNominationsInFlight: Promise<void> | null = null;
@@ -1200,6 +1235,7 @@ class FirestoreConnectedRepository implements IRepository {
     this.unsubscribers = [];
     this.teardownTeacherTxListeners();
     this.studentsSnapshotLoaded = false;
+    this.redemptionsSnapshotLoaded = false;
     this.evalsSnapshotLoaded = false;
     this.txsSnapshotLoaded = false;
   }
@@ -1216,16 +1252,23 @@ class FirestoreConnectedRepository implements IRepository {
       removeItem(STORAGE_KEYS.SUPPORT_MESSAGE_READS);
       removeItem(STORAGE_KEYS.AUDIT_LOGS);
       removeItem(STORAGE_KEYS.ERROR_LOGS);
+      this.studentLedgerFetchedAt.clear();
       const meta = this.getStaticCacheMeta();
+      const keysToClear = [
+        'audit_logs',
+        'error_logs',
+        'ledger_synced_at',
+        'exam_nominations',
+        'admin_support_messages',
+        'support_inbox',
+      ];
       let metaChanged = false;
-      if (meta.audit_logs) {
-        delete meta.audit_logs;
-        metaChanged = true;
-      }
-      if (meta.error_logs) {
-        delete meta.error_logs;
-        metaChanged = true;
-      }
+      keysToClear.forEach((k) => {
+        if (meta[k]) {
+          delete meta[k];
+          metaChanged = true;
+        }
+      });
       if (metaChanged) {
         saveItem(STORAGE_KEYS.STATIC_CACHE_META, meta);
       }
@@ -1320,27 +1363,28 @@ class FirestoreConnectedRepository implements IRepository {
     try {
       const meta = this.getStaticCacheMeta();
       const lastFetchedAt = meta.deleted_students || 0;
-      const hasRealtimeListener = this.unsubscribers.length > 0;
-      if (!force && (hasRealtimeListener || Date.now() - lastFetchedAt < CIRCLES_CACHE_TTL_MS)) {
+      if (!force && Date.now() - lastFetchedAt < CIRCLES_CACHE_TTL_MS) {
         return;
       }
 
       const snap = await getDoc(doc(db, 'rules', 'deleted_students'));
-      const merged = getPersistedDeletedStudentIds();
-      if (snap.exists()) {
-        const remoteIds = snap.data()?.ids;
-        if (Array.isArray(remoteIds)) {
-          remoteIds.forEach((id) => {
-            if (typeof id === 'string' && id.trim()) {
-              merged.add(id.trim());
-            }
-          });
-        }
+      let authoritative: Set<string>;
+      if (snap.exists() && Array.isArray(snap.data()?.ids)) {
+        // Treat Firestore rules/deleted_students as authoritative so restored student IDs are
+        // unblocked across all browsers instead of staying stuck in localStorage forever.
+        authoritative = new Set<string>(HARD_DELETED_SEED_STUDENT_IDS);
+        (snap.data()?.ids as unknown[]).forEach((id) => {
+          if (typeof id === 'string' && id.trim()) {
+            authoritative.add(id.trim());
+          }
+        });
+      } else {
+        authoritative = getPersistedDeletedStudentIds();
       }
-      savePersistedDeletedStudentIds(merged);
+      savePersistedDeletedStudentIds(authoritative);
 
       const students = loadItem<Student[]>(STORAGE_KEYS.STUDENTS, INITIAL_STUDENTS);
-      const cleaned = students.filter((s) => !merged.has(s.id));
+      const cleaned = students.filter((s) => !authoritative.has(s.id));
       if (cleaned.length !== students.length) {
         saveItem(STORAGE_KEYS.STUDENTS, cleaned);
         this.recalculateCircleStudentCounts();
@@ -1364,7 +1408,7 @@ class FirestoreConnectedRepository implements IRepository {
             await cascadeDeleteStudentInFirestore(sid);
           })
         );
-        await syncDeletedStudentsTombstonesToFirestore(merged);
+        await syncDeletedStudentsTombstonesToFirestore(authoritative);
         nextMeta.hard_deleted_purge_v2 = Date.now();
       }
 
@@ -1414,8 +1458,11 @@ class FirestoreConnectedRepository implements IRepository {
         ttlMs: CIRCLES_CACHE_TTL_MS,
         force,
       }),
-      this.syncDeletedStudentsFromFirestore(force),
     ];
+
+    if (role !== 'student') {
+      tasks.push(this.syncDeletedStudentsFromFirestore(force));
+    }
 
     if (role === 'teacher' || role === 'supervisor' || role === 'admin') {
       tasks.push(
@@ -1439,14 +1486,281 @@ class FirestoreConnectedRepository implements IRepository {
       );
     }
 
-    if (role === 'admin') {
-      tasks.push(this.refreshAuditLogs(force));
-      tasks.push(this.refreshErrorLogs(force));
-    } else if (force) {
-      tasks.push(this.refreshSupportInbox(true));
+    // Manual sync (force=true) refreshes the ledger and secondary tabs immediately
+    if (force) {
+      tasks.push(this.refreshLedgerData(true));
+      if (role === 'admin') {
+        tasks.push(this.refreshAdminSupportMessages(true));
+        tasks.push(this.refreshAuditLogs(true));
+        tasks.push(this.refreshErrorLogs(true));
+      } else {
+        tasks.push(this.refreshSupportInbox(true));
+        if (role === 'supervisor' || role === 'teacher') {
+          tasks.push(this.refreshExamNominations(true));
+        }
+      }
     }
 
     await Promise.all(tasks);
+  }
+
+  public async refreshLedgerData(force = false): Promise<void> {
+    const user = this.activeUser;
+    if (!user || !auth.currentUser || auth.currentUser.isAnonymous) return;
+
+    const sessionKeyAtStart = this.activeSessionKey;
+    const ttlMs =
+      user.role === 'student'
+        ? STUDENT_OWN_LEDGER_TTL_MS
+        : user.role === 'admin'
+        ? ADMIN_LEDGER_TTL_MS
+        : STAFF_LEDGER_TTL_MS;
+
+    try {
+      const meta = this.getStaticCacheMeta();
+      const lastFetchedAt = meta.ledger_synced_at || 0;
+      const hasCachedEvals =
+        typeof localStorage !== 'undefined' && Boolean(localStorage.getItem(STORAGE_KEYS.EVALUATIONS));
+      const hasCachedTxs =
+        typeof localStorage !== 'undefined' && Boolean(localStorage.getItem(STORAGE_KEYS.TRANSACTIONS));
+
+      if (!force && hasCachedEvals && hasCachedTxs && Date.now() - lastFetchedAt < ttlMs) {
+        this.evalsSnapshotLoaded = true;
+        this.txsSnapshotLoaded = true;
+        if (user.role === 'teacher') {
+          const teacherCircleSet = new Set(this.getTeacherCircleIds(user));
+          const cachedIds = loadItem<Student[]>(STORAGE_KEYS.STUDENTS, [])
+            .filter((s) => teacherCircleSet.has(normalizeCircleId(s.circleId)))
+            .map((s) => s.id);
+          if (cachedIds.length > 0) {
+            this.teacherTxStudentKey = Array.from(new Set(cachedIds)).sort().join(',');
+          }
+        }
+        return;
+      }
+
+      const existingPromise = this.staticInFlight.get('ledger_data');
+      if (existingPromise && !force) {
+        return existingPromise;
+      }
+
+      let fetchPromise: Promise<void> | undefined;
+      fetchPromise = (async () => {
+        try {
+          if (user.role === 'student') {
+            const studentId = user.studentId || user.id;
+            const [evalSnap, txSnap] = await Promise.all([
+              getDocs(query(collection(db, 'evaluations'), where('studentId', '==', studentId))),
+              getDocs(query(collection(db, 'transactions'), where('studentId', '==', studentId))),
+            ]);
+            if (this.activeSessionKey !== sessionKeyAtStart) return;
+
+            const evalList: EvaluationRecord[] = [];
+            evalSnap.forEach((d) => {
+              const raw = d.data() as EvaluationRecord;
+              const resolvedId = d.id || raw?.id;
+              if (raw && resolvedId && !deletedDocIds.has(resolvedId)) {
+                const rec: EvaluationRecord = { ...raw, id: resolvedId };
+                if (!isEvaluationBeforeStart(rec)) evalList.push(rec);
+              }
+            });
+
+            const txList: PointTransaction[] = [];
+            txSnap.forEach((d) => {
+              const raw = d.data() as PointTransaction;
+              const resolvedId = d.id || raw?.id;
+              if (raw && resolvedId && !deletedDocIds.has(resolvedId)) {
+                const tx: PointTransaction = { ...raw, id: resolvedId };
+                if (!isTransactionBeforeStart(tx)) txList.push(tx);
+              }
+            });
+
+            saveItem(STORAGE_KEYS.EVALUATIONS, evalList);
+            saveItem(STORAGE_KEYS.TRANSACTIONS, txList);
+            this.evalsSnapshotLoaded = true;
+            this.txsSnapshotLoaded = true;
+          } else if (user.role === 'teacher') {
+            const teacherCircleIds = this.getTeacherCircleIds(user).slice(0, 10);
+            const teacherCircleSet = new Set(teacherCircleIds);
+            const evalsQuery =
+              teacherCircleIds.length > 1
+                ? query(collection(db, 'evaluations'), where('circleId', 'in', teacherCircleIds))
+                : query(collection(db, 'evaluations'), where('circleId', '==', teacherCircleIds[0]));
+
+            const circleStudentIds = Array.from(
+              new Set(
+                loadItem<Student[]>(STORAGE_KEYS.STUDENTS, [])
+                  .filter((s) => teacherCircleSet.has(normalizeCircleId(s.circleId)))
+                  .map((s) => s.id)
+                  .filter(Boolean)
+              )
+            ).sort();
+
+            const chunks: string[][] = [];
+            for (let i = 0; i < circleStudentIds.length; i += 30) {
+              chunks.push(circleStudentIds.slice(i, i + 30));
+            }
+
+            const [evalSnap, ...txSnaps] = await Promise.all([
+              getDocs(evalsQuery),
+              ...chunks.map((chunk) =>
+                getDocs(query(collection(db, 'transactions'), where('studentId', 'in', chunk)))
+              ),
+            ]);
+            if (this.activeSessionKey !== sessionKeyAtStart) return;
+
+            const evalList: EvaluationRecord[] = [];
+            evalSnap.forEach((d) => {
+              const raw = d.data() as EvaluationRecord;
+              const resolvedId = d.id || raw?.id;
+              if (raw && resolvedId && !deletedDocIds.has(resolvedId)) {
+                const rec: EvaluationRecord = { ...raw, id: resolvedId };
+                if (!isEvaluationBeforeStart(rec)) evalList.push(rec);
+              }
+            });
+            saveItem(STORAGE_KEYS.EVALUATIONS, evalList);
+            this.evalsSnapshotLoaded = true;
+
+            if (circleStudentIds.length > 0) {
+              const txById = new Map<string, PointTransaction>();
+              txSnaps.forEach((snap) => {
+                snap.forEach((d) => {
+                  const raw = d.data() as PointTransaction;
+                  const resolvedId = d.id || raw?.id;
+                  if (raw && resolvedId && !deletedDocIds.has(resolvedId)) {
+                    const tx: PointTransaction = { ...raw, id: resolvedId };
+                    if (!isTransactionBeforeStart(tx)) txById.set(resolvedId, tx);
+                  }
+                });
+              });
+              saveItem(STORAGE_KEYS.TRANSACTIONS, Array.from(txById.values()));
+              this.teacherTxStudentKey = circleStudentIds.join(',');
+              this.txsSnapshotLoaded = true;
+            }
+          } else {
+            // Supervisor or Admin: one-time TTL-cached full ledger fetch (replaces continuous collection streams)
+            const [evalSnap, txSnap] = await Promise.all([
+              getDocs(collection(db, 'evaluations')),
+              getDocs(collection(db, 'transactions')),
+            ]);
+            if (this.activeSessionKey !== sessionKeyAtStart) return;
+
+            const evalList: EvaluationRecord[] = [];
+            evalSnap.forEach((d) => {
+              const raw = d.data() as EvaluationRecord;
+              const resolvedId = d.id || raw?.id;
+              if (raw && resolvedId && !deletedDocIds.has(resolvedId)) {
+                const rec: EvaluationRecord = { ...raw, id: resolvedId };
+                if (!isEvaluationBeforeStart(rec)) evalList.push(rec);
+              }
+            });
+
+            const txList: PointTransaction[] = [];
+            txSnap.forEach((d) => {
+              const raw = d.data() as PointTransaction;
+              const resolvedId = d.id || raw?.id;
+              if (raw && resolvedId && !deletedDocIds.has(resolvedId)) {
+                const tx: PointTransaction = { ...raw, id: resolvedId };
+                if (!isTransactionBeforeStart(tx)) txList.push(tx);
+              }
+            });
+
+            saveItem(STORAGE_KEYS.EVALUATIONS, evalList);
+            saveItem(STORAGE_KEYS.TRANSACTIONS, txList);
+            this.evalsSnapshotLoaded = true;
+            this.txsSnapshotLoaded = true;
+          }
+
+          const nextMeta = this.getStaticCacheMeta();
+          nextMeta.ledger_synced_at = Date.now();
+          saveItem(STORAGE_KEYS.STATIC_CACHE_META, nextMeta);
+
+          this.reconcileStudentPointsFromTransactions();
+          this.reconcileStudentAttendance();
+          debouncedNotifySubscribers();
+        } catch (err: any) {
+          console.warn('Ledger cached fetch notice:', err?.message || err);
+        } finally {
+          if (this.staticInFlight.get('ledger_data') === fetchPromise) {
+            this.staticInFlight.delete('ledger_data');
+          }
+        }
+      })();
+
+      this.staticInFlight.set('ledger_data', fetchPromise);
+      await fetchPromise;
+    } catch (e) {
+      console.warn('Ledger refresh error:', e);
+    }
+  }
+
+  public async refreshAdminSupportMessages(force = false): Promise<void> {
+    if (this.activeUser?.role !== 'admin') return;
+    if (!auth.currentUser || auth.currentUser.isAnonymous) return;
+
+    try {
+      const meta = this.getStaticCacheMeta();
+      const lastFetchedAt = meta.admin_support_messages || 0;
+      const hasCached =
+        typeof localStorage !== 'undefined' &&
+        Boolean(localStorage.getItem(STORAGE_KEYS.SUPPORT_MESSAGES));
+
+      if (!force && hasCached && Date.now() - lastFetchedAt < ADMIN_SUPPORT_MESSAGES_TTL_MS) {
+        return;
+      }
+
+      const existingPromise = this.staticInFlight.get('admin_support_messages');
+      if (existingPromise && !force) {
+        return existingPromise;
+      }
+
+      const sessionKeyAtStart = this.activeSessionKey;
+      let fetchPromise: Promise<void> | undefined;
+      fetchPromise = (async () => {
+        try {
+          const [msgSnap, readSnap] = await Promise.all([
+            getDocs(
+              query(collection(db, 'support_messages'), orderBy('createdAt', 'desc'), limit(100))
+            ),
+            getDocs(query(collection(db, 'support_message_reads'), limit(250))),
+          ]);
+          if (this.activeSessionKey !== sessionKeyAtStart) return;
+
+          const mergedMessages = new Map<string, SupportMessage>();
+          msgSnap.forEach((d) => {
+            const msg = d.data() as SupportMessage;
+            if (msg && msg.id && !deletedDocIds.has(msg.id)) {
+              mergedMessages.set(msg.id, msg);
+            }
+          });
+          const mergedReads = new Map<string, SupportMessageRead>();
+          readSnap.forEach((d) => {
+            const rec = d.data() as SupportMessageRead;
+            if (rec && rec.id && !deletedDocIds.has(rec.id)) {
+              mergedReads.set(rec.id, rec);
+            }
+          });
+
+          saveItem(STORAGE_KEYS.SUPPORT_MESSAGES, Array.from(mergedMessages.values()));
+          saveItem(STORAGE_KEYS.SUPPORT_MESSAGE_READS, Array.from(mergedReads.values()));
+          const nextMeta = this.getStaticCacheMeta();
+          nextMeta.admin_support_messages = Date.now();
+          saveItem(STORAGE_KEYS.STATIC_CACHE_META, nextMeta);
+          debouncedNotifySubscribers();
+        } catch (err: any) {
+          console.warn('Admin support messages fetch notice:', err?.message || err);
+        } finally {
+          if (this.staticInFlight.get('admin_support_messages') === fetchPromise) {
+            this.staticInFlight.delete('admin_support_messages');
+          }
+        }
+      })();
+
+      this.staticInFlight.set('admin_support_messages', fetchPromise);
+      await fetchPromise;
+    } catch (e) {
+      console.warn('Admin support messages refresh error:', e);
+    }
   }
 
   public async refreshSupportInbox(
@@ -1462,7 +1776,8 @@ class FirestoreConnectedRepository implements IRepository {
       const lastFetchedAt = meta.support_inbox || 0;
       const hasCached =
         typeof localStorage !== 'undefined' &&
-        Boolean(localStorage.getItem(STORAGE_KEYS.SUPPORT_MESSAGES));
+        Boolean(localStorage.getItem(STORAGE_KEYS.SUPPORT_MESSAGES)) &&
+        Boolean(localStorage.getItem(STORAGE_KEYS.SUPPORT_TICKETS));
 
       if (!force && hasCached && Date.now() - lastFetchedAt < ttlMs) {
         return;
@@ -1502,12 +1817,45 @@ class FirestoreConnectedRepository implements IRepository {
 
       const readUserIds = Array.from(new Set([fbUid, canonicalId].filter(Boolean)));
 
+      const senderIds = Array.from(
+        new Set(
+          [
+            user.id,
+            user.studentId || '',
+            user.studentId ? `user_${user.studentId}` : '',
+          ].filter(Boolean)
+        )
+      ).slice(0, 10);
+
       const fetchPromise = (async () => {
         try {
           const mergedMessages = new Map<string, SupportMessage>();
           const mergedReads = new Map<string, SupportMessageRead>();
+          const mergedTickets = new Map<string, SupportTicket>();
+
+          const ticketsTask = (async () => {
+            try {
+              const ticketsQuery =
+                user.role === 'supervisor'
+                  ? query(collection(db, 'support_tickets'), where('senderRole', '==', 'supervisor'))
+                  : senderIds.length > 0
+                  ? query(collection(db, 'support_tickets'), where('senderId', 'in', senderIds))
+                  : null;
+              if (!ticketsQuery) return;
+              const snap = await getDocs(ticketsQuery);
+              snap.forEach((d) => {
+                const ticket = d.data() as SupportTicket;
+                if (ticket && ticket.id && !deletedDocIds.has(ticket.id)) {
+                  mergedTickets.set(ticket.id, ticket);
+                }
+              });
+            } catch (err: any) {
+              console.warn('Support tickets fetch notice:', err?.message || err);
+            }
+          })();
 
           await Promise.all([
+            ticketsTask,
             ...targetKeys.map(async (targetKey) => {
               try {
                 const snap = await getDocs(
@@ -1544,6 +1892,7 @@ class FirestoreConnectedRepository implements IRepository {
           ]);
 
           if (this.activeUser?.id === user.id) {
+            saveItem(STORAGE_KEYS.SUPPORT_TICKETS, Array.from(mergedTickets.values()));
             saveItem(STORAGE_KEYS.SUPPORT_MESSAGES, Array.from(mergedMessages.values()));
             saveItem(STORAGE_KEYS.SUPPORT_MESSAGE_READS, Array.from(mergedReads.values()));
             const nextMeta = this.getStaticCacheMeta();
@@ -1566,13 +1915,18 @@ class FirestoreConnectedRepository implements IRepository {
   public async refreshStudentLedger(studentId: string, force = false): Promise<void> {
     if (!studentId || !this.activeUser) return;
     if (!auth.currentUser || auth.currentUser.isAnonymous) return;
-    // Admin, supervisor, student, and teacher all sync live transactions & evaluations;
-    // only run an on-demand fetch if live snapshots haven't arrived yet.
-    if (this.activeUser.role !== 'admin') return;
-    if (!force && this.txsSnapshotLoaded && this.evalsSnapshotLoaded) return;
+    if (
+      this.activeUser.role !== 'admin' &&
+      this.activeUser.role !== 'supervisor' &&
+      this.activeUser.role !== 'teacher'
+    ) {
+      return;
+    }
 
-    const lastFetched = this.studentLedgerFetchedAt.get(studentId) || 0;
-    if (!force && Date.now() - lastFetched < STUDENT_LEDGER_CACHE_TTL_MS) {
+    const meta = this.getStaticCacheMeta();
+    const lastFullLedgerAt = meta.ledger_synced_at || 0;
+    const lastFetched = Math.max(this.studentLedgerFetchedAt.get(studentId) || 0, lastFullLedgerAt);
+    if (!force && this.txsSnapshotLoaded && this.evalsSnapshotLoaded && Date.now() - lastFetched < STUDENT_LEDGER_CACHE_TTL_MS) {
       return;
     }
 
@@ -1624,6 +1978,7 @@ class FirestoreConnectedRepository implements IRepository {
         saveItem(STORAGE_KEYS.EVALUATIONS, [...fetchedEvals, ...existingOtherEvals]);
 
         this.studentLedgerFetchedAt.set(studentId, Date.now());
+        this.reconcileStudentPointsFromTransactions();
         debouncedNotifySubscribers();
       } catch (err: any) {
         console.warn('Student ledger fetch notice:', err?.message || err);
@@ -1656,7 +2011,7 @@ class FirestoreConnectedRepository implements IRepository {
       const fetchPromise = (async () => {
         try {
           const snap = await getDocs(
-            query(collection(db, 'audit_logs'), orderBy('timestamp', 'desc'), limit(80))
+            query(collection(db, 'audit_logs'), orderBy('timestamp', 'desc'), limit(AUDIT_LOGS_PAGE_SIZE))
           );
           const mergedMap = new Map<string, AuditLog>();
           if (!snap.empty) {
@@ -1678,7 +2033,7 @@ class FirestoreConnectedRepository implements IRepository {
             (b.timestamp || '').localeCompare(a.timestamp || '')
           );
 
-          this.auditLogsHasMore = snap.size >= 80;
+          this.auditLogsHasMore = snap.size >= AUDIT_LOGS_PAGE_SIZE;
           saveItem(STORAGE_KEYS.AUDIT_LOGS, sorted);
           const nextMeta = this.getStaticCacheMeta();
           nextMeta.audit_logs = Date.now();
@@ -1719,9 +2074,9 @@ class FirestoreConnectedRepository implements IRepository {
             collection(db, 'audit_logs'),
             where('timestamp', '<', oldestTimestamp),
             orderBy('timestamp', 'desc'),
-            limit(80)
+            limit(AUDIT_LOGS_PAGE_SIZE)
           )
-        : query(collection(db, 'audit_logs'), orderBy('timestamp', 'desc'), limit(80));
+        : query(collection(db, 'audit_logs'), orderBy('timestamp', 'desc'), limit(AUDIT_LOGS_PAGE_SIZE));
 
       const snap = await getDocs(q);
       const mergedMap = new Map<string, AuditLog>();
@@ -1746,7 +2101,7 @@ class FirestoreConnectedRepository implements IRepository {
       const sorted = Array.from(mergedMap.values()).sort((a, b) =>
         (b.timestamp || '').localeCompare(a.timestamp || '')
       );
-      this.auditLogsHasMore = snap.size >= 80;
+      this.auditLogsHasMore = snap.size >= AUDIT_LOGS_PAGE_SIZE;
       saveItem(STORAGE_KEYS.AUDIT_LOGS, sorted);
       debouncedNotifySubscribers();
       return { loadedCount: newlyAdded, hasMore: this.auditLogsHasMore };
@@ -1777,7 +2132,7 @@ class FirestoreConnectedRepository implements IRepository {
       const fetchPromise = (async () => {
         try {
           const snap = await getDocs(
-            query(collection(db, 'error_logs'), orderBy('timestamp', 'desc'), limit(80))
+            query(collection(db, 'error_logs'), orderBy('timestamp', 'desc'), limit(ERROR_LOGS_PAGE_SIZE))
           );
           const mergedMap = new Map<string, ErrorLog>();
           if (!snap.empty) {
@@ -1800,7 +2155,7 @@ class FirestoreConnectedRepository implements IRepository {
             (b.timestamp || '').localeCompare(a.timestamp || '')
           );
 
-          this.errorLogsHasMore = snap.size >= 80;
+          this.errorLogsHasMore = snap.size >= ERROR_LOGS_PAGE_SIZE;
           saveItem(STORAGE_KEYS.ERROR_LOGS, sorted);
           const nextMeta = this.getStaticCacheMeta();
           nextMeta.error_logs = Date.now();
@@ -1844,9 +2199,9 @@ class FirestoreConnectedRepository implements IRepository {
             collection(db, 'error_logs'),
             where('timestamp', '<', oldestTimestamp),
             orderBy('timestamp', 'desc'),
-            limit(80)
+            limit(ERROR_LOGS_PAGE_SIZE)
           )
-        : query(collection(db, 'error_logs'), orderBy('timestamp', 'desc'), limit(80));
+        : query(collection(db, 'error_logs'), orderBy('timestamp', 'desc'), limit(ERROR_LOGS_PAGE_SIZE));
 
       const snap = await getDocs(q);
       const mergedMap = new Map<string, ErrorLog>();
@@ -1871,7 +2226,7 @@ class FirestoreConnectedRepository implements IRepository {
       const sorted = Array.from(mergedMap.values()).sort((a, b) =>
         (b.timestamp || '').localeCompare(a.timestamp || '')
       );
-      this.errorLogsHasMore = snap.size >= 80;
+      this.errorLogsHasMore = snap.size >= ERROR_LOGS_PAGE_SIZE;
       saveItem(STORAGE_KEYS.ERROR_LOGS, sorted);
       debouncedNotifySubscribers();
       return { loadedCount: newlyAdded, hasMore: this.errorLogsHasMore };
@@ -2322,39 +2677,6 @@ class FirestoreConnectedRepository implements IRepository {
         });
       };
 
-      // Real-time tombstone sync so student deletions propagate across Preview & Production immediately
-      const unsubDeletedTombstones = onSnapshot(
-        doc(db, 'rules', 'deleted_students'),
-        { includeMetadataChanges: false },
-        (snap) => {
-          if (snap.metadata.hasPendingWrites || !snap.exists()) return;
-          const remoteIds = snap.data()?.ids;
-          if (!Array.isArray(remoteIds)) return;
-          const merged = getPersistedDeletedStudentIds();
-          let changed = false;
-          remoteIds.forEach((id) => {
-            if (typeof id === 'string' && id.trim() && !merged.has(id.trim())) {
-              merged.add(id.trim());
-              changed = true;
-            }
-          });
-          if (changed) {
-            savePersistedDeletedStudentIds(merged);
-          }
-          const students = loadItem<Student[]>(STORAGE_KEYS.STUDENTS, INITIAL_STUDENTS);
-          const cleaned = students.filter((s) => !merged.has(s.id));
-          if (cleaned.length !== students.length) {
-            saveItem(STORAGE_KEYS.STUDENTS, cleaned);
-            this.recalculateCircleStudentCounts();
-            debouncedNotifySubscribers();
-          }
-        },
-        (err) => {
-          console.warn('Firestore onSnapshot (rules/deleted_students):', err?.message || err);
-        }
-      );
-      this.unsubscribers.push(unsubDeletedTombstones);
-
       const subscribeSupportTickets = (q: ReturnType<typeof query> | ReturnType<typeof collection>) => {
         const unsub = onSnapshot(
           q as any,
@@ -2379,64 +2701,6 @@ class FirestoreConnectedRepository implements IRepository {
         this.unsubscribers.push(unsub);
       };
 
-      const subscribeSupportMessages = (q: ReturnType<typeof query> | ReturnType<typeof collection>) => {
-        const unsub = onSnapshot(
-          q as any,
-          { includeMetadataChanges: false },
-          (snapshot: any) => {
-            if (snapshot.metadata.hasPendingWrites) return;
-            recordSnapshotReceived(snapshot.metadata.fromCache);
-            const list: SupportMessage[] = [];
-            if (!snapshot.empty) {
-              snapshot.forEach((d: any) => {
-                const msg = d.data() as SupportMessage;
-                if (msg && msg.id && !deletedDocIds.has(msg.id)) {
-                  list.push(msg);
-                }
-              });
-            }
-            saveItem(STORAGE_KEYS.SUPPORT_MESSAGES, list);
-            debouncedNotifySubscribers();
-          },
-          handleSnapshotError('support_messages')
-        );
-        this.unsubscribers.push(unsub);
-      };
-
-      const subscribeSupportMessageReads = (q: ReturnType<typeof query> | ReturnType<typeof collection>) => {
-        const unsub = onSnapshot(
-          q as any,
-          { includeMetadataChanges: false },
-          (snapshot: any) => {
-            if (snapshot.metadata.hasPendingWrites) return;
-            recordSnapshotReceived(snapshot.metadata.fromCache);
-            const list: SupportMessageRead[] = [];
-            if (!snapshot.empty) {
-              snapshot.forEach((d: any) => {
-                const rec = d.data() as SupportMessageRead;
-                if (rec && rec.id && !deletedDocIds.has(rec.id)) {
-                  list.push(rec);
-                }
-              });
-            }
-            saveItem(STORAGE_KEYS.SUPPORT_MESSAGE_READS, list);
-            debouncedNotifySubscribers();
-          },
-          handleSnapshotError('support_message_reads')
-        );
-        this.unsubscribers.push(unsub);
-      };
-
-      const buildSenderIds = (u: User): string[] => {
-        const ids = new Set<string>();
-        if (u.id) ids.add(u.id);
-        if (u.studentId) {
-          ids.add(u.studentId);
-          ids.add(`user_${u.studentId}`);
-        }
-        return Array.from(ids).slice(0, 10);
-      };
-
       if (user.role === 'student') {
         const studentId = user.studentId || user.id;
 
@@ -2454,6 +2718,14 @@ class FirestoreConnectedRepository implements IRepository {
                 const s: Student = { ...raw, id: resolvedId };
                 const existing = loadItem<Student[]>(STORAGE_KEYS.STUDENTS, INITIAL_STUDENTS);
                 const idx = existing.findIndex((item) => item.id === resolvedId);
+                const prevStudent = idx >= 0 ? existing[idx] : null;
+                const remoteLedgerChanged =
+                  this.studentsSnapshotLoaded &&
+                  !docSnap.metadata.fromCache &&
+                  Boolean(prevStudent) &&
+                  (prevStudent!.currentPoints !== s.currentPoints ||
+                    prevStudent!.lastActivityDate !== s.lastActivityDate);
+
                 if (idx >= 0) {
                   existing[idx] = s;
                 } else {
@@ -2463,6 +2735,11 @@ class FirestoreConnectedRepository implements IRepository {
                 this.studentsSnapshotLoaded = true;
                 this.reconcileStudentPointsFromTransactions();
                 debouncedNotifySubscribers();
+
+                // If a teacher/supervisor updated this student's points remotely while live, refresh only this student's ledger
+                if (remoteLedgerChanged) {
+                  void this.refreshLedgerData(true);
+                }
               }
             }
           },
@@ -2470,97 +2747,48 @@ class FirestoreConnectedRepository implements IRepository {
         );
         this.unsubscribers.push(unsubStudent);
 
-        // 2. Own evaluations only
-        const unsubEvals = onSnapshot(
-          query(collection(db, 'evaluations'), where('studentId', '==', studentId)),
-          { includeMetadataChanges: false },
-          (snapshot) => {
-            if (snapshot.metadata.hasPendingWrites) return;
-            recordSnapshotReceived(snapshot.metadata.fromCache);
-            const list: EvaluationRecord[] = [];
-            if (!snapshot.empty) {
-              snapshot.forEach((d) => {
-                const raw = d.data() as EvaluationRecord;
-                const resolvedId = d.id || raw?.id;
-                if (raw && resolvedId && !deletedDocIds.has(resolvedId)) {
-                  const rec: EvaluationRecord = { ...raw, id: resolvedId };
-                  if (!isEvaluationBeforeStart(rec)) {
-                    list.push(rec);
-                  }
-                }
-              });
-            }
-            saveItem(STORAGE_KEYS.EVALUATIONS, list);
-            this.evalsSnapshotLoaded = true;
-            this.reconcileStudentPointsFromTransactions();
-            this.reconcileStudentAttendance();
-            debouncedNotifySubscribers();
-          },
-          handleSnapshotError('evaluations')
-        );
-        this.unsubscribers.push(unsubEvals);
-
-        // 3. Own transactions only
-        const unsubTx = onSnapshot(
-          query(collection(db, 'transactions'), where('studentId', '==', studentId)),
-          { includeMetadataChanges: false },
-          (snapshot) => {
-            if (snapshot.metadata.hasPendingWrites) return;
-            recordSnapshotReceived(snapshot.metadata.fromCache);
-            const list: PointTransaction[] = [];
-            if (!snapshot.empty) {
-              snapshot.forEach((d) => {
-                const raw = d.data() as PointTransaction;
-                const resolvedId = d.id || raw?.id;
-                if (raw && resolvedId && !deletedDocIds.has(resolvedId)) {
-                  const tx: PointTransaction = { ...raw, id: resolvedId };
-                  if (!isTransactionBeforeStart(tx)) {
-                    list.push(tx);
-                  }
-                }
-              });
-            }
-            saveItem(STORAGE_KEYS.TRANSACTIONS, list);
-            this.txsSnapshotLoaded = true;
-            this.reconcileStudentPointsFromTransactions();
-            debouncedNotifySubscribers();
-          },
-          handleSnapshotError('transactions')
-        );
-        this.unsubscribers.push(unsubTx);
-
-        // 4. Own redemptions only
+        // 2. Own redemptions only (live status tracker)
         const unsubRedemptions = onSnapshot(
           query(collection(db, 'redemptions'), where('studentId', '==', studentId)),
           { includeMetadataChanges: false },
           (snapshot) => {
             if (snapshot.metadata.hasPendingWrites) return;
             recordSnapshotReceived(snapshot.metadata.fromCache);
+            const prevRedemptions = loadItem<RedemptionRequest[]>(STORAGE_KEYS.REDEMPTIONS, []);
+            const prevStatusById = new Map(prevRedemptions.map((r) => [r.id, r.status]));
+            let rejectedRemotely = false;
             const list: RedemptionRequest[] = [];
             if (!snapshot.empty) {
               snapshot.forEach((d) => {
                 const req = d.data() as RedemptionRequest;
                 if (req && req.id && !deletedDocIds.has(req.id)) {
+                  if (
+                    this.redemptionsSnapshotLoaded &&
+                    !snapshot.metadata.fromCache &&
+                    req.status === 'rejected' &&
+                    prevStatusById.get(req.id) !== 'rejected'
+                  ) {
+                    rejectedRemotely = true;
+                  }
                   list.push(req);
                 }
               });
             }
+            this.redemptionsSnapshotLoaded = true;
             saveItem(STORAGE_KEYS.REDEMPTIONS, list);
             debouncedNotifySubscribers();
+            if (rejectedRemotely) {
+              void this.refreshLedgerData(true);
+            }
           },
           handleSnapshotError('redemptions')
         );
         this.unsubscribers.push(unsubRedemptions);
 
-        // 5. Own support tickets only
-        const senderIds = buildSenderIds(user);
-        if (senderIds.length > 0) {
-          subscribeSupportTickets(
-            query(collection(db, 'support_tickets'), where('senderId', 'in', senderIds))
-          );
-        }
+        // 3. Own evaluations & transactions via TTL-cached one-time fetch (5-min TTL)
+        void this.refreshLedgerData(false);
 
-        // 6. Support messages & read receipts via TTL-cached query instead of 4-6 persistent streams
+        // 4. Support tickets, messages & read receipts via TTL-cached query (15-min TTL)
         void this.refreshSupportInbox(false);
         return;
       }
@@ -2574,12 +2802,7 @@ class FirestoreConnectedRepository implements IRepository {
             ? query(collection(db, 'students'), where('circleId', 'in', teacherCircleIds))
             : query(collection(db, 'students'), where('circleId', '==', teacherCircleIds[0]));
 
-        const evalsQuery =
-          teacherCircleIds.length > 1
-            ? query(collection(db, 'evaluations'), where('circleId', 'in', teacherCircleIds))
-            : query(collection(db, 'evaluations'), where('circleId', '==', teacherCircleIds[0]));
-
-        // 1. Teacher's circle(s) students only
+        // 1. Teacher's circle(s) students only (small real-time stream)
         const unsubStudents = onSnapshot(
           studentsQuery,
           { includeMetadataChanges: false },
@@ -2589,15 +2812,28 @@ class FirestoreConnectedRepository implements IRepository {
             const deletedIds = getPersistedDeletedStudentIds();
             const remoteCircleStudents: Student[] = [];
             const remoteIds = new Set<string>();
+            const healedIds: string[] = [];
             if (!snapshot.empty) {
               snapshot.forEach((d) => {
                 const raw = d.data() as Student;
                 const resolvedId = d.id || raw?.id;
-                if (raw && resolvedId && !deletedDocIds.has(resolvedId) && !deletedIds.has(resolvedId)) {
-                  remoteCircleStudents.push({ ...raw, id: resolvedId });
-                  remoteIds.add(resolvedId);
+                if (!raw || !resolvedId) return;
+                if (HARD_DELETED_SEED_STUDENT_SET.has(resolvedId) || inFlightStudentDeletions.has(resolvedId)) {
+                  return;
                 }
+                // Live server student documents always win over stale tombstones
+                if (deletedIds.has(resolvedId) || deletedDocIds.has(resolvedId)) {
+                  if (snapshot.metadata.fromCache) return;
+                  deletedIds.delete(resolvedId);
+                  deletedDocIds.delete(resolvedId);
+                  healedIds.push(resolvedId);
+                }
+                remoteCircleStudents.push({ ...raw, id: resolvedId });
+                remoteIds.add(resolvedId);
               });
+            }
+            if (healedIds.length > 0) {
+              savePersistedDeletedStudentIds(deletedIds);
             }
             const existing = loadItem<Student[]>(STORAGE_KEYS.STUDENTS, INITIAL_STUDENTS);
             const otherCircleStudents = existing.filter(
@@ -2609,11 +2845,7 @@ class FirestoreConnectedRepository implements IRepository {
             );
             this.studentsSnapshotLoaded = true;
             saveItem(STORAGE_KEYS.STUDENTS, [...otherCircleStudents, ...remoteCircleStudents]);
-            this.syncTeacherCircleTransactionsListeners(
-              remoteCircleStudents.map((s) => s.id),
-              recordSnapshotReceived,
-              handleSnapshotError
-            );
+            void this.syncTeacherCircleTransactionsOnce(remoteCircleStudents.map((s) => s.id));
             this.reconcileStudentAttendance();
             this.recalculateCircleStudentCounts();
             debouncedNotifySubscribers();
@@ -2622,121 +2854,16 @@ class FirestoreConnectedRepository implements IRepository {
         );
         this.unsubscribers.push(unsubStudents);
 
-        // 2. Teacher's circle(s) evaluations only
-        const unsubEvals = onSnapshot(
-          evalsQuery,
-          { includeMetadataChanges: false },
-          (snapshot) => {
-            if (snapshot.metadata.hasPendingWrites) return;
-            recordSnapshotReceived(snapshot.metadata.fromCache);
-            const list: EvaluationRecord[] = [];
-            const purgedPointsByStudent = new Map<string, number>();
-            if (!snapshot.empty) {
-              snapshot.forEach((d) => {
-                const rec = d.data() as EvaluationRecord;
-                if (!rec || !rec.id || deletedDocIds.has(rec.id)) return;
-                if (isEvaluationBeforeStart(rec)) {
-                  const key = `evaluations:${rec.id}`;
-                  if (!this.purgedPreStartDocKeys.has(key)) {
-                    this.purgedPreStartDocKeys.add(key);
-                    deletedDocIds.add(rec.id);
-                    void deleteFromFirestore('evaluations', rec.id);
-                    const isoDate = extractRecordISODate(rec.date, [rec.id, rec.timestamp]);
-                    if (rec.studentId && isoDate) {
-                      const detTxId = `tx_eval_${rec.studentId}_${isoDate}`;
-                      const txKey = `transactions:${detTxId}`;
-                      if (!this.purgedPreStartDocKeys.has(txKey)) {
-                        this.purgedPreStartDocKeys.add(txKey);
-                        deletedDocIds.add(detTxId);
-                        void deleteFromFirestore('transactions', detTxId);
-                      }
-                      const pts =
-                        typeof rec.totalPoints === 'number'
-                          ? rec.totalPoints
-                          : rec.pointsAwarded || 0;
-                      if (pts > 0) {
-                        purgedPointsByStudent.set(
-                          rec.studentId,
-                          (purgedPointsByStudent.get(rec.studentId) || 0) + pts
-                        );
-                      }
-                    }
-                  }
-                  return;
-                }
-                list.push(rec);
-              });
-            }
-            saveItem(STORAGE_KEYS.EVALUATIONS, list);
-            this.evalsSnapshotLoaded = true;
-            this.reconcileStudentPointsFromTransactions();
-            this.reconcileStudentAttendance();
-            if (purgedPointsByStudent.size > 0) {
-              const students = loadItem<Student[]>(STORAGE_KEYS.STUDENTS, INITIAL_STUDENTS);
-              let studentsChanged = false;
-              students.forEach((s) => {
-                const deduct = purgedPointsByStudent.get(s.id);
-                if (!deduct) return;
-                const nextPts = Math.max(0, (s.currentPoints || 0) - deduct);
-                const stats = this.getStudentAttendanceStats(s.id);
-                s.currentPoints = nextPts;
-                s.attendanceRate = stats.attendanceRate;
-                s.streakDays = stats.streakDays;
-                s.consecutiveAbsences = stats.consecutiveAbsences;
-                studentsChanged = true;
-                void syncToFirestore('students', s);
-              });
-              if (studentsChanged) {
-                saveItem(STORAGE_KEYS.STUDENTS, students);
-              }
-            }
-            debouncedNotifySubscribers();
-          },
-          handleSnapshotError('evaluations')
-        );
-        this.unsubscribers.push(unsubEvals);
+        // 2. Circle evaluations & transactions via TTL-cached one-time fetch (10-min TTL)
+        void this.refreshLedgerData(false);
 
-        // 3. Teacher's circle(s) exam nominations (scoped live sync)
-        if (teacherCircleIds.length > 0) {
-          const nominationsQuery =
-            teacherCircleIds.length > 1
-              ? query(collection(db, 'exam_nominations'), where('circleId', 'in', teacherCircleIds))
-              : query(collection(db, 'exam_nominations'), where('circleId', '==', teacherCircleIds[0]));
-
-          const unsubNominations = onSnapshot(
-            nominationsQuery,
-            { includeMetadataChanges: false },
-            (snapshot) => {
-              if (snapshot.metadata.hasPendingWrites) return;
-              recordSnapshotReceived(snapshot.metadata.fromCache);
-              const docs: Array<{ id: string; data: ExamNomination }> = [];
-              if (!snapshot.empty) {
-                snapshot.forEach((d) => {
-                  docs.push({ id: d.id, data: d.data() as ExamNomination });
-                });
-              }
-              this.applyExamNominationDocs(docs);
-            },
-            handleSnapshotError('exam_nominations')
-          );
-          this.unsubscribers.push(unsubNominations);
-        }
-
-        // 4. Own support tickets only
-        const senderIds = buildSenderIds(user);
-        if (senderIds.length > 0) {
-          subscribeSupportTickets(
-            query(collection(db, 'support_tickets'), where('senderId', 'in', senderIds))
-          );
-        }
-
-        // 5. Support messages & read receipts via TTL-cached query
+        // 3. Support tickets, messages & read receipts via TTL-cached query (exam nominations load lazily when modal opens)
         void this.refreshSupportInbox(false);
         return;
       }
 
       if (user.role === 'supervisor') {
-        // 1. All Students
+        // 1. All Students (live roster)
         const unsubStudents = onSnapshot(
           collection(db, 'students'),
           { includeMetadataChanges: false },
@@ -2746,13 +2873,30 @@ class FirestoreConnectedRepository implements IRepository {
             if (!snapshot.empty) {
               const deletedIds = getPersistedDeletedStudentIds();
               const list: Student[] = [];
+              const healedIds: string[] = [];
               snapshot.forEach((d) => {
                 const raw = d.data() as Student;
                 const resolvedId = d.id || raw?.id;
-                if (raw && resolvedId && !deletedDocIds.has(resolvedId) && !deletedIds.has(resolvedId)) {
-                  list.push({ ...raw, id: resolvedId });
+                if (!raw || !resolvedId) return;
+                if (HARD_DELETED_SEED_STUDENT_SET.has(resolvedId) || inFlightStudentDeletions.has(resolvedId)) {
+                  return;
                 }
+                // Live server student documents always win over stale tombstones (auto-heals re-added UIDs)
+                if (deletedIds.has(resolvedId) || deletedDocIds.has(resolvedId)) {
+                  if (snapshot.metadata.fromCache) return;
+                  deletedIds.delete(resolvedId);
+                  deletedDocIds.delete(resolvedId);
+                  healedIds.push(resolvedId);
+                }
+                list.push({ ...raw, id: resolvedId });
               });
+              if (healedIds.length > 0) {
+                savePersistedDeletedStudentIds(deletedIds);
+                void syncDeletedStudentsTombstonesToFirestore(deletedIds, {
+                  removeIds: healedIds,
+                  onlyWriteIfChanged: true,
+                });
+              }
               this.studentsSnapshotLoaded = true;
               saveItem(STORAGE_KEYS.STUDENTS, list);
               this.reconcileStudentPointsFromTransactions();
@@ -2765,114 +2909,57 @@ class FirestoreConnectedRepository implements IRepository {
         );
         this.unsubscribers.push(unsubStudents);
 
-        // 2. All Evaluations
-        const unsubEvals = onSnapshot(
-          collection(db, 'evaluations'),
-          { includeMetadataChanges: false },
-          (snapshot) => {
-            if (snapshot.metadata.hasPendingWrites) return;
-            recordSnapshotReceived(snapshot.metadata.fromCache);
-            const list: EvaluationRecord[] = [];
-            if (!snapshot.empty) {
-              snapshot.forEach((d) => {
-                const raw = d.data() as EvaluationRecord;
-                const resolvedId = d.id || raw?.id;
-                if (!raw || !resolvedId || deletedDocIds.has(resolvedId)) return;
-                const rec: EvaluationRecord = { ...raw, id: resolvedId };
-                if (isEvaluationBeforeStart(rec)) return;
-                list.push(rec);
-              });
-            }
-            saveItem(STORAGE_KEYS.EVALUATIONS, list);
-            this.evalsSnapshotLoaded = true;
-            this.reconcileStudentPointsFromTransactions();
-            this.reconcileStudentAttendance();
-            debouncedNotifySubscribers();
-          },
-          handleSnapshotError('evaluations')
-        );
-        this.unsubscribers.push(unsubEvals);
-
-        // 3. All Transactions
-        const unsubTx = onSnapshot(
-          collection(db, 'transactions'),
-          { includeMetadataChanges: false },
-          (snapshot) => {
-            if (snapshot.metadata.hasPendingWrites) return;
-            recordSnapshotReceived(snapshot.metadata.fromCache);
-            const list: PointTransaction[] = [];
-            if (!snapshot.empty) {
-              snapshot.forEach((d) => {
-                const raw = d.data() as PointTransaction;
-                const resolvedId = d.id || raw?.id;
-                if (!raw || !resolvedId || deletedDocIds.has(resolvedId)) return;
-                const tx: PointTransaction = { ...raw, id: resolvedId };
-                if (isTransactionBeforeStart(tx)) return;
-                list.push(tx);
-              });
-            }
-            saveItem(STORAGE_KEYS.TRANSACTIONS, list);
-            this.txsSnapshotLoaded = true;
-            this.reconcileStudentPointsFromTransactions();
-            debouncedNotifySubscribers();
-          },
-          handleSnapshotError('transactions')
-        );
-        this.unsubscribers.push(unsubTx);
-
-        // 4. All Redemptions
+        // 2. All Redemptions (live store requests — refreshes only the affected student's ledger when a new order arrives)
         const unsubRedemptions = onSnapshot(
           collection(db, 'redemptions'),
           { includeMetadataChanges: false },
           (snapshot) => {
             if (snapshot.metadata.hasPendingWrites) return;
             recordSnapshotReceived(snapshot.metadata.fromCache);
+            const prevIds = new Set(
+              loadItem<RedemptionRequest[]>(STORAGE_KEYS.REDEMPTIONS, []).map((r) => r.id)
+            );
+            const newlyAddedStudentIds = new Set<string>();
             const list: RedemptionRequest[] = [];
             if (!snapshot.empty) {
               snapshot.forEach((d) => {
                 const req = d.data() as RedemptionRequest;
                 if (req && req.id && !deletedDocIds.has(req.id)) {
+                  if (
+                    this.redemptionsSnapshotLoaded &&
+                    !snapshot.metadata.fromCache &&
+                    !prevIds.has(req.id) &&
+                    req.studentId
+                  ) {
+                    newlyAddedStudentIds.add(req.studentId);
+                  }
                   list.push(req);
                 }
               });
             }
+            this.redemptionsSnapshotLoaded = true;
             saveItem(STORAGE_KEYS.REDEMPTIONS, list);
             debouncedNotifySubscribers();
+            newlyAddedStudentIds.forEach((sid) => {
+              void this.refreshStudentLedger(sid, true);
+            });
           },
           handleSnapshotError('redemptions')
         );
         this.unsubscribers.push(unsubRedemptions);
 
-        // 5. All Exam Nominations
-        const unsubNominations = onSnapshot(
-          collection(db, 'exam_nominations'),
-          { includeMetadataChanges: false },
-          (snapshot) => {
-            if (snapshot.metadata.hasPendingWrites) return;
-            recordSnapshotReceived(snapshot.metadata.fromCache);
-            const docs: Array<{ id: string; data: ExamNomination }> = [];
-            if (!snapshot.empty) {
-              snapshot.forEach((d) => {
-                docs.push({ id: d.id, data: d.data() as ExamNomination });
-              });
-            }
-            this.applyExamNominationDocs(docs);
-          },
-          handleSnapshotError('exam_nominations')
-        );
-        this.unsubscribers.push(unsubNominations);
+        // 3. Evaluations & transactions via TTL-cached one-time fetch (10-min TTL)
+        void this.refreshLedgerData(false);
 
-        // 6. Supervisor Support Tickets only
-        subscribeSupportTickets(
-          query(collection(db, 'support_tickets'), where('senderRole', '==', 'supervisor'))
-        );
+        // 4. Exam nominations via TTL-cached fetch (10-min TTL) so pending badge stays accurate
+        void this.refreshExamNominations(false);
 
-        // 7. Support messages & read receipts via TTL-cached query
+        // 5. Support tickets, messages & read receipts via TTL-cached query
         void this.refreshSupportInbox(false);
         return;
       }
 
-      // Admin (Tech Support): live Students + Evaluations + Transactions + Support Tickets/Messages
+      // Admin (Tech Support): live Students + bounded Support Tickets; ledger & admin tabs use TTL-cached/lazy fetches
       const unsubStudents = onSnapshot(
         collection(db, 'students'),
         { includeMetadataChanges: false },
@@ -2882,13 +2969,30 @@ class FirestoreConnectedRepository implements IRepository {
           if (!snapshot.empty) {
             const deletedIds = getPersistedDeletedStudentIds();
             const list: Student[] = [];
+            const healedIds: string[] = [];
             snapshot.forEach((d) => {
               const raw = d.data() as Student;
               const resolvedId = d.id || raw?.id;
-              if (raw && resolvedId && !deletedDocIds.has(resolvedId) && !deletedIds.has(resolvedId)) {
-                list.push({ ...raw, id: resolvedId });
+              if (!raw || !resolvedId) return;
+              if (HARD_DELETED_SEED_STUDENT_SET.has(resolvedId) || inFlightStudentDeletions.has(resolvedId)) {
+                return;
               }
+              // Live server student documents always win over stale tombstones (auto-heals re-added UIDs)
+              if (deletedIds.has(resolvedId) || deletedDocIds.has(resolvedId)) {
+                if (snapshot.metadata.fromCache) return;
+                deletedIds.delete(resolvedId);
+                deletedDocIds.delete(resolvedId);
+                healedIds.push(resolvedId);
+              }
+              list.push({ ...raw, id: resolvedId });
             });
+            if (healedIds.length > 0) {
+              savePersistedDeletedStudentIds(deletedIds);
+              void syncDeletedStudentsTombstonesToFirestore(deletedIds, {
+                removeIds: healedIds,
+                onlyWriteIfChanged: true,
+              });
+            }
             this.studentsSnapshotLoaded = true;
             saveItem(STORAGE_KEYS.STUDENTS, list);
             this.reconcileStudentPointsFromTransactions();
@@ -2901,97 +3005,54 @@ class FirestoreConnectedRepository implements IRepository {
       );
       this.unsubscribers.push(unsubStudents);
 
-      const unsubAdminEvals = onSnapshot(
-        collection(db, 'evaluations'),
-        { includeMetadataChanges: false },
-        (snapshot) => {
-          if (snapshot.metadata.hasPendingWrites) return;
-          recordSnapshotReceived(snapshot.metadata.fromCache);
-          const list: EvaluationRecord[] = [];
-          if (!snapshot.empty) {
-            snapshot.forEach((d) => {
-              const raw = d.data() as EvaluationRecord;
-              const resolvedId = d.id || raw?.id;
-              if (!raw || !resolvedId || deletedDocIds.has(resolvedId)) return;
-              const rec: EvaluationRecord = { ...raw, id: resolvedId };
-              if (isEvaluationBeforeStart(rec)) return;
-              list.push(rec);
-            });
-          }
-          saveItem(STORAGE_KEYS.EVALUATIONS, list);
-          this.evalsSnapshotLoaded = true;
-          this.reconcileStudentPointsFromTransactions();
-          this.reconcileStudentAttendance();
-          debouncedNotifySubscribers();
-        },
-        handleSnapshotError('evaluations')
+      // Bounded live support tickets listener (latest 60)
+      subscribeSupportTickets(
+        query(collection(db, 'support_tickets'), orderBy('createdAt', 'desc'), limit(60))
       );
-      this.unsubscribers.push(unsubAdminEvals);
 
-      const unsubAdminTxs = onSnapshot(
-        collection(db, 'transactions'),
-        { includeMetadataChanges: false },
-        (snapshot) => {
-          if (snapshot.metadata.hasPendingWrites) return;
-          recordSnapshotReceived(snapshot.metadata.fromCache);
-          const list: PointTransaction[] = [];
-          if (!snapshot.empty) {
-            snapshot.forEach((d) => {
-              const raw = d.data() as PointTransaction;
-              const resolvedId = d.id || raw?.id;
-              if (!raw || !resolvedId || deletedDocIds.has(resolvedId)) return;
-              const tx: PointTransaction = { ...raw, id: resolvedId };
-              if (isTransactionBeforeStart(tx)) return;
-              list.push(tx);
-            });
-          }
-          saveItem(STORAGE_KEYS.TRANSACTIONS, list);
-          this.txsSnapshotLoaded = true;
-          this.reconcileStudentPointsFromTransactions();
-          debouncedNotifySubscribers();
-        },
-        handleSnapshotError('transactions')
-      );
-      this.unsubscribers.push(unsubAdminTxs);
-
-      subscribeSupportTickets(collection(db, 'support_tickets'));
-      subscribeSupportMessages(collection(db, 'support_messages'));
-      subscribeSupportMessageReads(collection(db, 'support_message_reads'));
+      // Evaluations & transactions via TTL-cached one-time fetch (15-min TTL)
+      // Support messages, audit logs, and error logs load lazily when their tabs open
+      void this.refreshLedgerData(false);
     } catch (e) {
       console.warn('Firestore real-time listeners initialization skipped:', e);
     }
   }
 
-  private syncTeacherCircleTransactionsListeners(
-    studentIds: string[],
-    recordSnapshotReceived: (fromCache: boolean) => void,
-    handleSnapshotError: (col: string) => (error: any) => void
-  ): void {
+  private async syncTeacherCircleTransactionsOnce(studentIds: string[]): Promise<void> {
     const uniqueSorted = Array.from(new Set(studentIds.filter(Boolean))).sort();
     const nextKey = uniqueSorted.join(',');
     if (nextKey === this.teacherTxStudentKey) return;
 
-    this.teardownTeacherTxListeners();
     this.teacherTxStudentKey = nextKey;
-
     if (uniqueSorted.length === 0) {
       this.txsSnapshotLoaded = true;
       return;
     }
 
-    const chunkSize = 30; // Firestore 'in' query supports up to 30 values
-    const chunks: string[][] = [];
-    for (let i = 0; i < uniqueSorted.length; i += chunkSize) {
-      chunks.push(uniqueSorted.slice(i, i + chunkSize));
-    }
+    const sessionKeyAtStart = this.activeSessionKey;
 
-    const bucketMap = new Map<number, PointTransaction[]>();
-    const flushMergedTransactions = () => {
+    try {
+      const chunks: string[][] = [];
+      for (let i = 0; i < uniqueSorted.length; i += 30) {
+        chunks.push(uniqueSorted.slice(i, i + 30));
+      }
+      const txSnaps = await Promise.all(
+        chunks.map((chunk) =>
+          getDocs(query(collection(db, 'transactions'), where('studentId', 'in', chunk)))
+        )
+      );
+      if (this.activeSessionKey !== sessionKeyAtStart) return;
+
       const mergedById = new Map<string, PointTransaction>();
-      bucketMap.forEach((bucket) => {
-        bucket.forEach((tx) => {
-          if (tx && tx.id && !deletedDocIds.has(tx.id) && !isTransactionBeforeStart(tx)) {
-            mergedById.set(tx.id, tx);
+      txSnaps.forEach((snap) => {
+        snap.forEach((d) => {
+          const raw = d.data() as PointTransaction;
+          const resolvedId = d.id || raw?.id;
+          if (raw && resolvedId && !deletedDocIds.has(resolvedId)) {
+            const tx: PointTransaction = { ...raw, id: resolvedId };
+            if (!isTransactionBeforeStart(tx)) {
+              mergedById.set(resolvedId, tx);
+            }
           }
         });
       });
@@ -2999,35 +3060,9 @@ class FirestoreConnectedRepository implements IRepository {
       this.txsSnapshotLoaded = true;
       this.reconcileStudentPointsFromTransactions();
       debouncedNotifySubscribers();
-    };
-
-    chunks.forEach((chunk, chunkIdx) => {
-      const unsub = onSnapshot(
-        query(collection(db, 'transactions'), where('studentId', 'in', chunk)),
-        { includeMetadataChanges: false },
-        (snapshot) => {
-          if (snapshot.metadata.hasPendingWrites) return;
-          recordSnapshotReceived(snapshot.metadata.fromCache);
-          const bucket: PointTransaction[] = [];
-          if (!snapshot.empty) {
-            snapshot.forEach((d) => {
-              const raw = d.data() as PointTransaction;
-              const resolvedId = d.id || raw?.id;
-              if (raw && resolvedId && !deletedDocIds.has(resolvedId)) {
-                const tx: PointTransaction = { ...raw, id: resolvedId };
-                if (!isTransactionBeforeStart(tx)) {
-                  bucket.push(tx);
-                }
-              }
-            });
-          }
-          bucketMap.set(chunkIdx, bucket);
-          flushMergedTransactions();
-        },
-        handleSnapshotError('transactions')
-      );
-      this.teacherTxUnsubscribers.push(unsub);
-    });
+    } catch (err: any) {
+      console.warn('Teacher circle transactions fetch notice:', err?.message || err);
+    }
   }
 
   private getLedgerPointsMap(): Map<string, number> {
@@ -3213,13 +3248,19 @@ class FirestoreConnectedRepository implements IRepository {
     const existingIndex = students.findIndex((s) => s.id === student.id);
     const isNew = existingIndex === -1;
 
-    // Clear deleted tombstone if a previously deleted student ID is intentionally added again
+    // Always clear deleted tombstone locally & in Firestore when a student ID is saved by staff
+    inFlightStudentDeletions.delete(student.id);
     deletedDocIds.delete(student.id);
     const deletedIds = getPersistedDeletedStudentIds();
     if (deletedIds.has(student.id)) {
       deletedIds.delete(student.id);
       savePersistedDeletedStudentIds(deletedIds);
-      void syncDeletedStudentsTombstonesToFirestore(deletedIds, { removeIds: [student.id] });
+    }
+    if (actor.role === 'admin' || actor.role === 'supervisor') {
+      void syncDeletedStudentsTombstonesToFirestore(deletedIds, {
+        removeIds: [student.id],
+        onlyWriteIfChanged: true,
+      });
     }
 
     if (isNew) {
@@ -3362,7 +3403,8 @@ class FirestoreConnectedRepository implements IRepository {
     const existingIndex = students.findIndex((s) => s.id === (isRelink ? previousId : student.id));
     const isNew = existingIndex === -1 && !isRelink;
 
-    // Clear deleted tombstone for target UID
+    // Always clear deleted tombstone for target UID locally and in Firestore
+    inFlightStudentDeletions.delete(student.id);
     deletedDocIds.delete(student.id);
     const deletedIds = getPersistedDeletedStudentIds();
     let deletedChanged = false;
@@ -3422,6 +3464,15 @@ class FirestoreConnectedRepository implements IRepository {
         throw new Error('NO_FIREBASE_AUTH_SESSION');
       }
 
+      // Always purge target student.id from Firestore rules/deleted_students BEFORE writing
+      // students/{id} so no stale remote tombstone can hide the restored student on any device.
+      if (actor.role === 'admin' || actor.role === 'supervisor') {
+        await syncDeletedStudentsTombstonesToFirestore(deletedIds, {
+          removeIds: [student.id],
+          onlyWriteIfChanged: !deletedChanged,
+        });
+      }
+
       const sanitizedStudent = sanitizeForFirestore(student);
       await setDoc(doc(db, 'students', student.id), sanitizedStudent);
       syncedHashes.set(`students_${student.id}`, JSON.stringify(sanitizedStudent));
@@ -3466,10 +3517,6 @@ class FirestoreConnectedRepository implements IRepository {
 
         await deleteDoc(doc(db, 'students', previousId)).catch(() => {});
         await deleteDoc(doc(db, 'users', previousId)).catch(() => {});
-      }
-
-      if (deletedChanged) {
-        await syncDeletedStudentsTombstonesToFirestore(deletedIds, { removeIds: [student.id] });
       }
 
       firestoreSynced = true;
@@ -3592,6 +3639,7 @@ class FirestoreConnectedRepository implements IRepository {
       };
     }
 
+    inFlightStudentDeletions.add(id);
     try {
       updateSyncState({
         status: 'syncing',
@@ -3684,6 +3732,8 @@ class FirestoreConnectedRepository implements IRepository {
           ? 'رفض الخادم حذف الطالب (صلاحيات غير كافية). تأكد من تسجيل الدخول بحساب الدعم الفني الرسمي.'
           : 'تعذر حذف الطالب من قاعدة البيانات السحابية. تحقق من الاتصال بالإنترنت وحاول مرة أخرى.',
       };
+    } finally {
+      inFlightStudentDeletions.delete(id);
     }
   }
 
@@ -5692,6 +5742,9 @@ class FirestoreConnectedRepository implements IRepository {
 
     saveItem(STORAGE_KEYS.EXAM_NOMINATIONS, list);
     this.examNominationsSyncedSessionKey = this.activeSessionKey;
+    const nextMeta = this.getStaticCacheMeta();
+    nextMeta.exam_nominations = Date.now();
+    saveItem(STORAGE_KEYS.STATIC_CACHE_META, nextMeta);
     debouncedNotifySubscribers();
   }
 
@@ -5701,7 +5754,13 @@ class FirestoreConnectedRepository implements IRepository {
     if (user.role !== 'teacher' && user.role !== 'supervisor' && user.role !== 'admin') return;
 
     const sessionKeyAtStart = this.activeSessionKey;
-    if (!force && sessionKeyAtStart && this.examNominationsSyncedSessionKey === sessionKeyAtStart) {
+    const meta = this.getStaticCacheMeta();
+    const hasCached =
+      typeof localStorage !== 'undefined' &&
+      Boolean(localStorage.getItem(STORAGE_KEYS.EXAM_NOMINATIONS));
+    const isFresh = hasCached && Date.now() - (meta.exam_nominations || 0) < EXAM_NOMINATIONS_CACHE_TTL_MS;
+
+    if (!force && (isFresh || (sessionKeyAtStart && this.examNominationsSyncedSessionKey === sessionKeyAtStart))) {
       return;
     }
     if (this.examNominationsInFlight && !force) {
