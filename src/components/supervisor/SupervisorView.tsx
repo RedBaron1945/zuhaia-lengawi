@@ -121,12 +121,27 @@ export const SupervisorView: React.FC<SupervisorViewProps> = ({ currentUser }) =
     () => officialStudents.filter((s) => s.active).length,
     [officialStudents]
   );
-  const pendingRequests = useMemo(
-    () => repository.getRedemptionRequests({ status: 'pending' }),
+  const activeRedemptionRequests = useMemo(
+    () =>
+      repository
+        .getRedemptionRequests()
+        .filter(
+          (r) =>
+            r.status === 'pending' ||
+            r.status === 'approved' ||
+            r.status === 'ready'
+        ),
     [dataVersion]
   );
-  const pendingExamNominations = useMemo(
-    () => repository.getExamNominations({ status: 'pending' }),
+  const activeExamNominations = useMemo(
+    () =>
+      repository
+        .getExamNominations()
+        .filter(
+          (n) =>
+            n.status === 'pending' ||
+            (n.status === 'completed' && n.examResult === 'passed')
+        ),
     [dataVersion]
   );
 
@@ -145,8 +160,12 @@ export const SupervisorView: React.FC<SupervisorViewProps> = ({ currentUser }) =
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
-  const handleExportCsv = () => {
+  const handleExportCsv = async () => {
     setAccountMenuOpen(false);
+    if (!repository.isFullLedgerLoaded()) {
+      showToast('جارٍ التحميل...', 'info');
+      await repository.loadFullLedgerHistory();
+    }
     exportSupervisorReportCsv({
       students: officialStudents,
       circles,
@@ -214,9 +233,9 @@ export const SupervisorView: React.FC<SupervisorViewProps> = ({ currentUser }) =
   }> = [
     { id: 'attention', label: 'الترتيب' },
     { id: 'teachers', label: 'المعلمون' },
-    { id: 'exam_requests', label: 'الاختبارات', badge: pendingExamNominations.length },
+    { id: 'exam_requests', label: 'الاختبارات', badge: activeExamNominations.length },
     { id: 'stats', label: 'الإحصائيات' },
-    { id: 'redemptions', label: 'المطالبات', badge: pendingRequests.length },
+    { id: 'redemptions', label: 'المطالبات', badge: activeRedemptionRequests.length },
   ];
 
   const userInitial = getInitialLetter(currentUser.name);
@@ -726,8 +745,8 @@ export const SupervisorView: React.FC<SupervisorViewProps> = ({ currentUser }) =
         activeTab={activeTab}
         onTabChange={(t) => setActiveTab(t as SupervisorTab)}
         badges={{
-          redemptions: pendingRequests.length,
-          exam_requests: pendingExamNominations.length,
+          redemptions: activeRedemptionRequests.length,
+          exam_requests: activeExamNominations.length,
         }}
       />
     </div>

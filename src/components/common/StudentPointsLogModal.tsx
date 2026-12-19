@@ -82,6 +82,7 @@ export const StudentPointsLogModal: React.FC<StudentPointsLogModalProps> = ({
   const [sortOrder, setSortOrder] = useState<SortOrder>('newest');
   const [expandedDays, setExpandedDays] = useState<Record<string, boolean>>({});
   const [syncTick, setSyncTick] = useState(0);
+  const [isLoadingLedger, setIsLoadingLedger] = useState(false);
   const [confirmAction, setConfirmAction] = useState<'additional' | 'reset_all' | null>(null);
   const [isProcessingAction, setIsProcessingAction] = useState(false);
 
@@ -90,7 +91,20 @@ export const StudentPointsLogModal: React.FC<StudentPointsLogModalProps> = ({
     setSortOrder('newest');
     setExpandedDays({});
     setConfirmAction(null);
-    void repository.refreshStudentLedger(student.id, false);
+    let cancelled = false;
+    const needsFetch = !repository.isStudentFullLedgerLoaded(student.id);
+    if (needsFetch) {
+      setIsLoadingLedger(true);
+    }
+    void repository.refreshStudentLedger(student.id, false).finally(() => {
+      if (!cancelled) {
+        setIsLoadingLedger(false);
+        setSyncTick((t) => t + 1);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [student?.id]);
 
   useEffect(() => {
@@ -134,7 +148,7 @@ export const StudentPointsLogModal: React.FC<StudentPointsLogModalProps> = ({
   }, [liveStudent, syncTick]);
 
   const recordedDaysCount = dailyGroups.length;
-  const ledgerBalance = dailyGroups[0]?.cumulativePointsSoFar ?? 0;
+  const ledgerBalance = liveStudent?.currentPoints ?? 0;
 
   const dayEntries = useMemo(() => {
     if (!liveStudent) return [];
@@ -409,7 +423,13 @@ export const StudentPointsLogModal: React.FC<StudentPointsLogModalProps> = ({
 
         {/* Days Cards Grid Body */}
         <div className="flex-1 overflow-y-auto p-4 sm:p-6 bg-slate-50/50">
-          {filteredEntries.length === 0 ? (
+          {isLoadingLedger && (
+            <div className="mb-3 flex items-center justify-center gap-2 rounded-xl bg-teal-50/80 border border-teal-200/80 px-3 py-2 text-xs font-bold text-teal-800">
+              <Loader2 className="w-4 h-4 animate-spin text-teal-700 shrink-0" />
+              <span>جارٍ التحميل...</span>
+            </div>
+          )}
+          {filteredEntries.length === 0 && !isLoadingLedger ? (
             <div className="bg-white rounded-2xl border border-slate-200 p-8 text-center space-y-2">
               <div className="w-11 h-11 rounded-2xl bg-slate-100 text-slate-400 flex items-center justify-center mx-auto">
                 <CalendarDays className="w-5 h-5" />
@@ -421,7 +441,7 @@ export const StudentPointsLogModal: React.FC<StudentPointsLogModalProps> = ({
                 ستظهر بطاقات الأيام هنا تلقائياً فور رصد تقييم الحلقة أو أي عملية نقاط.
               </p>
             </div>
-          ) : (
+          ) : filteredEntries.length === 0 ? null : (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3 items-start">
               {filteredEntries.map((entry) => {
                 const {

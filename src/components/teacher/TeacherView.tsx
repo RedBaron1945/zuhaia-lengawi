@@ -31,6 +31,7 @@ import {
   X,
   RotateCcw,
   RefreshCw,
+  Loader2,
 } from 'lucide-react';
 import { ExamNominationModal } from './ExamNominationModal';
 
@@ -439,6 +440,28 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
     }
     setSelectedDate(date);
   };
+
+  const [isLoadingOlderWeek, setIsLoadingOlderWeek] = useState(false);
+
+  useEffect(() => {
+    const startISO = weekDays[0]?.date;
+    const endISO = weekDays[weekDays.length - 1]?.date;
+    if (!startISO || !endISO) return;
+    if (repository.isFullLedgerLoaded() || startISO >= repository.getLedgerWindowCutoff()) {
+      setIsLoadingOlderWeek(false);
+      return;
+    }
+    let cancelled = false;
+    setIsLoadingOlderWeek(true);
+    void repository.loadEvaluationsForDateRange(startISO, endISO).finally(() => {
+      if (!cancelled) {
+        setIsLoadingOlderWeek(false);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [weekDays]);
 
   const currentStudentIds = new Set(allCircleStudents.map((s: Student) => s.id));
 
@@ -1406,6 +1429,12 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
       </div>
 
       {/* Content View 1: رصد اليوم */}
+      {isLoadingOlderWeek && (
+        <div className="mb-2 flex items-center justify-center gap-1.5 rounded-xl bg-teal-50/80 border border-teal-200/80 px-3 py-1.5 text-xs font-bold text-teal-800">
+          <Loader2 className="w-3.5 h-3.5 animate-spin text-teal-700 shrink-0" />
+          <span>جارٍ التحميل...</span>
+        </div>
+      )}
       {activeTab === 'daily' && (
         <div className="space-y-2.5 pb-6">
           {/* تنبيه في حال كان اليوم مغلقاً */}

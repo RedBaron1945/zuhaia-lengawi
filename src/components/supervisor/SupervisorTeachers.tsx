@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Student, Circle, Teacher } from '../../types';
 import { repository } from '../../services/storageService';
 import {
@@ -15,6 +15,7 @@ import {
   PhoneCall,
   CalendarDays,
   Users,
+  Loader2,
 } from 'lucide-react';
 import {
   formatGregorianArabicDate,
@@ -91,6 +92,7 @@ export const SupervisorTeachers: React.FC<SupervisorTeachersProps> = ({
   const [selectedDayByTeacher, setSelectedDayByTeacher] = useState<
     Record<string, string>
   >({});
+  const [isLoadingOlderWeek, setIsLoadingOlderWeek] = useState(false);
 
   const circles = useMemo(() => repository.getCircles(), [dataVersion]);
   const teachers = useMemo(() => repository.getTeachers(), [dataVersion]);
@@ -109,6 +111,26 @@ export const SupervisorTeachers: React.FC<SupervisorTeachersProps> = ({
   );
 
   const weekDays = useMemo(() => getCircleDaysOfWeek(weekStart), [weekStart]);
+
+  useEffect(() => {
+    const startISO = weekDays[0]?.date;
+    const endISO = weekDays[weekDays.length - 1]?.date;
+    if (!startISO || !endISO) return;
+    if (repository.isFullLedgerLoaded() || startISO >= repository.getLedgerWindowCutoff()) {
+      setIsLoadingOlderWeek(false);
+      return;
+    }
+    let cancelled = false;
+    setIsLoadingOlderWeek(true);
+    void repository.loadEvaluationsForDateRange(startISO, endISO).finally(() => {
+      if (!cancelled) {
+        setIsLoadingOlderWeek(false);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [weekDays]);
   const weekRangeLabel = useMemo(() => {
     if (!weekDays || weekDays.length === 0) return '';
     const first = parseISODate(weekDays[0].date);
@@ -463,7 +485,14 @@ export const SupervisorTeachers: React.FC<SupervisorTeachersProps> = ({
             <span className="truncate tabular-nums">{weekRangeLabel}</span>
           </div>
           <div className="flex items-center justify-center gap-2 mt-0.5 text-[11px] font-semibold text-slate-500">
-            <span>{isCurrentWeek ? 'الأسبوع الحالي' : 'أسبوع سابق'}</span>
+            {isLoadingOlderWeek ? (
+              <span className="inline-flex items-center gap-1 text-teal-700 font-bold">
+                <Loader2 className="w-3 h-3 animate-spin" />
+                <span>جارٍ التحميل...</span>
+              </span>
+            ) : (
+              <span>{isCurrentWeek ? 'الأسبوع الحالي' : 'أسبوع سابق'}</span>
+            )}
             {!isCurrentWeek && (
               <>
                 <span className="text-slate-300">·</span>

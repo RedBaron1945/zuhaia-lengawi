@@ -1,6 +1,6 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Student, getStudentIdFieldLabel } from '../../types';
-import { repository } from '../../services/storageService';
+import { repository, subscribeToDataChanges } from '../../services/storageService';
 import { useToast } from '../../context/ToastContext';
 import {
   X,
@@ -13,6 +13,7 @@ import {
   Users as UsersIcon,
   CalendarDays,
   ChevronLeft,
+  Loader2,
 } from 'lucide-react';
 import { StudentPointsLogModal } from './StudentPointsLogModal';
 import { calculateAge } from '../../utils/dateUtils';
@@ -29,15 +30,43 @@ interface StudentProfileModalProps {
 export const StudentProfileModal: React.FC<StudentProfileModalProps> = ({ student, onClose }) => {
   const [showNationalId, setShowNationalId] = useState(false);
   const [showPointsLog, setShowPointsLog] = useState(false);
+  const [isLoadingLedger, setIsLoadingLedger] = useState(false);
+  const [, setSyncTick] = useState(0);
   const { showToast } = useToast();
+
+  useEffect(() => {
+    if (!student) return;
+    let cancelled = false;
+    const needsFetch = !repository.isStudentFullLedgerLoaded(student.id);
+    if (needsFetch) {
+      setIsLoadingLedger(true);
+    }
+    void repository.refreshStudentLedger(student.id, false).finally(() => {
+      if (!cancelled) {
+        setIsLoadingLedger(false);
+        setSyncTick((t) => t + 1);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [student?.id]);
+
+  useEffect(() => {
+    if (!student) return;
+    return subscribeToDataChanges(() => {
+      setSyncTick((t) => t + 1);
+    });
+  }, [student]);
 
   if (!student) return null;
 
+  const liveStudent = repository.getStudentById(student.id) || student;
   const circles = repository.getCircles();
-  const circle = circles.find((c) => c.id === student.circleId);
+  const circle = circles.find((c) => c.id === liveStudent.circleId);
   const settings = getAttendanceSettings();
   const attStats = computeAttendanceStatsInRange(
-    student.id,
+    liveStudent.id,
     repository.getEvaluationsHistory(),
     repository.getAttendanceHistory(),
     undefined,
@@ -95,6 +124,12 @@ export const StudentProfileModal: React.FC<StudentProfileModalProps> = ({ studen
         </div>
 
         {/* Quick Statistics Banner (3 columns — Unified Attendance Formula) */}
+        {isLoadingLedger && (
+          <div className="flex items-center justify-center gap-1.5 rounded-xl bg-teal-50/80 border border-teal-200/80 px-3 py-1.5 text-[11px] font-bold text-teal-800">
+            <Loader2 className="w-3.5 h-3.5 animate-spin text-teal-700 shrink-0" />
+            <span>جارٍ التحميل...</span>
+          </div>
+        )}
         <div className="grid grid-cols-3 gap-2 text-center text-xs font-bold">
           <div className="bg-emerald-50/80 p-2.5 rounded-2xl border border-emerald-200/90">
             <span className="text-[10px] text-emerald-800 block font-bold">الحضور</span>

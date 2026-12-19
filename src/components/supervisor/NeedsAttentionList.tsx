@@ -23,6 +23,7 @@ import {
   SlidersHorizontal,
   Info,
   SearchX,
+  Loader2,
 } from 'lucide-react';
 import { StudentPointsLogModal } from '../common/StudentPointsLogModal';
 import { calculateAge, formatISODate } from '../../utils/dateUtils';
@@ -37,6 +38,7 @@ import {
   computeUnifiedStudentAttendance,
   getAttendanceSettings,
   getAttendanceStatusMetaByTier,
+  getAttendanceStatusTier,
   subscribeToAttendanceSettings,
   UnifiedStudentAttendance,
 } from '../../utils/attendanceThresholds';
@@ -274,12 +276,34 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({
   const [visibleCount, setVisibleCount] = useState<number>(PAGE_SIZE);
 
   const [selectedStudent, setSelectedStudent] = useState<Student | null>(null);
+  const [isLoadingStudentLedger, setIsLoadingStudentLedger] = useState(false);
   const [pointsLogStudent, setPointsLogStudent] = useState<Student | null>(null);
   const [showNationalId, setShowNationalId] = useState(false);
   const [editingNote, setEditingNote] = useState('');
   const [showClearConfirm, setShowClearConfirm] = useState(false);
   const filterPopoverRef = useRef<HTMLDivElement>(null);
   const { showToast } = useToast();
+
+  // Load full history on demand when opening a student card modal
+  useEffect(() => {
+    if (!selectedStudent) {
+      setIsLoadingStudentLedger(false);
+      return;
+    }
+    let cancelled = false;
+    const needsFetch = !repository.isStudentFullLedgerLoaded(selectedStudent.id);
+    if (needsFetch) {
+      setIsLoadingStudentLedger(true);
+    }
+    void repository.refreshStudentLedger(selectedStudent.id, false).finally(() => {
+      if (!cancelled) {
+        setIsLoadingStudentLedger(false);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedStudent?.id]);
 
   // Keep default thresholds synced when supervisor saves new defaults in Settings (unless user actively enabled custom filter)
   useEffect(() => {
@@ -448,16 +472,59 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({
             periodBounds.maxDate
           );
 
+    const fullLoaded = repository.isFullLedgerLoaded();
     const map = new Map<string, UnifiedStudentAttendance>();
     activeStudents.forEach((s) => {
-      map.set(
-        s.id,
-        computeUnifiedStudentAttendance(s.id, periodIndex, {
-          settings,
-          todayStr,
-          fullHistoryIndex,
-        })
-      );
+      const computed = computeUnifiedStudentAttendance(s.id, periodIndex, {
+        settings,
+        todayStr,
+        fullHistoryIndex,
+      });
+
+      // When viewing overall ('all') before full history is loaded, rely on authoritative
+      // students/{id} doc fields (attendanceRate, consecutiveAbsences, lastActivityDate)
+      // so students with older records are not misclassified from the 35-day partial window.
+      if (
+        advanced.period === 'all' &&
+        !fullLoaded &&
+        !repository.isStudentFullLedgerLoaded(s.id)
+      ) {
+        const docConsecutive = typeof s.consecutiveAbsences === 'number' ? s.consecutiveAbsences : 0;
+        const effectiveTrailingAbs = Math.max(computed.trailingConsecutiveAbsences, docConsecutive);
+        const hasDocHistory =
+          Boolean(s.lastActivityDate) &&
+          typeof s.attendanceRate === 'number' &&
+          Number.isFinite(s.attendanceRate);
+
+        if (hasDocHistory && (!computed.hasRecords || computed.countedSessions < settings.minSessionsForClassification)) {
+          const docRate = Math.max(0, Math.min(100, Math.round(s.attendanceRate)));
+          const docTier = getAttendanceStatusTier(
+            docRate,
+            settings.minSessionsForClassification,
+            settings.minSessionsForClassification
+          );
+          const docMeta = getAttendanceStatusMetaByTier(docTier, settings.minSessionsForClassification);
+          map.set(s.id, {
+            ...computed,
+            attendanceRate: docRate,
+            hasRecords: true,
+            tier: docTier,
+            statusMeta: docMeta,
+            trailingConsecutiveAbsences: effectiveTrailingAbs,
+          });
+          return;
+        }
+
+        if (effectiveTrailingAbs !== computed.trailingConsecutiveAbsences) {
+          map.set(s.id, {
+            ...computed,
+            trailingConsecutiveAbsences: effectiveTrailingAbs,
+          });
+          return;
+        }
+      }
+
+      map.set(s.id, computed);
     });
     return map;
   }, [activeStudents, evaluations, attendanceRecords, advanced.period, periodBounds, settings]);
@@ -2261,8 +2328,10 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({
 
             {/* Attendance & Points Summary Card (Unified Engine) */}
             {(() => {
-              const mStats = getStudentMetrics(selectedStudent.id);
-              const circle = circles.find((c) => c.id === selectedStudent.circleId);
+              const liveModalStudent =
+                students.find((st) => st.id === selectedStudent.id) || selectedStudent;
+              const mStats = getStudentMetrics(liveModalStudent.id);
+              const circle = circles.find((c) => c.id === liveModalStudent.circleId);
               const teacherName = getCircleTeacherName(circle);
               const meta = getAttendanceStatusMetaByTier(
                 mStats.tier,
@@ -2271,6 +2340,12 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({
 
               return (
                 <div className="space-y-2">
+                  {isLoadingStudentLedger && (
+                    <div className="flex items-center justify-center gap-1.5 rounded-xl bg-teal-50/80 border border-teal-200/80 px-3 py-1.5 text-[11px] font-bold text-teal-800">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-teal-700 shrink-0" />
+                      <span>جارٍ التحميل...</span>
+                    </div>
+                  )}
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center text-xs font-bold">
                     {/* الحضور X من Y */}
                     <div className="bg-emerald-50/80 p-2.5 rounded-2xl border border-emerald-200/90">
@@ -2291,7 +2366,7 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({
                         رصيد النقاط
                       </span>
                       <span className="text-sm font-black text-amber-950 block mt-0.5 tabular-nums">
-                        {selectedStudent.currentPoints} نقطة
+                        {liveModalStudent.currentPoints} نقطة
                       </span>
                       <span className="text-[9px] text-amber-700 font-medium block">
                         إجمالي الرصيد

@@ -546,16 +546,3 @@ export function groupTransactionsByDay(
 
   return groups;
 }
-
-/**
- * Single source of truth for a student's points balance:
- * Returns the exact cumulative total computed by groupTransactionsByDay
- * from the student's transactions and evaluations (with no synthetic opening balance).
- */
-export function computeLedgerPointsTotal(
-  transactions: PointTransaction[],
-  evaluations?: EvaluationRecord[]
-): number {
-  const groups = groupTransactionsByDay(transactions, evaluations);
-  return groups[0]?.cumulativePointsSoFar ?? 0;
-}

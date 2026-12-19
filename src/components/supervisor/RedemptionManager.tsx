@@ -10,8 +10,8 @@ import {
   Calendar,
   Gift,
   ChevronDown,
-  MoreVertical,
   Trash2,
+  Ban,
 } from 'lucide-react';
 import { RewardVisual } from '../common/RewardVisual';
 import { formatHijriDateTime } from '../../utils/dateUtils';
@@ -35,9 +35,7 @@ export const RedemptionManager: React.FC<RedemptionManagerProps> = ({
 }) => {
   const [filter, setFilter] = useState<RedemptionFilter>('pending');
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
-  const [openCardMenuId, setOpenCardMenuId] = useState<string | null>(null);
   const moreMenuRef = useRef<HTMLDivElement>(null);
-  const cardMenuRef = useRef<HTMLDivElement>(null);
 
   const [selectedReq, setSelectedReq] = useState<RedemptionRequest | null>(null);
   const [deleteConfirmReq, setDeleteConfirmReq] =
@@ -67,20 +65,6 @@ export const RedemptionManager: React.FC<RedemptionManagerProps> = ({
     document.addEventListener('mousedown', handleOutside);
     return () => document.removeEventListener('mousedown', handleOutside);
   }, [moreMenuOpen]);
-
-  useEffect(() => {
-    if (!openCardMenuId) return;
-    const handleOutside = (e: MouseEvent) => {
-      if (
-        cardMenuRef.current &&
-        !cardMenuRef.current.contains(e.target as Node)
-      ) {
-        setOpenCardMenuId(null);
-      }
-    };
-    document.addEventListener('mousedown', handleOutside);
-    return () => document.removeEventListener('mousedown', handleOutside);
-  }, [openCardMenuId]);
 
   const allRequests = repository.getRedemptionRequests();
 
@@ -153,8 +137,24 @@ export const RedemptionManager: React.FC<RedemptionManagerProps> = ({
 
   const handleOpenReject = (req: RedemptionRequest) => {
     setSelectedReq(req);
-    setRefundPoints(true);
+    setRejectReason(
+      req.status === 'pending'
+        ? 'نفاد الكوبونات لدى المتجر حالياً'
+        : 'تم إلغاء الطلب من قبل المشرف العام'
+    );
+    // Default to refunding points for undelivered requests; let supervisor opt in for already-delivered ones
+    setRefundPoints(req.status !== 'delivered' && !req.refunded);
     setRejectModalOpen(true);
+  };
+
+  const handleOpenDelete = (req: RedemptionRequest) => {
+    const isUndeliveredUnrefunded =
+      (req.status === 'pending' ||
+        req.status === 'approved' ||
+        req.status === 'ready') &&
+      !req.refunded;
+    setDeleteRefundPoints(isUndeliveredUnrefunded);
+    setDeleteConfirmReq(req);
   };
 
   const handleConfirmReject = () => {
@@ -170,7 +170,7 @@ export const RedemptionManager: React.FC<RedemptionManagerProps> = ({
 
     if (res.success) {
       showToast(
-        `تم رفض الطلب${
+        `تم إلغاء الطلب${
           refundPoints
             ? ` وإعادة ${selectedReq.rewardCost} نقطة للسجل`
             : ' بدون إعادة نقاط'
@@ -349,7 +349,6 @@ export const RedemptionManager: React.FC<RedemptionManagerProps> = ({
       ) : (
         <div className="space-y-2.5">
           {requests.map((req) => {
-            const isCardMenuOpen = openCardMenuId === req.id;
             const reward = repository.getRewardById(req.rewardId);
             return (
               <div
@@ -393,48 +392,20 @@ export const RedemptionManager: React.FC<RedemptionManagerProps> = ({
                     </div>
                   </div>
 
-                  {/* Card ⋮ Menu for Delete */}
-                  <div
-                    className="relative shrink-0"
-                    ref={isCardMenuOpen ? cardMenuRef : undefined}
+                  {/* Direct X Button to Delete from Log */}
+                  <button
+                    type="button"
+                    onClick={() => handleOpenDelete(req)}
+                    title="حذف الطلب من السجل"
+                    aria-label="حذف الطلب من السجل"
+                    className="w-8 h-8 rounded-xl text-slate-400 hover:text-rose-600 hover:bg-rose-50 flex items-center justify-center transition-colors shrink-0 cursor-pointer"
                   >
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setOpenCardMenuId((prev) =>
-                          prev === req.id ? null : req.id
-                        )
-                      }
-                      aria-label="خيارات المطالبة"
-                      className="w-9 h-9 rounded-xl text-slate-400 hover:text-slate-700 hover:bg-slate-100 flex items-center justify-center transition-colors cursor-pointer"
-                    >
-                      <MoreVertical className="w-4 h-4" />
-                    </button>
-
-                    {isCardMenuOpen && (
-                      <div
-                        role="menu"
-                        className="absolute left-0 mt-1 w-40 bg-white rounded-2xl border border-slate-200 shadow-lg py-1.5 px-1.5 text-right z-30 animate-fade-in"
-                      >
-                        <button
-                          type="button"
-                          role="menuitem"
-                          onClick={() => {
-                            setOpenCardMenuId(null);
-                            setDeleteConfirmReq(req);
-                          }}
-                          className="w-full min-h-[38px] px-2.5 py-1.5 rounded-xl text-xs font-bold text-rose-600 hover:bg-rose-50 flex items-center gap-2 cursor-pointer"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                          <span>حذف من السجل</span>
-                        </button>
-                      </div>
-                    )}
-                  </div>
+                    <X className="w-4 h-4" />
+                  </button>
                 </div>
 
-                {/* Action Buttons based on status */}
-                <div className="flex items-center gap-2 pt-2 border-t border-slate-100">
+                {/* Action Buttons based on status (cancellation available across all delivery stages) */}
+                <div className="flex items-center gap-2 pt-2 border-t border-slate-100 flex-wrap">
                   {req.status === 'pending' && (
                     <>
                       <button
@@ -448,20 +419,20 @@ export const RedemptionManager: React.FC<RedemptionManagerProps> = ({
                       <button
                         type="button"
                         onClick={() => handleOpenReject(req)}
-                        className="min-h-[44px] px-4 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-bold text-xs flex items-center justify-center gap-1.5 active:scale-[0.98] transition-all cursor-pointer"
+                        className="min-h-[44px] px-4 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-bold text-xs flex items-center justify-center gap-1.5 active:scale-[0.98] transition-all cursor-pointer whitespace-nowrap"
                       >
-                        <X className="w-4 h-4" />
-                        <span>رفض</span>
+                        <Ban className="w-3.5 h-3.5" />
+                        <span>إلغاء الطلب</span>
                       </button>
                     </>
                   )}
 
                   {req.status === 'approved' && (
-                    <div className="flex items-center gap-2 w-full">
+                    <div className="flex items-center gap-2 w-full flex-wrap">
                       <button
                         type="button"
                         onClick={() => handleMarkReady(req)}
-                        className="flex-1 min-h-[44px] rounded-xl bg-teal-700 hover:bg-teal-800 text-white font-bold text-xs flex items-center justify-center gap-1.5 shadow-2xs active:scale-[0.98] transition-all cursor-pointer"
+                        className="flex-1 min-w-[130px] min-h-[44px] rounded-xl bg-teal-700 hover:bg-teal-800 text-white font-bold text-xs flex items-center justify-center gap-1.5 shadow-2xs active:scale-[0.98] transition-all cursor-pointer"
                       >
                         <PackageCheck className="w-4 h-4" />
                         <span>جاهز للاستلام</span>
@@ -469,34 +440,62 @@ export const RedemptionManager: React.FC<RedemptionManagerProps> = ({
                       <button
                         type="button"
                         onClick={() => handleDeliver(req)}
-                        className="min-h-[44px] px-4 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 font-bold text-xs flex items-center justify-center gap-1.5 active:scale-[0.98] transition-all cursor-pointer whitespace-nowrap"
+                        className="min-h-[44px] px-3.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 font-bold text-xs flex items-center justify-center gap-1.5 active:scale-[0.98] transition-all cursor-pointer whitespace-nowrap"
                       >
                         <Check className="w-4 h-4" />
                         <span>تم التسليم</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleOpenReject(req)}
+                        className="min-h-[44px] px-3.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-bold text-xs flex items-center justify-center gap-1.5 active:scale-[0.98] transition-all cursor-pointer whitespace-nowrap"
+                      >
+                        <Ban className="w-3.5 h-3.5" />
+                        <span>إلغاء الطلب</span>
                       </button>
                     </div>
                   )}
 
                   {req.status === 'ready' && (
-                    <button
-                      type="button"
-                      onClick={() => handleDeliver(req)}
-                      className="w-full min-h-[44px] rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-xs flex items-center justify-center gap-1.5 shadow-2xs active:scale-[0.98] transition-all cursor-pointer"
-                    >
-                      <PackageCheck className="w-4 h-4" />
-                      <span>تأكيد التسليم للطالب</span>
-                    </button>
+                    <div className="flex items-center gap-2 w-full flex-wrap">
+                      <button
+                        type="button"
+                        onClick={() => handleDeliver(req)}
+                        className="flex-1 min-w-[160px] min-h-[44px] rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-xs flex items-center justify-center gap-1.5 shadow-2xs active:scale-[0.98] transition-all cursor-pointer"
+                      >
+                        <PackageCheck className="w-4 h-4" />
+                        <span>تأكيد التسليم للطالب</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleOpenReject(req)}
+                        className="min-h-[44px] px-4 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-bold text-xs flex items-center justify-center gap-1.5 active:scale-[0.98] transition-all cursor-pointer whitespace-nowrap"
+                      >
+                        <Ban className="w-3.5 h-3.5" />
+                        <span>إلغاء الطلب</span>
+                      </button>
+                    </div>
                   )}
 
                   {req.status === 'delivered' && (
-                    <div className="text-xs text-slate-500 font-medium">
-                      المشرف المسلّم: {req.handledBy || supervisorName}
+                    <div className="flex items-center justify-between gap-2 w-full flex-wrap">
+                      <div className="text-xs text-slate-500 font-medium">
+                        المشرف المسلّم: {req.handledBy || supervisorName}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleOpenReject(req)}
+                        className="min-h-[36px] px-3 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-bold text-xs flex items-center justify-center gap-1.5 active:scale-[0.98] transition-all cursor-pointer whitespace-nowrap"
+                      >
+                        <Ban className="w-3.5 h-3.5" />
+                        <span>إلغاء الطلب</span>
+                      </button>
                     </div>
                   )}
 
                   {req.status === 'rejected' && (
                     <div className="text-xs text-slate-500 font-medium">
-                      سبب الرفض: {req.rejectionReason || '—'}{' '}
+                      سبب الإلغاء / الرفض: {req.rejectionReason || '—'}{' '}
                       {req.refunded && (
                         <span className="text-emerald-700 font-bold">
                           (تمت إعادة النقاط)
@@ -517,17 +516,17 @@ export const RedemptionManager: React.FC<RedemptionManagerProps> = ({
           <div className="w-full max-w-sm bg-white rounded-3xl shadow-2xl border border-slate-200 overflow-hidden text-right p-5 animate-scale-up space-y-4">
             <h3 className="text-sm font-extrabold text-slate-900 flex items-center gap-1.5">
               <AlertCircle className="w-4 h-4 text-rose-600" />
-              <span>رفض طلب المكافأة</span>
+              <span>إلغاء طلب المكافأة</span>
             </h3>
 
             <p className="text-xs text-slate-600">
-              أنت على وشك رفض طلب {selectedReq.rewardTitle} للطالب{' '}
+              أنت على وشك إلغاء طلب {selectedReq.rewardTitle} للطالب{' '}
               {selectedReq.studentName}.
             </p>
 
             <div>
               <label className="block text-xs font-bold text-slate-700 mb-1">
-                سبب الرفض
+                سبب الإلغاء / الرفض
               </label>
               <input
                 type="text"
@@ -537,22 +536,26 @@ export const RedemptionManager: React.FC<RedemptionManagerProps> = ({
               />
             </div>
 
-            <label className="flex items-start gap-2 p-3 bg-teal-50 border border-teal-200 rounded-xl cursor-pointer">
-              <input
-                type="checkbox"
-                checked={refundPoints}
-                onChange={(e) => setRefundPoints(e.target.checked)}
-                className="w-4 h-4 accent-teal-700 rounded-sm mt-0.5 shrink-0"
-              />
-              <div>
-                <div className="text-xs font-bold text-teal-900">
-                  إعادة النقاط ({selectedReq.rewardCost} نقطة) للسجل
+            {!selectedReq.refunded && (
+              <label className="flex items-start gap-2 p-3 bg-teal-50 border border-teal-200 rounded-xl cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={refundPoints}
+                  onChange={(e) => setRefundPoints(e.target.checked)}
+                  className="w-4 h-4 accent-teal-700 rounded-sm mt-0.5 shrink-0"
+                />
+                <div>
+                  <div className="text-xs font-bold text-teal-900">
+                    إعادة النقاط ({selectedReq.rewardCost} نقطة) للسجل
+                  </div>
+                  <div className="text-[11px] text-teal-800/80 mt-0.5 leading-relaxed">
+                    {selectedReq.status === 'delivered'
+                      ? 'فعّل هذا الخيار فقط إذا لم يستلم الطالب المكافأة فعلياً وتريد إعادة النقاط لرصيده.'
+                      : 'تعكس عملية الخصم الأصلية فقط ليعود الطالب لرصيده الفعلي بدون أي زيادة إضافية.'}
+                  </div>
                 </div>
-                <div className="text-[11px] text-teal-800/80 mt-0.5 leading-relaxed">
-                  تعكس عملية الخصم الأصلية فقط ليعود الطالب لرصيده الفعلي بدون أي زيادة إضافية.
-                </div>
-              </div>
-            </label>
+              </label>
+            )}
 
             <div className="flex flex-col gap-2 pt-1">
               <button
@@ -560,14 +563,14 @@ export const RedemptionManager: React.FC<RedemptionManagerProps> = ({
                 onClick={handleConfirmReject}
                 className="w-full min-h-[44px] rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs cursor-pointer"
               >
-                تأكيد الرفض
+                تأكيد إلغاء الطلب
               </button>
               <button
                 type="button"
                 onClick={() => setRejectModalOpen(false)}
                 className="w-full min-h-[40px] rounded-xl border border-slate-200 text-slate-600 font-medium text-xs hover:bg-slate-50 cursor-pointer"
               >
-                إلغاء
+                تراجع
               </button>
             </div>
           </div>
@@ -588,24 +591,27 @@ export const RedemptionManager: React.FC<RedemptionManagerProps> = ({
               {deleteConfirmReq.studentName}) نهائياً؟
             </p>
 
-            {deleteConfirmReq.status === 'pending' && !deleteConfirmReq.refunded && (
-              <label className="flex items-start gap-2 p-3 bg-teal-50 border border-teal-200 rounded-xl cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={deleteRefundPoints}
-                  onChange={(e) => setDeleteRefundPoints(e.target.checked)}
-                  className="w-4 h-4 accent-teal-700 rounded-sm mt-0.5 shrink-0"
-                />
-                <div>
-                  <div className="text-xs font-bold text-teal-900">
-                    إعادة النقاط ({deleteConfirmReq.rewardCost} نقطة) للسجل
+            {(deleteConfirmReq.status === 'pending' ||
+              deleteConfirmReq.status === 'approved' ||
+              deleteConfirmReq.status === 'ready') &&
+              !deleteConfirmReq.refunded && (
+                <label className="flex items-start gap-2 p-3 bg-teal-50 border border-teal-200 rounded-xl cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={deleteRefundPoints}
+                    onChange={(e) => setDeleteRefundPoints(e.target.checked)}
+                    className="w-4 h-4 accent-teal-700 rounded-sm mt-0.5 shrink-0"
+                  />
+                  <div>
+                    <div className="text-xs font-bold text-teal-900">
+                      إعادة النقاط ({deleteConfirmReq.rewardCost} نقطة) للسجل
+                    </div>
+                    <div className="text-[11px] text-teal-800/80 mt-0.5 leading-relaxed">
+                      تعكس عملية الخصم الأصلية في السجل ليعود الطالب لرصيده الفعلي فقط (يمكنك إلغاء التحديد لحذف الطلب دون إضافة نقاط).
+                    </div>
                   </div>
-                  <div className="text-[11px] text-teal-800/80 mt-0.5 leading-relaxed">
-                    تعكس عملية الخصم الأصلية في السجل ليعود الطالب لرصيده الفعلي فقط (يمكنك إلغاء التحديد لحذف الطلب دون إضافة نقاط).
-                  </div>
-                </div>
-              </label>
-            )}
+                </label>
+              )}
 
             <div className="flex flex-col gap-2 pt-1">
               <button

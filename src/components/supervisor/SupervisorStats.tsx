@@ -13,6 +13,7 @@ import {
   ChevronDown,
   ChevronUp,
   ArrowUpDown,
+  Loader2,
 } from 'lucide-react';
 import {
   AttendanceSettings,
@@ -70,8 +71,23 @@ export const SupervisorStats: React.FC<SupervisorStatsProps> = ({
     'lowest'
   );
   const [showAllCircles, setShowAllCircles] = useState(false);
+  const [isLoadingOlderData, setIsLoadingOlderData] = useState(false);
   const exportMenuRef = useRef<HTMLDivElement>(null);
   const { showToast } = useToast();
+
+  useEffect(() => {
+    if (repository.isFullLedgerLoaded()) return;
+    let cancelled = false;
+    setIsLoadingOlderData(true);
+    void repository.loadFullLedgerHistory().finally(() => {
+      if (!cancelled) {
+        setIsLoadingOlderData(false);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     return subscribeToAttendanceSettings(() => {
@@ -378,8 +394,16 @@ export const SupervisorStats: React.FC<SupervisorStatsProps> = ({
     ? sortedCircles
     : sortedCircles.slice(0, INITIAL_CIRCLES_VISIBLE);
 
-  const handleExportCurrentPeriod = () => {
+  const handleExportCurrentPeriod = async () => {
     setExportMenuOpen(false);
+    if (period !== 'week' && !repository.isFullLedgerLoaded()) {
+      setIsLoadingOlderData(true);
+      try {
+        await repository.loadFullLedgerHistory();
+      } finally {
+        setIsLoadingOlderData(false);
+      }
+    }
     exportSupervisorReportCsv({
       students,
       circles,
@@ -434,24 +458,32 @@ export const SupervisorStats: React.FC<SupervisorStatsProps> = ({
     <div className="space-y-4">
       {/* 1. Top Control Bar: Period Selector (أسبوع / شهر / الكل) + ⋮ Export Button */}
       <div className="flex items-center justify-between gap-2">
-        <div className="inline-flex items-center bg-white p-1 rounded-xl border border-slate-200/90 shadow-2xs">
-          {periodTabs.map((tab) => {
-            const active = period === tab.id;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setPeriod(tab.id)}
-                className={`min-h-[36px] px-3.5 py-1.5 rounded-lg text-xs font-extrabold transition-colors cursor-pointer ${
-                  active
-                    ? 'bg-teal-700 text-white shadow-2xs'
-                    : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
-                }`}
-              >
-                {tab.label}
-              </button>
-            );
-          })}
+        <div className="flex items-center gap-2">
+          <div className="inline-flex items-center bg-white p-1 rounded-xl border border-slate-200/90 shadow-2xs">
+            {periodTabs.map((tab) => {
+              const active = period === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setPeriod(tab.id)}
+                  className={`min-h-[36px] px-3.5 py-1.5 rounded-lg text-xs font-extrabold transition-colors cursor-pointer ${
+                    active
+                      ? 'bg-teal-700 text-white shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              );
+            })}
+          </div>
+          {isLoadingOlderData && (
+            <span className="inline-flex items-center gap-1 text-[11px] font-bold text-teal-700">
+              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+              <span>جارٍ التحميل...</span>
+            </span>
+          )}
         </div>
 
         {/* ⋮ Export Overflow Menu */}

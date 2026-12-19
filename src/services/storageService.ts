@@ -41,6 +41,7 @@ import {
   normalizeCircleId,
 } from '../data/mockData';
 import {
+  formatISODate,
   getArabicDayName,
   isCircleDay,
   RECORDING_START_DATE,
@@ -48,7 +49,6 @@ import {
   isDateOpenForRecording,
   getRecordingDateLockReason,
 } from '../utils/dateUtils';
-import { computeLedgerPointsTotal } from '../utils/pointUtils';
 import { db, auth } from '../lib/firebase';
 import {
   collection,
@@ -99,12 +99,37 @@ const ERROR_LOGS_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
 const SUPPORT_INBOX_CACHE_TTL_MS = 15 * 60 * 1000; // 15 minutes
 const STUDENT_LEDGER_CACHE_TTL_MS = 2 * 60 * 1000; // 2 minutes
 const STUDENT_OWN_LEDGER_TTL_MS = 5 * 60 * 1000; // 5 minutes
-const STAFF_LEDGER_TTL_MS = 10 * 60 * 1000; // 10 minutes (Teacher / Supervisor)
-const ADMIN_LEDGER_TTL_MS = 15 * 60 * 1000; // 15 minutes (Admin)
+const STAFF_LEDGER_TTL_MS = 30 * 60 * 1000; // 30 minutes (Teacher / Supervisor)
+const ADMIN_LEDGER_TTL_MS = 30 * 60 * 1000; // 30 minutes (Admin)
+const LEDGER_WINDOW_DAYS = 35;
 const EXAM_NOMINATIONS_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const ADMIN_SUPPORT_MESSAGES_TTL_MS = 5 * 60 * 1000; // 5 minutes
 const AUDIT_LOGS_PAGE_SIZE = 40;
 const ERROR_LOGS_PAGE_SIZE = 40;
+
+const normalizeRecordDate = (dateStr?: string | null): string => {
+  if (!dateStr || typeof dateStr !== 'string') return '';
+  const trimmed = dateStr.trim();
+  return trimmed.includes('T') ? trimmed.split('T')[0] : trimmed.slice(0, 10);
+};
+
+const getLedgerWindowCutoffDate = (days: number = LEDGER_WINDOW_DAYS): string => {
+  const d = new Date();
+  d.setDate(d.getDate() - days);
+  const cutoff = formatISODate(d);
+  return cutoff < RECORDING_START_DATE ? RECORDING_START_DATE : cutoff;
+};
+
+const isMissingIndexError = (err: any): boolean => {
+  const code = String(err?.code || '').toLowerCase();
+  const msg = String(err?.message || '').toLowerCase();
+  return (
+    code === 'failed-precondition' ||
+    code.includes('failed-precondition') ||
+    msg.includes('requires an index') ||
+    msg.includes('failed-precondition')
+  );
+};
 
 // Auto-purge any legacy mock data from browser localStorage once
 try {
@@ -263,25 +288,10 @@ const EMPTY_ATTENDANCE_STATS: StudentAttendanceStats = {
   consecutiveAbsences: 0,
 };
 
-interface LedgerPointsCacheEntry {
-  txVer: number;
-  evalVer: number;
-  studentVer: number;
-  map: Map<string, number>;
-}
-let ledgerPointsCache: LedgerPointsCacheEntry | null = null;
-
 const bumpStorageKey = (key: string) => {
   storageVersion.set(key, (storageVersion.get(key) || 0) + 1);
   if (key === STORAGE_KEYS.EVALUATIONS || key === STORAGE_KEYS.ATTENDANCE) {
     attendanceStatsCache.clear();
-  }
-  if (
-    key === STORAGE_KEYS.TRANSACTIONS ||
-    key === STORAGE_KEYS.EVALUATIONS ||
-    key === STORAGE_KEYS.STUDENTS
-  ) {
-    ledgerPointsCache = null;
   }
 };
 
@@ -1160,6 +1170,11 @@ export interface IRepository {
   refreshSupportInbox(force?: boolean, ttlMs?: number): Promise<void>;
   refreshAdminSupportMessages(force?: boolean): Promise<void>;
   refreshStudentLedger(studentId: string, force?: boolean): Promise<void>;
+  getLedgerWindowCutoff(): string;
+  isFullLedgerLoaded(): boolean;
+  isStudentFullLedgerLoaded(studentId: string): boolean;
+  loadFullLedgerHistory(force?: boolean): Promise<void>;
+  loadEvaluationsForDateRange(startDate: string, endDate: string): Promise<void>;
   lookupUserByEmail(email: string): Promise<User | null>;
 
   // Reset
@@ -1179,12 +1194,16 @@ class FirestoreConnectedRepository implements IRepository {
   private redemptionsSnapshotLoaded = false;
   private evalsSnapshotLoaded = false;
   private txsSnapshotLoaded = false;
+  private fullLedgerLoaded = false;
+  private fullLedgerLoadedAt = 0;
   private scopedStudentId: string | null = null;
   private scopedCircleId: string | null = null;
   private scopedCircleIds: Set<string> = new Set();
   private staticInFlight = new Map<string, Promise<void>>();
   private staticWriteSeq = new Map<string, number>();
   private studentLedgerFetchedAt = new Map<string, number>();
+  private studentFullLedgerFetchedAt = new Map<string, number>();
+  private loadedEvalRanges = new Set<string>();
   private pendingLocalExamNominations = new Map<string, ExamNomination>();
   private examNominationsSyncedSessionKey: string | null = null;
   private examNominationsInFlight: Promise<void> | null = null;
@@ -1238,6 +1257,10 @@ class FirestoreConnectedRepository implements IRepository {
     this.redemptionsSnapshotLoaded = false;
     this.evalsSnapshotLoaded = false;
     this.txsSnapshotLoaded = false;
+    this.fullLedgerLoaded = false;
+    this.fullLedgerLoadedAt = 0;
+    this.studentFullLedgerFetchedAt.clear();
+    this.loadedEvalRanges.clear();
   }
 
   private clearScopedRuntimeCaches() {
@@ -1253,11 +1276,16 @@ class FirestoreConnectedRepository implements IRepository {
       removeItem(STORAGE_KEYS.AUDIT_LOGS);
       removeItem(STORAGE_KEYS.ERROR_LOGS);
       this.studentLedgerFetchedAt.clear();
+      this.studentFullLedgerFetchedAt.clear();
+      this.loadedEvalRanges.clear();
+      this.fullLedgerLoaded = false;
+      this.fullLedgerLoadedAt = 0;
       const meta = this.getStaticCacheMeta();
       const keysToClear = [
         'audit_logs',
         'error_logs',
         'ledger_synced_at',
+        'full_ledger_synced_at',
         'exam_nominations',
         'admin_support_messages',
         'support_inbox',
@@ -1504,6 +1532,193 @@ class FirestoreConnectedRepository implements IRepository {
     await Promise.all(tasks);
   }
 
+  public getLedgerWindowCutoff(): string {
+    return getLedgerWindowCutoffDate(LEDGER_WINDOW_DAYS);
+  }
+
+  public isFullLedgerLoaded(): boolean {
+    if (this.activeUser?.role === 'student') {
+      return this.evalsSnapshotLoaded && this.txsSnapshotLoaded;
+    }
+    return this.fullLedgerLoaded;
+  }
+
+  public isStudentFullLedgerLoaded(studentId: string): boolean {
+    if (!studentId) return false;
+    if (this.fullLedgerLoaded) return true;
+    if (this.ledgerScope === 'student' && this.scopedStudentId === studentId) {
+      return this.evalsSnapshotLoaded && this.txsSnapshotLoaded;
+    }
+    return this.studentFullLedgerFetchedAt.has(studentId);
+  }
+
+  private mergeWindowedEvaluations(
+    fetched: EvaluationRecord[],
+    cutoff: string,
+    inScope?: (e: EvaluationRecord) => boolean
+  ): void {
+    const existing = loadItem<EvaluationRecord[]>(STORAGE_KEYS.EVALUATIONS, []);
+    const byId = new Map<string, EvaluationRecord>();
+
+    existing.forEach((ev) => {
+      if (!ev || !ev.id || deletedDocIds.has(ev.id) || isEvaluationBeforeStart(ev)) return;
+      const belongsToScope = inScope ? inScope(ev) : true;
+      const d = normalizeRecordDate(ev.date);
+      // Preserve out-of-scope docs and older on-demand docs (< cutoff); drop in-window docs so server deletions are reflected
+      if (!belongsToScope || (d && d < cutoff)) {
+        byId.set(ev.id, ev);
+      }
+    });
+
+    fetched.forEach((ev) => {
+      if (ev && ev.id && !deletedDocIds.has(ev.id) && !isEvaluationBeforeStart(ev)) {
+        byId.set(ev.id, ev);
+      }
+    });
+
+    saveItem(STORAGE_KEYS.EVALUATIONS, Array.from(byId.values()));
+  }
+
+  private mergeWindowedTransactions(
+    fetched: PointTransaction[],
+    cutoff: string,
+    inScope?: (tx: PointTransaction) => boolean
+  ): void {
+    const existing = loadItem<PointTransaction[]>(STORAGE_KEYS.TRANSACTIONS, []);
+    const byId = new Map<string, PointTransaction>();
+
+    existing.forEach((tx) => {
+      if (!tx || !tx.id || deletedDocIds.has(tx.id) || isTransactionBeforeStart(tx)) return;
+      const belongsToScope = inScope ? inScope(tx) : true;
+      const d = normalizeRecordDate(tx.date);
+      // Preserve out-of-scope docs and older on-demand docs (< cutoff); drop in-window docs so server deletions are reflected
+      if (!belongsToScope || (d && d < cutoff)) {
+        byId.set(tx.id, tx);
+      }
+    });
+
+    fetched.forEach((tx) => {
+      if (tx && tx.id && !deletedDocIds.has(tx.id) && !isTransactionBeforeStart(tx)) {
+        byId.set(tx.id, tx);
+      }
+    });
+
+    saveItem(STORAGE_KEYS.TRANSACTIONS, Array.from(byId.values()));
+  }
+
+  private mergeRangeEvaluations(
+    fetched: EvaluationRecord[],
+    startDate: string,
+    endDate: string,
+    inScope?: (e: EvaluationRecord) => boolean
+  ): void {
+    const existing = loadItem<EvaluationRecord[]>(STORAGE_KEYS.EVALUATIONS, []);
+    const byId = new Map<string, EvaluationRecord>();
+
+    existing.forEach((ev) => {
+      if (!ev || !ev.id || deletedDocIds.has(ev.id) || isEvaluationBeforeStart(ev)) return;
+      const belongsToScope = inScope ? inScope(ev) : true;
+      const d = normalizeRecordDate(ev.date);
+      if (!belongsToScope || !d || d < startDate || d > endDate) {
+        byId.set(ev.id, ev);
+      }
+    });
+
+    fetched.forEach((ev) => {
+      if (ev && ev.id && !deletedDocIds.has(ev.id) && !isEvaluationBeforeStart(ev)) {
+        byId.set(ev.id, ev);
+      }
+    });
+
+    saveItem(STORAGE_KEYS.EVALUATIONS, Array.from(byId.values()));
+  }
+
+  private async fetchTeacherEvaluationsWindowed(
+    teacherCircleIds: string[],
+    cutoff: string
+  ): Promise<{ docs: EvaluationRecord[]; windowed: boolean }> {
+    const baseConstraint =
+      teacherCircleIds.length > 1
+        ? where('circleId', 'in', teacherCircleIds)
+        : where('circleId', '==', teacherCircleIds[0]);
+
+    let snap;
+    let windowed = true;
+    try {
+      snap = await getDocs(
+        query(collection(db, 'evaluations'), baseConstraint, where('date', '>=', cutoff))
+      );
+    } catch (err: any) {
+      if (isMissingIndexError(err)) {
+        console.warn(
+          'Teacher evaluations composite index not ready yet; falling back to circle-scoped query:',
+          err?.message || err
+        );
+        windowed = false;
+        snap = await getDocs(query(collection(db, 'evaluations'), baseConstraint));
+      } else {
+        throw err;
+      }
+    }
+
+    const evalList: EvaluationRecord[] = [];
+    snap.forEach((d) => {
+      const raw = d.data() as EvaluationRecord;
+      const resolvedId = d.id || raw?.id;
+      if (raw && resolvedId && !deletedDocIds.has(resolvedId)) {
+        const rec: EvaluationRecord = { ...raw, id: resolvedId };
+        if (!isEvaluationBeforeStart(rec)) evalList.push(rec);
+      }
+    });
+    return { docs: evalList, windowed };
+  }
+
+  private async fetchTeacherTransactionsWindowed(
+    chunks: string[][],
+    cutoff: string
+  ): Promise<{ docs: PointTransaction[]; windowed: boolean }> {
+    let allWindowed = true;
+    const txSnaps = await Promise.all(
+      chunks.map(async (chunk) => {
+        try {
+          return await getDocs(
+            query(
+              collection(db, 'transactions'),
+              where('studentId', 'in', chunk),
+              where('date', '>=', cutoff)
+            )
+          );
+        } catch (err: any) {
+          if (isMissingIndexError(err)) {
+            console.warn(
+              'Teacher transactions composite index not ready yet; falling back to student-scoped query:',
+              err?.message || err
+            );
+            allWindowed = false;
+            return await getDocs(
+              query(collection(db, 'transactions'), where('studentId', 'in', chunk))
+            );
+          }
+          throw err;
+        }
+      })
+    );
+
+    const txById = new Map<string, PointTransaction>();
+    txSnaps.forEach((snap) => {
+      snap.forEach((d) => {
+        const raw = d.data() as PointTransaction;
+        const resolvedId = d.id || raw?.id;
+        if (raw && resolvedId && !deletedDocIds.has(resolvedId)) {
+          const tx: PointTransaction = { ...raw, id: resolvedId };
+          if (!isTransactionBeforeStart(tx)) txById.set(resolvedId, tx);
+        }
+      });
+    });
+
+    return { docs: Array.from(txById.values()), windowed: allWindowed };
+  }
+
   public async refreshLedgerData(force = false): Promise<void> {
     const user = this.activeUser;
     if (!user || !auth.currentUser || auth.currentUser.isAnonymous) return;
@@ -1519,6 +1734,7 @@ class FirestoreConnectedRepository implements IRepository {
     try {
       const meta = this.getStaticCacheMeta();
       const lastFetchedAt = meta.ledger_synced_at || 0;
+      const lastFullAt = meta.full_ledger_synced_at || 0;
       const hasCachedEvals =
         typeof localStorage !== 'undefined' && Boolean(localStorage.getItem(STORAGE_KEYS.EVALUATIONS));
       const hasCachedTxs =
@@ -1527,6 +1743,10 @@ class FirestoreConnectedRepository implements IRepository {
       if (!force && hasCachedEvals && hasCachedTxs && Date.now() - lastFetchedAt < ttlMs) {
         this.evalsSnapshotLoaded = true;
         this.txsSnapshotLoaded = true;
+        if (lastFullAt > 0 && Date.now() - lastFullAt < ttlMs) {
+          this.fullLedgerLoaded = true;
+          this.fullLedgerLoadedAt = lastFullAt;
+        }
         if (user.role === 'teacher') {
           const teacherCircleSet = new Set(this.getTeacherCircleIds(user));
           const cachedIds = loadItem<Student[]>(STORAGE_KEYS.STUDENTS, [])
@@ -1543,6 +1763,8 @@ class FirestoreConnectedRepository implements IRepository {
       if (existingPromise && !force) {
         return existingPromise;
       }
+
+      const cutoff = getLedgerWindowCutoffDate(LEDGER_WINDOW_DAYS);
 
       let fetchPromise: Promise<void> | undefined;
       fetchPromise = (async () => {
@@ -1582,10 +1804,6 @@ class FirestoreConnectedRepository implements IRepository {
           } else if (user.role === 'teacher') {
             const teacherCircleIds = this.getTeacherCircleIds(user).slice(0, 10);
             const teacherCircleSet = new Set(teacherCircleIds);
-            const evalsQuery =
-              teacherCircleIds.length > 1
-                ? query(collection(db, 'evaluations'), where('circleId', 'in', teacherCircleIds))
-                : query(collection(db, 'evaluations'), where('circleId', '==', teacherCircleIds[0]));
 
             const circleStudentIds = Array.from(
               new Set(
@@ -1595,53 +1813,51 @@ class FirestoreConnectedRepository implements IRepository {
                   .filter(Boolean)
               )
             ).sort();
+            const circleStudentSet = new Set(circleStudentIds);
 
             const chunks: string[][] = [];
             for (let i = 0; i < circleStudentIds.length; i += 30) {
               chunks.push(circleStudentIds.slice(i, i + 30));
             }
 
-            const [evalSnap, ...txSnaps] = await Promise.all([
-              getDocs(evalsQuery),
-              ...chunks.map((chunk) =>
-                getDocs(query(collection(db, 'transactions'), where('studentId', 'in', chunk)))
-              ),
+            const [evalResult, txResult] = await Promise.all([
+              this.fetchTeacherEvaluationsWindowed(teacherCircleIds, cutoff),
+              chunks.length > 0
+                ? this.fetchTeacherTransactionsWindowed(chunks, cutoff)
+                : Promise.resolve({ docs: [] as PointTransaction[], windowed: true }),
             ]);
             if (this.activeSessionKey !== sessionKeyAtStart) return;
 
-            const evalList: EvaluationRecord[] = [];
-            evalSnap.forEach((d) => {
-              const raw = d.data() as EvaluationRecord;
-              const resolvedId = d.id || raw?.id;
-              if (raw && resolvedId && !deletedDocIds.has(resolvedId)) {
-                const rec: EvaluationRecord = { ...raw, id: resolvedId };
-                if (!isEvaluationBeforeStart(rec)) evalList.push(rec);
-              }
-            });
-            saveItem(STORAGE_KEYS.EVALUATIONS, evalList);
+            if (evalResult.windowed) {
+              this.mergeWindowedEvaluations(evalResult.docs, cutoff, (e) =>
+                teacherCircleSet.has(normalizeCircleId(e.circleId || ''))
+              );
+            } else {
+              saveItem(STORAGE_KEYS.EVALUATIONS, evalResult.docs);
+            }
             this.evalsSnapshotLoaded = true;
 
             if (circleStudentIds.length > 0) {
-              const txById = new Map<string, PointTransaction>();
-              txSnaps.forEach((snap) => {
-                snap.forEach((d) => {
-                  const raw = d.data() as PointTransaction;
-                  const resolvedId = d.id || raw?.id;
-                  if (raw && resolvedId && !deletedDocIds.has(resolvedId)) {
-                    const tx: PointTransaction = { ...raw, id: resolvedId };
-                    if (!isTransactionBeforeStart(tx)) txById.set(resolvedId, tx);
-                  }
-                });
-              });
-              saveItem(STORAGE_KEYS.TRANSACTIONS, Array.from(txById.values()));
+              if (txResult.windowed) {
+                this.mergeWindowedTransactions(txResult.docs, cutoff, (tx) =>
+                  circleStudentSet.has(tx.studentId)
+                );
+              } else {
+                saveItem(STORAGE_KEYS.TRANSACTIONS, txResult.docs);
+              }
               this.teacherTxStudentKey = circleStudentIds.join(',');
               this.txsSnapshotLoaded = true;
             }
+
+            if (!evalResult.windowed && !txResult.windowed && circleStudentIds.length > 0) {
+              this.fullLedgerLoaded = true;
+              this.fullLedgerLoadedAt = Date.now();
+            }
           } else {
-            // Supervisor or Admin: one-time TTL-cached full ledger fetch (replaces continuous collection streams)
+            // Supervisor or Admin: 35-day rolling window fetch using single-field date index
             const [evalSnap, txSnap] = await Promise.all([
-              getDocs(collection(db, 'evaluations')),
-              getDocs(collection(db, 'transactions')),
+              getDocs(query(collection(db, 'evaluations'), where('date', '>=', cutoff))),
+              getDocs(query(collection(db, 'transactions'), where('date', '>=', cutoff))),
             ]);
             if (this.activeSessionKey !== sessionKeyAtStart) return;
 
@@ -1665,8 +1881,8 @@ class FirestoreConnectedRepository implements IRepository {
               }
             });
 
-            saveItem(STORAGE_KEYS.EVALUATIONS, evalList);
-            saveItem(STORAGE_KEYS.TRANSACTIONS, txList);
+            this.mergeWindowedEvaluations(evalList, cutoff);
+            this.mergeWindowedTransactions(txList, cutoff);
             this.evalsSnapshotLoaded = true;
             this.txsSnapshotLoaded = true;
           }
@@ -1692,6 +1908,251 @@ class FirestoreConnectedRepository implements IRepository {
     } catch (e) {
       console.warn('Ledger refresh error:', e);
     }
+  }
+
+  public async loadFullLedgerHistory(force = false): Promise<void> {
+    const user = this.activeUser;
+    if (!user || !auth.currentUser || auth.currentUser.isAnonymous) return;
+    if (user.role === 'student') {
+      await this.refreshLedgerData(force);
+      return;
+    }
+
+    const ttlMs = user.role === 'admin' ? ADMIN_LEDGER_TTL_MS : STAFF_LEDGER_TTL_MS;
+    if (!force && this.fullLedgerLoaded && Date.now() - this.fullLedgerLoadedAt < ttlMs) {
+      return;
+    }
+
+    const existingPromise = this.staticInFlight.get('full_ledger_history');
+    if (existingPromise && !force) {
+      return existingPromise;
+    }
+
+    const sessionKeyAtStart = this.activeSessionKey;
+    let fetchPromise: Promise<void> | undefined;
+    fetchPromise = (async () => {
+      try {
+        if (user.role === 'teacher') {
+          const teacherCircleIds = this.getTeacherCircleIds(user).slice(0, 10);
+          const teacherCircleSet = new Set(teacherCircleIds);
+          const evalsQuery =
+            teacherCircleIds.length > 1
+              ? query(collection(db, 'evaluations'), where('circleId', 'in', teacherCircleIds))
+              : query(collection(db, 'evaluations'), where('circleId', '==', teacherCircleIds[0]));
+
+          const circleStudentIds = Array.from(
+            new Set(
+              loadItem<Student[]>(STORAGE_KEYS.STUDENTS, [])
+                .filter((s) => teacherCircleSet.has(normalizeCircleId(s.circleId)))
+                .map((s) => s.id)
+                .filter(Boolean)
+            )
+          ).sort();
+
+          const chunks: string[][] = [];
+          for (let i = 0; i < circleStudentIds.length; i += 30) {
+            chunks.push(circleStudentIds.slice(i, i + 30));
+          }
+
+          const [evalSnap, ...txSnaps] = await Promise.all([
+            getDocs(evalsQuery),
+            ...chunks.map((chunk) =>
+              getDocs(query(collection(db, 'transactions'), where('studentId', 'in', chunk)))
+            ),
+          ]);
+          if (this.activeSessionKey !== sessionKeyAtStart) return;
+
+          const evalList: EvaluationRecord[] = [];
+          evalSnap.forEach((d) => {
+            const raw = d.data() as EvaluationRecord;
+            const resolvedId = d.id || raw?.id;
+            if (raw && resolvedId && !deletedDocIds.has(resolvedId)) {
+              const rec: EvaluationRecord = { ...raw, id: resolvedId };
+              if (!isEvaluationBeforeStart(rec)) evalList.push(rec);
+            }
+          });
+          saveItem(STORAGE_KEYS.EVALUATIONS, evalList);
+          this.evalsSnapshotLoaded = true;
+
+          if (circleStudentIds.length > 0) {
+            const txById = new Map<string, PointTransaction>();
+            txSnaps.forEach((snap) => {
+              snap.forEach((d) => {
+                const raw = d.data() as PointTransaction;
+                const resolvedId = d.id || raw?.id;
+                if (raw && resolvedId && !deletedDocIds.has(resolvedId)) {
+                  const tx: PointTransaction = { ...raw, id: resolvedId };
+                  if (!isTransactionBeforeStart(tx)) txById.set(resolvedId, tx);
+                }
+              });
+            });
+            saveItem(STORAGE_KEYS.TRANSACTIONS, Array.from(txById.values()));
+            this.teacherTxStudentKey = circleStudentIds.join(',');
+            this.txsSnapshotLoaded = true;
+          }
+        } else {
+          const [evalSnap, txSnap] = await Promise.all([
+            getDocs(collection(db, 'evaluations')),
+            getDocs(collection(db, 'transactions')),
+          ]);
+          if (this.activeSessionKey !== sessionKeyAtStart) return;
+
+          const evalList: EvaluationRecord[] = [];
+          evalSnap.forEach((d) => {
+            const raw = d.data() as EvaluationRecord;
+            const resolvedId = d.id || raw?.id;
+            if (raw && resolvedId && !deletedDocIds.has(resolvedId)) {
+              const rec: EvaluationRecord = { ...raw, id: resolvedId };
+              if (!isEvaluationBeforeStart(rec)) evalList.push(rec);
+            }
+          });
+
+          const txList: PointTransaction[] = [];
+          txSnap.forEach((d) => {
+            const raw = d.data() as PointTransaction;
+            const resolvedId = d.id || raw?.id;
+            if (raw && resolvedId && !deletedDocIds.has(resolvedId)) {
+              const tx: PointTransaction = { ...raw, id: resolvedId };
+              if (!isTransactionBeforeStart(tx)) txList.push(tx);
+            }
+          });
+
+          saveItem(STORAGE_KEYS.EVALUATIONS, evalList);
+          saveItem(STORAGE_KEYS.TRANSACTIONS, txList);
+          this.evalsSnapshotLoaded = true;
+          this.txsSnapshotLoaded = true;
+        }
+
+        const now = Date.now();
+        this.fullLedgerLoaded = true;
+        this.fullLedgerLoadedAt = now;
+        const nextMeta = this.getStaticCacheMeta();
+        nextMeta.ledger_synced_at = now;
+        nextMeta.full_ledger_synced_at = now;
+        saveItem(STORAGE_KEYS.STATIC_CACHE_META, nextMeta);
+
+        this.reconcileStudentPointsFromTransactions();
+        this.reconcileStudentAttendance();
+        debouncedNotifySubscribers();
+      } catch (err: any) {
+        console.warn('Full ledger on-demand fetch notice:', err?.message || err);
+      } finally {
+        if (this.staticInFlight.get('full_ledger_history') === fetchPromise) {
+          this.staticInFlight.delete('full_ledger_history');
+        }
+      }
+    })();
+
+    this.staticInFlight.set('full_ledger_history', fetchPromise);
+    await fetchPromise;
+  }
+
+  public async loadEvaluationsForDateRange(startDate: string, endDate: string): Promise<void> {
+    const user = this.activeUser;
+    if (!user || !auth.currentUser || auth.currentUser.isAnonymous) return;
+    if (!startDate || !endDate) return;
+    if (user.role === 'student' || this.fullLedgerLoaded) return;
+
+    const rangeKey = `${user.role}:${startDate}..${endDate}`;
+    if (this.loadedEvalRanges.has(rangeKey)) return;
+
+    const flightKey = `eval_range:${rangeKey}`;
+    const existing = this.staticInFlight.get(flightKey);
+    if (existing) return existing;
+
+    const sessionKeyAtStart = this.activeSessionKey;
+    let fetchPromise: Promise<void> | undefined;
+    fetchPromise = (async () => {
+      try {
+        if (user.role === 'teacher') {
+          const teacherCircleIds = this.getTeacherCircleIds(user).slice(0, 10);
+          const teacherCircleSet = new Set(teacherCircleIds);
+          const baseConstraint =
+            teacherCircleIds.length > 1
+              ? where('circleId', 'in', teacherCircleIds)
+              : where('circleId', '==', teacherCircleIds[0]);
+
+          let snap;
+          let ranged = true;
+          try {
+            snap = await getDocs(
+              query(
+                collection(db, 'evaluations'),
+                baseConstraint,
+                where('date', '>=', startDate),
+                where('date', '<=', endDate)
+              )
+            );
+          } catch (err: any) {
+            if (isMissingIndexError(err)) {
+              console.warn(
+                'Teacher evaluations range index not ready yet; falling back to circle-scoped query:',
+                err?.message || err
+              );
+              ranged = false;
+              snap = await getDocs(query(collection(db, 'evaluations'), baseConstraint));
+            } else {
+              throw err;
+            }
+          }
+          if (this.activeSessionKey !== sessionKeyAtStart) return;
+
+          const fetched: EvaluationRecord[] = [];
+          snap.forEach((d) => {
+            const raw = d.data() as EvaluationRecord;
+            const resolvedId = d.id || raw?.id;
+            if (raw && resolvedId && !deletedDocIds.has(resolvedId)) {
+              const rec: EvaluationRecord = { ...raw, id: resolvedId };
+              if (!isEvaluationBeforeStart(rec)) fetched.push(rec);
+            }
+          });
+
+          if (ranged) {
+            this.mergeRangeEvaluations(fetched, startDate, endDate, (e) =>
+              teacherCircleSet.has(normalizeCircleId(e.circleId || ''))
+            );
+          } else {
+            saveItem(STORAGE_KEYS.EVALUATIONS, fetched);
+          }
+          this.loadedEvalRanges.add(rangeKey);
+          debouncedNotifySubscribers();
+          return;
+        }
+
+        // Supervisor or Admin: single-field range query on date (uses automatic Firestore index)
+        const snap = await getDocs(
+          query(
+            collection(db, 'evaluations'),
+            where('date', '>=', startDate),
+            where('date', '<=', endDate)
+          )
+        );
+        if (this.activeSessionKey !== sessionKeyAtStart) return;
+
+        const fetched: EvaluationRecord[] = [];
+        snap.forEach((d) => {
+          const raw = d.data() as EvaluationRecord;
+          const resolvedId = d.id || raw?.id;
+          if (raw && resolvedId && !deletedDocIds.has(resolvedId)) {
+            const rec: EvaluationRecord = { ...raw, id: resolvedId };
+            if (!isEvaluationBeforeStart(rec)) fetched.push(rec);
+          }
+        });
+
+        this.mergeRangeEvaluations(fetched, startDate, endDate);
+        this.loadedEvalRanges.add(rangeKey);
+        debouncedNotifySubscribers();
+      } catch (err: any) {
+        console.warn('Date range evaluations fetch notice:', err?.message || err);
+      } finally {
+        if (this.staticInFlight.get(flightKey) === fetchPromise) {
+          this.staticInFlight.delete(flightKey);
+        }
+      }
+    })();
+
+    this.staticInFlight.set(flightKey, fetchPromise);
+    await fetchPromise;
   }
 
   public async refreshAdminSupportMessages(force = false): Promise<void> {
@@ -1923,10 +2384,10 @@ class FirestoreConnectedRepository implements IRepository {
       return;
     }
 
-    const meta = this.getStaticCacheMeta();
-    const lastFullLedgerAt = meta.ledger_synced_at || 0;
-    const lastFetched = Math.max(this.studentLedgerFetchedAt.get(studentId) || 0, lastFullLedgerAt);
-    if (!force && this.txsSnapshotLoaded && this.evalsSnapshotLoaded && Date.now() - lastFetched < STUDENT_LEDGER_CACHE_TTL_MS) {
+    const lastStudentFullAt = this.studentFullLedgerFetchedAt.get(studentId) || 0;
+    const lastFullAllAt = this.fullLedgerLoaded ? this.fullLedgerLoadedAt : 0;
+    const lastFetched = Math.max(lastStudentFullAt, lastFullAllAt);
+    if (!force && lastFetched > 0 && Date.now() - lastFetched < STUDENT_LEDGER_CACHE_TTL_MS) {
       return;
     }
 
@@ -1977,8 +2438,11 @@ class FirestoreConnectedRepository implements IRepository {
         ).filter((e) => e.studentId !== studentId && !isEvaluationBeforeStart(e));
         saveItem(STORAGE_KEYS.EVALUATIONS, [...fetchedEvals, ...existingOtherEvals]);
 
-        this.studentLedgerFetchedAt.set(studentId, Date.now());
+        const now = Date.now();
+        this.studentLedgerFetchedAt.set(studentId, now);
+        this.studentFullLedgerFetchedAt.set(studentId, now);
         this.reconcileStudentPointsFromTransactions();
+        this.reconcileStudentAttendance();
         debouncedNotifySubscribers();
       } catch (err: any) {
         console.warn('Student ledger fetch notice:', err?.message || err);
@@ -2736,9 +3200,9 @@ class FirestoreConnectedRepository implements IRepository {
                 this.reconcileStudentPointsFromTransactions();
                 debouncedNotifySubscribers();
 
-                // If a teacher/supervisor updated this student's points remotely while live, refresh only this student's ledger
+                // Respect the 5-minute TTL cache on student document updates while live currentPoints updates immediately
                 if (remoteLedgerChanged) {
-                  void this.refreshLedgerData(true);
+                  void this.refreshLedgerData(false);
                 }
               }
             }
@@ -2778,7 +3242,7 @@ class FirestoreConnectedRepository implements IRepository {
             saveItem(STORAGE_KEYS.REDEMPTIONS, list);
             debouncedNotifySubscribers();
             if (rejectedRemotely) {
-              void this.refreshLedgerData(true);
+              void this.refreshLedgerData(false);
             }
           },
           handleSnapshotError('redemptions')
@@ -3030,113 +3494,28 @@ class FirestoreConnectedRepository implements IRepository {
     }
 
     const sessionKeyAtStart = this.activeSessionKey;
+    const cutoff = getLedgerWindowCutoffDate(LEDGER_WINDOW_DAYS);
 
     try {
       const chunks: string[][] = [];
       for (let i = 0; i < uniqueSorted.length; i += 30) {
         chunks.push(uniqueSorted.slice(i, i + 30));
       }
-      const txSnaps = await Promise.all(
-        chunks.map((chunk) =>
-          getDocs(query(collection(db, 'transactions'), where('studentId', 'in', chunk)))
-        )
-      );
+      const studentSet = new Set(uniqueSorted);
+      const { docs: fetchedTxs, windowed } = await this.fetchTeacherTransactionsWindowed(chunks, cutoff);
       if (this.activeSessionKey !== sessionKeyAtStart) return;
 
-      const mergedById = new Map<string, PointTransaction>();
-      txSnaps.forEach((snap) => {
-        snap.forEach((d) => {
-          const raw = d.data() as PointTransaction;
-          const resolvedId = d.id || raw?.id;
-          if (raw && resolvedId && !deletedDocIds.has(resolvedId)) {
-            const tx: PointTransaction = { ...raw, id: resolvedId };
-            if (!isTransactionBeforeStart(tx)) {
-              mergedById.set(resolvedId, tx);
-            }
-          }
-        });
-      });
-      saveItem(STORAGE_KEYS.TRANSACTIONS, Array.from(mergedById.values()));
+      if (windowed) {
+        this.mergeWindowedTransactions(fetchedTxs, cutoff, (tx) => studentSet.has(tx.studentId));
+      } else {
+        saveItem(STORAGE_KEYS.TRANSACTIONS, fetchedTxs);
+      }
       this.txsSnapshotLoaded = true;
       this.reconcileStudentPointsFromTransactions();
       debouncedNotifySubscribers();
     } catch (err: any) {
       console.warn('Teacher circle transactions fetch notice:', err?.message || err);
     }
-  }
-
-  private getLedgerPointsMap(): Map<string, number> {
-    const txVer = storageVersion.get(STORAGE_KEYS.TRANSACTIONS) || 0;
-    const evalVer = storageVersion.get(STORAGE_KEYS.EVALUATIONS) || 0;
-    const studentVer = storageVersion.get(STORAGE_KEYS.STUDENTS) || 0;
-
-    if (
-      ledgerPointsCache &&
-      ledgerPointsCache.txVer === txVer &&
-      ledgerPointsCache.evalVer === evalVer &&
-      ledgerPointsCache.studentVer === studentVer
-    ) {
-      return ledgerPointsCache.map;
-    }
-
-    const rawStudents = loadItem<Student[]>(STORAGE_KEYS.STUDENTS, INITIAL_STUDENTS);
-    const circleByStudentId = new Map<string, string>();
-    rawStudents.forEach((st) => {
-      if (st?.id && st.circleId) {
-        circleByStudentId.set(st.id, normalizeCircleId(st.circleId));
-      }
-    });
-
-    const rawTxs = loadItem<PointTransaction[]>(STORAGE_KEYS.TRANSACTIONS, INITIAL_TRANSACTIONS);
-    const txsByStudent = new Map<string, PointTransaction[]>();
-    for (let i = 0; i < rawTxs.length; i++) {
-      const tx = rawTxs[i];
-      if (!tx || !tx.studentId || deletedDocIds.has(tx.id) || isTransactionBeforeStart(tx)) continue;
-      const list = txsByStudent.get(tx.studentId);
-      if (list) list.push(tx);
-      else txsByStudent.set(tx.studentId, [tx]);
-    }
-
-    const rawEvals = loadItem<EvaluationRecord[]>(STORAGE_KEYS.EVALUATIONS, INITIAL_EVALUATIONS);
-    const evalsByStudentAndDate = new Map<string, Map<string, EvaluationRecord[]>>();
-    for (let i = 0; i < rawEvals.length; i++) {
-      const ev = rawEvals[i];
-      if (!ev || !ev.studentId || !ev.date || deletedDocIds.has(ev.id) || isEvaluationBeforeStart(ev)) {
-        continue;
-      }
-      const dateKey = ev.date.includes('T') ? ev.date.split('T')[0] : ev.date;
-      let byDate = evalsByStudentAndDate.get(ev.studentId);
-      if (!byDate) {
-        byDate = new Map();
-        evalsByStudentAndDate.set(ev.studentId, byDate);
-      }
-      const list = byDate.get(dateKey);
-      if (list) list.push(ev);
-      else byDate.set(dateKey, [ev]);
-    }
-
-    const allStudentIds = new Set<string>([
-      ...txsByStudent.keys(),
-      ...evalsByStudentAndDate.keys(),
-    ]);
-
-    const map = new Map<string, number>();
-    allStudentIds.forEach((studentId) => {
-      const studentCircleId = circleByStudentId.get(studentId);
-      const byDate = evalsByStudentAndDate.get(studentId);
-      const cleanedEvals: EvaluationRecord[] = [];
-      if (byDate) {
-        byDate.forEach((candidates) => {
-          const best = pickAuthoritativeEvaluation(candidates, studentCircleId);
-          if (best) cleanedEvals.push(best);
-        });
-      }
-      const studentTxs = txsByStudent.get(studentId) || [];
-      map.set(studentId, computeLedgerPointsTotal(studentTxs, cleanedEvals));
-    });
-
-    ledgerPointsCache = { txVer, evalVer, studentVer, map };
-    return map;
   }
 
   // Students
@@ -3179,7 +3558,8 @@ class FirestoreConnectedRepository implements IRepository {
     // Keep students/{id}.currentPoints from Firestore authoritative across all roles
     // (Admin, Teacher, Supervisor, and Student) without overwriting locally from filtered ledger rows.
 
-    // Reconcile attendance and streaks ONLY for students whose evaluation scope is actively loaded
+    // Reconcile attendance and streaks ONLY when full evaluation history is loaded for the student
+    // (never overwrite authoritative Firestore student doc fields from a 35-day partial cache).
     if (this.hasEvaluationsScope) {
       loaded.forEach((s) => {
         const inEvalScope =
@@ -3189,6 +3569,13 @@ class FirestoreConnectedRepository implements IRepository {
           (this.scopedCircleId && normalizeCircleId(s.circleId) === this.scopedCircleId);
 
         if (!inEvalScope) return;
+
+        const hasFullHistoryForStudent =
+          this.ledgerScope === 'student' ||
+          this.fullLedgerLoaded ||
+          this.studentFullLedgerFetchedAt.has(s.id) ||
+          typeof s.attendanceRate !== 'number';
+        if (!hasFullHistoryForStudent) return;
 
         const stats = this.getStudentAttendanceStats(s.id);
         if (
@@ -3208,32 +3595,8 @@ class FirestoreConnectedRepository implements IRepository {
       saveItem(STORAGE_KEYS.STUDENTS, loaded);
     }
 
-    // Bind displayed currentPoints directly to the exact same ledger total (evaluations + transactions)
-    // used in the Points Log (single source of truth "x"), with zero automatic Firestore overwrites.
-    const shouldProjectLedgerPoints =
-      this.ledgerScope !== 'none' &&
-      (this.txsSnapshotLoaded ||
-        this.evalsSnapshotLoaded ||
-        loadItem<PointTransaction[]>(STORAGE_KEYS.TRANSACTIONS, []).length > 0 ||
-        loadItem<EvaluationRecord[]>(STORAGE_KEYS.EVALUATIONS, []).length > 0);
-
-    if (!shouldProjectLedgerPoints) {
-      return loaded;
-    }
-
-    const ledgerPointsMap = this.getLedgerPointsMap();
-    return loaded.map((s) => {
-      const inLedgerScope =
-        this.ledgerScope === 'all' ||
-        (this.ledgerScope === 'student' && this.scopedStudentId === s.id) ||
-        (this.ledgerScope === 'circle' &&
-          this.scopedCircleIds.has(normalizeCircleId(s.circleId || '')));
-
-      if (!inLedgerScope) return s;
-      const ledgerPoints = ledgerPointsMap.get(s.id) ?? 0;
-      if (s.currentPoints === ledgerPoints) return s;
-      return { ...s, currentPoints: ledgerPoints };
-    });
+    // students/{id}.currentPoints from Firestore is the single authoritative source of truth for balance.
+    return loaded;
   }
 
   getStudentById(id: string): Student | undefined {
@@ -4668,6 +5031,13 @@ class FirestoreConnectedRepository implements IRepository {
 
         if (!inEvalScope) return;
 
+        const hasFullHistoryForStudent =
+          this.ledgerScope === 'student' ||
+          this.fullLedgerLoaded ||
+          this.studentFullLedgerFetchedAt.has(s.id) ||
+          typeof s.attendanceRate !== 'number';
+        if (!hasFullHistoryForStudent) return;
+
         const stats = this.getStudentAttendanceStats(s.id);
         if (
           s.attendanceRate !== stats.attendanceRate ||
@@ -5634,8 +6004,14 @@ class FirestoreConnectedRepository implements IRepository {
     const actorRole: Role = this.activeUser?.role === 'admin' ? 'admin' : 'supervisor';
     const actorName = handledBy || (actorRole === 'admin' ? 'الدعم الفني' : 'المشرف');
 
-    // If pending and not refunded yet, refund only when requested and always restore reward inventory
-    if (req.status === 'pending' && !req.refunded) {
+    const isUndeliveredUnrefunded =
+      (req.status === 'pending' ||
+        req.status === 'approved' ||
+        req.status === 'ready') &&
+      !req.refunded;
+
+    // If undelivered and not refunded yet, refund only when requested and always restore reward inventory
+    if (isUndeliveredUnrefunded) {
       if (refundPoints) {
         const student = this.getStudentById(req.studentId);
         if (student) {
@@ -5671,7 +6047,7 @@ class FirestoreConnectedRepository implements IRepository {
       actorRole,
       action: 'حذف طلب استرداد',
       details: `تم حذف طلب ${req.rewardTitle} للطالب ${req.studentName} من سجل وتاريخ المطالبات${
-        req.status === 'pending' && !req.refunded
+        isUndeliveredUnrefunded
           ? refundPoints
             ? ' (مع إعادة النقاط)'
             : ' (بدون إعادة النقاط)'

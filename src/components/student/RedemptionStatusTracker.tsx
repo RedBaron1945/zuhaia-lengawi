@@ -54,7 +54,7 @@ function getStatusPresentation(req: RedemptionRequest): {
       return {
         activeStepIndex: 2,
         title: 'جاهز للاستلام',
-        subtitle: 'تم تجهيز المكافأة ويمكنك استلامها من المشرف في الحلقة',
+        subtitle: 'تم تجهيز المكافأة ويمكنك استلامها من مكتب المشرف',
         progressWidthPercent: 78,
         isRejected: false,
         isCompleted: false,

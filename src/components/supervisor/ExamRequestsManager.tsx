@@ -619,24 +619,25 @@ export const ExamRequestsManager: React.FC<ExamRequestsManagerProps> = ({
                     </div>
                   </div>
 
-                  {/* Card ⋮ Menu (Cancel Request, Edit Result, Revert, Delete) */}
-                  <div
-                    className="relative shrink-0"
-                    ref={isMenuOpen ? menuContainerRef : undefined}
-                  >
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setOpenMenuId((prev) =>
-                          prev === nomination.id ? null : nomination.id
-                        )
-                      }
-                      aria-label="خيارات الطلب"
-                      aria-expanded={isMenuOpen}
-                      className="w-9 h-9 rounded-xl text-slate-500 hover:text-slate-800 hover:bg-slate-100 flex items-center justify-center transition-colors cursor-pointer"
+                  {/* Direct X Delete Button + Card ⋮ Menu */}
+                  <div className="flex items-center gap-1 shrink-0">
+                    <div
+                      className="relative"
+                      ref={isMenuOpen ? menuContainerRef : undefined}
                     >
-                      <MoreVertical className="w-4 h-4" />
-                    </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setOpenMenuId((prev) =>
+                            prev === nomination.id ? null : nomination.id
+                          )
+                        }
+                        aria-label="خيارات الطلب"
+                        aria-expanded={isMenuOpen}
+                        className="w-8 h-8 rounded-xl text-slate-500 hover:text-slate-800 hover:bg-slate-100 flex items-center justify-center transition-colors cursor-pointer"
+                      >
+                        <MoreVertical className="w-4 h-4" />
+                      </button>
 
                     {isMenuOpen && (
                       <div
@@ -695,7 +696,7 @@ export const ExamRequestsManager: React.FC<ExamRequestsManagerProps> = ({
                           </button>
                         )}
 
-                        {isPending && (
+                        {!isCancelled && (
                           <button
                             type="button"
                             role="menuitem"
@@ -726,6 +727,20 @@ export const ExamRequestsManager: React.FC<ExamRequestsManagerProps> = ({
                         </button>
                       </div>
                     )}
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOpenMenuId(null);
+                        setDeleteTarget(nomination);
+                      }}
+                      title="حذف الطلب من السجل"
+                      aria-label="حذف الطلب من السجل"
+                      className="w-8 h-8 rounded-xl text-slate-400 hover:text-rose-600 hover:bg-rose-50 flex items-center justify-center transition-colors cursor-pointer"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
                   </div>
                 </div>
 

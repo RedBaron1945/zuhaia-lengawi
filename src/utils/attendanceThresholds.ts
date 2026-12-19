@@ -154,7 +154,7 @@ export function getAttendanceTierSummaryText(
   return `منتظم ≥ ${ATTENDANCE_THRESHOLDS.REGULAR_MIN}% · متابعة ${ATTENDANCE_THRESHOLDS.FOLLOW_UP_MIN}–${ATTENDANCE_THRESHOLDS.REGULAR_MIN - 1}% · تدخل < ${ATTENDANCE_THRESHOLDS.FOLLOW_UP_MIN}% · جديد (< ${settings.minSessionsForClassification} جلسات)`;
 }
 
-function getAttendanceStatusTier(
+export function getAttendanceStatusTier(
   attendanceRate: number,
   countedSessions: number,
   minSessions: number = getAttendanceSettings().minSessionsForClassification
