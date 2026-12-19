@@ -214,7 +214,7 @@ export const INITIAL_USERS: User[] = [
 ];
 
 // Complete circle name to ID mapping for flexible student-to-circle linking
-export const CIRCLE_NAME_TO_ID_MAP: Record<string, string> = {
+const CIRCLE_NAME_TO_ID_MAP: Record<string, string> = {
   // عثمان بن عفان
   circle_othman: 'circle_othman',
   'عثمان بن عفان': 'circle_othman',

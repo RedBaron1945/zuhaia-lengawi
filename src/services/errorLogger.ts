@@ -185,6 +185,7 @@ export function reportAppError(input: ReportAppErrorInput): void {
       userRole: cachedUser.role || 'guest',
       ...(safeUserAgent ? { userAgent: safeUserAgent } : {}),
       status: 'open',
+      seen: false,
       timestamp: new Date().toISOString(),
     };
 

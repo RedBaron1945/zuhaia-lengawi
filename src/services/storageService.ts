@@ -28,6 +28,13 @@ import {
 } from '../types';
 import { reportAppError, registerErrorLogListener } from './errorLogger';
 import {
+  buildErrorAlertItem,
+  buildTicketAlertItem,
+  emitAdminLiveAlert,
+  isErrorLogUnseen,
+  isTicketAdminUnread,
+} from './adminNotifications';
+import {
   INITIAL_STUDENTS,
   INITIAL_CIRCLES,
   INITIAL_TEACHERS,
@@ -1084,6 +1091,8 @@ export interface IRepository {
     status: ErrorLogStatus,
     resolvedBy?: string
   ): Promise<{ success: boolean; message: string }>;
+  markErrorLogsSeen(logIds: string[]): Promise<{ success: boolean }>;
+  markAllErrorLogsSeen(): Promise<{ success: boolean }>;
   deleteErrorLog(logId: string): Promise<{ success: boolean; message: string }>;
   clearErrorLogs(mode: 'resolved' | 'all'): Promise<{ success: boolean; message: string }>;
   getAchievements(studentId?: string): Achievement[];
@@ -1122,7 +1131,7 @@ export interface IRepository {
   getSupportTickets(): SupportTicket[];
   getSupportTicketsForUser(user: User): SupportTicket[];
   createSupportTicket(ticket: Omit<SupportTicket, 'id' | 'createdAt' | 'status' | 'priority'> & { priority?: SupportTicketPriority }): { success: boolean; message: string; ticket: SupportTicket };
-  updateSupportTicket(ticketId: string, updates: Partial<Pick<SupportTicket, 'priority' | 'status'>>): { success: boolean; message: string };
+  updateSupportTicket(ticketId: string, updates: Partial<Pick<SupportTicket, 'priority' | 'status' | 'adminUnread' | 'lastMessageBy'>>): { success: boolean; message: string };
   replyToSupportTicket(params: {
     ticketId: string;
     message: string;
@@ -1131,6 +1140,8 @@ export interface IRepository {
     markResolved?: boolean;
   }): { success: boolean; message: string; ticket?: SupportTicket };
   markSupportTicketAsRead(ticketId: string): { success: boolean };
+  markSupportTicketAdminRead(ticketId: string): { success: boolean };
+  markAllSupportTicketsAdminRead(): { success: boolean };
   closeSupportTicket(ticketId: string): Promise<{ success: boolean; message: string }>;
   deleteSupportTicket(ticketId: string): Promise<{ success: boolean; message: string }>;
 
@@ -1208,7 +1219,7 @@ class FirestoreConnectedRepository implements IRepository {
   private examNominationsSyncedSessionKey: string | null = null;
   private examNominationsInFlight: Promise<void> | null = null;
   private auditLogsHasMore = true;
-  private errorLogsHasMore = true;
+  private errorLogsHasMore = false;
   private recentRedemptionLock = new Map<string, number>();
 
   constructor() {
@@ -2585,6 +2596,7 @@ class FirestoreConnectedRepository implements IRepository {
         typeof localStorage !== 'undefined' && Boolean(localStorage.getItem(STORAGE_KEYS.ERROR_LOGS));
 
       if (!force && hasCached && Date.now() - lastFetchedAt < ERROR_LOGS_CACHE_TTL_MS) {
+        this.errorLogsHasMore = this.getErrorLogs().length >= ERROR_LOGS_PAGE_SIZE;
         return;
       }
 
@@ -2640,7 +2652,7 @@ class FirestoreConnectedRepository implements IRepository {
   }
 
   public hasMoreErrorLogs(): boolean {
-    return this.errorLogsHasMore;
+    return this.errorLogsHasMore && this.getErrorLogs().length >= ERROR_LOGS_PAGE_SIZE;
   }
 
   public async loadOlderErrorLogs(): Promise<{ loadedCount: number; hasMore: boolean }> {
@@ -3474,8 +3486,111 @@ class FirestoreConnectedRepository implements IRepository {
         query(collection(db, 'support_tickets'), orderBy('createdAt', 'desc'), limit(60))
       );
 
-      // Evaluations & transactions via TTL-cached one-time fetch (15-min TTL)
-      // Support messages, audit logs, and error logs load lazily when their tabs open
+      // Real-time admin alert listener 1: Unread support tickets (adminUnread == true)
+      let initialUnreadTicketsSnapshot = true;
+      const unsubUnreadTickets = onSnapshot(
+        query(collection(db, 'support_tickets'), where('adminUnread', '==', true)),
+        { includeMetadataChanges: false },
+        (snapshot) => {
+          if (snapshot.metadata.hasPendingWrites) return;
+          recordSnapshotReceived(snapshot.metadata.fromCache);
+
+          const existing = loadItem<SupportTicket[]>(STORAGE_KEYS.SUPPORT_TICKETS, []);
+          const mergedMap = new Map<string, SupportTicket>();
+          existing.forEach((t) => {
+            if (t && t.id && !deletedDocIds.has(t.id)) {
+              mergedMap.set(t.id, t);
+            }
+          });
+
+          snapshot.forEach((d) => {
+            const raw = d.data() as SupportTicket;
+            const resolvedId = d.id || raw?.id;
+            if (raw && resolvedId && !deletedDocIds.has(resolvedId)) {
+              mergedMap.set(resolvedId, { ...raw, id: resolvedId });
+            }
+          });
+
+          if (!initialUnreadTicketsSnapshot) {
+            snapshot.docChanges().forEach((change) => {
+              if (change.type === 'added' || change.type === 'modified') {
+                const raw = change.doc.data() as SupportTicket;
+                const resolvedId = change.doc.id || raw?.id;
+                if (
+                  raw &&
+                  resolvedId &&
+                  !deletedDocIds.has(resolvedId) &&
+                  raw.adminUnread === true
+                ) {
+                  emitAdminLiveAlert(buildTicketAlertItem({ ...raw, id: resolvedId }));
+                }
+              }
+            });
+          }
+          initialUnreadTicketsSnapshot = false;
+
+          saveItem(STORAGE_KEYS.SUPPORT_TICKETS, Array.from(mergedMap.values()));
+          debouncedNotifySubscribers();
+        },
+        handleSnapshotError('support_tickets')
+      );
+      this.unsubscribers.push(unsubUnreadTickets);
+
+      // Real-time admin alert listener 2: Unseen error logs (seen == false)
+      let initialUnseenErrorsSnapshot = true;
+      const unsubUnseenErrors = onSnapshot(
+        query(collection(db, 'error_logs'), where('seen', '==', false)),
+        { includeMetadataChanges: false },
+        (snapshot) => {
+          if (snapshot.metadata.hasPendingWrites) return;
+          recordSnapshotReceived(snapshot.metadata.fromCache);
+
+          const existing = loadItem<ErrorLog[]>(STORAGE_KEYS.ERROR_LOGS, []);
+          const mergedMap = new Map<string, ErrorLog>();
+          existing.forEach((l) => {
+            if (l && l.id && !deletedDocIds.has(l.id)) {
+              mergedMap.set(l.id, l);
+            }
+          });
+
+          snapshot.forEach((d) => {
+            const raw = d.data() as ErrorLog;
+            const resolvedId = d.id || raw?.id;
+            if (raw && resolvedId && !deletedDocIds.has(resolvedId)) {
+              mergedMap.set(resolvedId, { ...raw, id: resolvedId });
+            }
+          });
+
+          if (!initialUnseenErrorsSnapshot) {
+            snapshot.docChanges().forEach((change) => {
+              if (change.type === 'added') {
+                const raw = change.doc.data() as ErrorLog;
+                const resolvedId = change.doc.id || raw?.id;
+                if (
+                  raw &&
+                  resolvedId &&
+                  !deletedDocIds.has(resolvedId) &&
+                  raw.seen === false
+                ) {
+                  emitAdminLiveAlert(buildErrorAlertItem({ ...raw, id: resolvedId }));
+                }
+              }
+            });
+          }
+          initialUnseenErrorsSnapshot = false;
+
+          const sorted = Array.from(mergedMap.values()).sort((a, b) =>
+            (b.timestamp || '').localeCompare(a.timestamp || '')
+          );
+          saveItem(STORAGE_KEYS.ERROR_LOGS, sorted);
+          debouncedNotifySubscribers();
+        },
+        handleSnapshotError('error_logs')
+      );
+      this.unsubscribers.push(unsubUnseenErrors);
+
+      // Evaluations & transactions via TTL-cached one-time fetch (30-min TTL)
+      // Support messages and audit logs load lazily when their tabs open
       void this.refreshLedgerData(false);
     } catch (e) {
       console.warn('Firestore real-time listeners initialization skipped:', e);
@@ -6550,6 +6665,43 @@ class FirestoreConnectedRepository implements IRepository {
     };
   }
 
+  async markErrorLogsSeen(logIds: string[]): Promise<{ success: boolean }> {
+    if (this.activeUser?.role !== 'admin') return { success: false };
+    const idSet = new Set(logIds.filter(Boolean));
+    if (idSet.size === 0) return { success: true };
+
+    const logs = this.getErrorLogs();
+    const targetIds: string[] = [];
+    const updated = logs.map((l) => {
+      if (idSet.has(l.id) && l.seen !== true) {
+        targetIds.push(l.id);
+        return { ...l, seen: true };
+      }
+      return l;
+    });
+
+    if (targetIds.length === 0) return { success: true };
+
+    saveItem(STORAGE_KEYS.ERROR_LOGS, updated);
+    notifySubscribers();
+
+    if (auth.currentUser && !auth.currentUser.isAnonymous) {
+      await Promise.all(
+        targetIds.map((logId) =>
+          updateDoc(doc(db, 'error_logs', logId), { seen: true }).catch(() => {})
+        )
+      );
+    }
+    return { success: true };
+  }
+
+  async markAllErrorLogsSeen(): Promise<{ success: boolean }> {
+    const unseenIds = this.getErrorLogs()
+      .filter((l) => isErrorLogUnseen(l))
+      .map((l) => l.id);
+    return this.markErrorLogsSeen(unseenIds);
+  }
+
   async deleteErrorLog(logId: string): Promise<{ success: boolean; message: string }> {
     if (this.activeUser?.role !== 'admin') {
       return { success: false, message: 'هذه العملية متاحة للدعم الفني فقط.' };
@@ -6717,6 +6869,8 @@ class FirestoreConnectedRepository implements IRepository {
       status: 'new',
       replies: [],
       unreadByUser: false,
+      adminUnread: true,
+      lastMessageBy: 'user',
     };
     list.unshift(newTicket);
     saveItem(STORAGE_KEYS.SUPPORT_TICKETS, list);
@@ -6742,13 +6896,18 @@ class FirestoreConnectedRepository implements IRepository {
 
   updateSupportTicket(
     ticketId: string,
-    updates: Partial<Pick<SupportTicket, 'priority' | 'status'>>
+    updates: Partial<Pick<SupportTicket, 'priority' | 'status' | 'adminUnread' | 'lastMessageBy'>>
   ): { success: boolean; message: string } {
     const list = this.getSupportTickets();
     const idx = list.findIndex((t) => t.id === ticketId);
     if (idx === -1) return { success: false, message: 'التذكرة غير موجودة' };
 
-    list[idx] = { ...list[idx], ...updates };
+    const nextUpdates =
+      updates.status !== undefined && updates.adminUnread === undefined
+        ? { ...updates, adminUnread: false }
+        : updates;
+
+    list[idx] = { ...list[idx], ...nextUpdates };
     saveItem(STORAGE_KEYS.SUPPORT_TICKETS, list);
     syncToFirestore('support_tickets', list[idx]);
     notifySubscribers();
@@ -6818,9 +6977,13 @@ class FirestoreConnectedRepository implements IRepository {
             adminReplyAt: nowIso,
             adminReplyBy: 'الدعم الفني',
             unreadByUser: true,
+            adminUnread: false,
+            lastMessageBy: 'support' as const,
           }
         : {
             unreadByUser: false,
+            adminUnread: true,
+            lastMessageBy: 'user' as const,
           }),
     };
 
@@ -6833,8 +6996,8 @@ class FirestoreConnectedRepository implements IRepository {
         actorId: params.senderName,
         actorName: params.senderName,
         actorRole: 'admin',
-        action: 'الرد على تذكرة دعم فني',
-        details: `رد على تذكرة ${existing.senderName}: ${cleanMsg.slice(0, 60)}${cleanMsg.length > 60 ? '...' : ''}`,
+        action: `رد على تذكرة · ${existing.senderName}`,
+        details: cleanMsg,
         targetType: 'settings',
         targetId: existing.id,
       });
@@ -6862,6 +7025,52 @@ class FirestoreConnectedRepository implements IRepository {
     saveItem(STORAGE_KEYS.SUPPORT_TICKETS, list);
     syncToFirestore('support_tickets', list[idx]);
     notifySubscribers();
+    return { success: true };
+  }
+
+  markSupportTicketAdminRead(ticketId: string): { success: boolean } {
+    if (this.activeUser?.role !== 'admin') return { success: false };
+    const list = this.getSupportTickets();
+    const idx = list.findIndex((t) => t.id === ticketId);
+    if (idx === -1) return { success: false };
+    const target = list[idx];
+    if (target.adminUnread === false) return { success: true };
+
+    list[idx] = { ...target, adminUnread: false };
+    saveItem(STORAGE_KEYS.SUPPORT_TICKETS, list);
+    notifySubscribers();
+
+    if (auth.currentUser && !auth.currentUser.isAnonymous) {
+      void updateDoc(doc(db, 'support_tickets', ticketId), { adminUnread: false }).catch(
+        () => {}
+      );
+    }
+    return { success: true };
+  }
+
+  markAllSupportTicketsAdminRead(): { success: boolean } {
+    if (this.activeUser?.role !== 'admin') return { success: false };
+    const list = this.getSupportTickets();
+    const toMark: string[] = [];
+    const updated = list.map((t) => {
+      if (isTicketAdminUnread(t)) {
+        toMark.push(t.id);
+        return { ...t, adminUnread: false };
+      }
+      return t;
+    });
+    if (toMark.length === 0) return { success: true };
+
+    saveItem(STORAGE_KEYS.SUPPORT_TICKETS, updated);
+    notifySubscribers();
+
+    if (auth.currentUser && !auth.currentUser.isAnonymous) {
+      toMark.forEach((tid) => {
+        void updateDoc(doc(db, 'support_tickets', tid), { adminUnread: false }).catch(
+          () => {}
+        );
+      });
+    }
     return { success: true };
   }
 

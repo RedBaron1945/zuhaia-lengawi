@@ -368,6 +368,8 @@ export interface SupportTicket {
   replies?: SupportTicketReply[];
   unreadByUser?: boolean;
   userLastReadAt?: string;
+  adminUnread?: boolean;
+  lastMessageBy?: 'user' | 'support';
 }
 
 export type SupportMessageAudience = 'all' | 'teachers' | 'students' | 'supervisors' | 'custom';
@@ -417,6 +419,7 @@ export interface ErrorLog {
   userRole?: Role | 'guest';
   userAgent?: string;
   status: ErrorLogStatus;
+  seen?: boolean;
   resolvedAt?: string;
   resolvedBy?: string;
   timestamp: string; // ISO string

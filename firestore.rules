@@ -381,7 +381,8 @@ service cloud.firestore {
         data.keys().hasOnly([
           'id', 'ticketType', 'priority', 'message', 'senderName', 'senderRole',
           'senderPhone', 'senderEmail', 'senderId', 'createdAt', 'status',
-          'adminReply', 'adminReplyAt', 'adminReplyBy', 'replies', 'unreadByUser', 'userLastReadAt'
+          'adminReply', 'adminReplyAt', 'adminReplyBy', 'replies', 'unreadByUser', 'userLastReadAt',
+          'adminUnread', 'lastMessageBy'
         ]) &&
         data.id is string && data.id.size() >= 1 && data.id.size() <= 128 &&
         data.ticketType is string && data.ticketType.size() >= 1 && data.ticketType.size() <= 60 &&
@@ -399,7 +400,9 @@ service cloud.firestore {
         (!('adminReplyBy' in data) || data.adminReplyBy == null || (data.adminReplyBy is string && data.adminReplyBy.size() <= 200)) &&
         (!('replies' in data) || (data.replies is list && data.replies.size() <= 100)) &&
         (!('unreadByUser' in data) || data.unreadByUser is bool) &&
-        (!('userLastReadAt' in data) || data.userLastReadAt == null || (data.userLastReadAt is string && data.userLastReadAt.size() <= 64));
+        (!('userLastReadAt' in data) || data.userLastReadAt == null || (data.userLastReadAt is string && data.userLastReadAt.size() <= 64)) &&
+        (!('adminUnread' in data) || data.adminUnread is bool) &&
+        (!('lastMessageBy' in data) || data.lastMessageBy in ['user', 'support']);
     }
 
     function isValidSupportMessage(data) {
@@ -476,7 +479,8 @@ service cloud.firestore {
       return data.keys().hasAll(['id', 'source', 'severity', 'message', 'status', 'timestamp']) &&
         data.keys().hasOnly([
           'id', 'source', 'severity', 'message', 'code', 'stack', 'context', 'url',
-          'userId', 'userName', 'userRole', 'userAgent', 'status', 'resolvedAt', 'resolvedBy', 'timestamp'
+          'userId', 'userName', 'userRole', 'userAgent', 'status', 'resolvedAt', 'resolvedBy', 'timestamp',
+          'seen'
         ]) &&
         data.id is string && data.id.size() >= 1 && data.id.size() <= 128 &&
         data.source in ['runtime', 'promise', 'react', 'firestore', 'network', 'auth'] &&
@@ -493,7 +497,8 @@ service cloud.firestore {
         data.status in ['open', 'resolved'] &&
         (!('resolvedAt' in data) || data.resolvedAt == null || (data.resolvedAt is string && data.resolvedAt.size() <= 64)) &&
         (!('resolvedBy' in data) || data.resolvedBy == null || (data.resolvedBy is string && data.resolvedBy.size() <= 200)) &&
-        data.timestamp is string && data.timestamp.size() >= 1 && data.timestamp.size() <= 64;
+        data.timestamp is string && data.timestamp.size() >= 1 && data.timestamp.size() <= 64 &&
+        (!('seen' in data) || data.seen is bool);
     }
 
     // -------------------------------------------------------------------------
@@ -761,14 +766,22 @@ service cloud.firestore {
         (isSupervisor() && existing().senderRole == 'supervisor') ||
         isOwnTicket(existing());
       allow create: if isValidId(ticketId) && isAuthenticated() && isValidSupportTicket(incoming()) && (
-        isAdmin() || isOwnTicket(incoming())
+        isAdmin() || (
+          isOwnTicket(incoming()) &&
+          (!('lastMessageBy' in incoming()) || incoming().lastMessageBy == 'user')
+        )
       );
       allow update: if isValidId(ticketId) && isAuthenticated() && isValidSupportTicket(incoming()) && (
         isAdmin() ||
         (isOwnTicket(existing()) &&
           incoming().senderId == existing().senderId &&
           incoming().senderRole == existing().senderRole &&
-          incoming().diff(existing()).affectedKeys().hasOnly(['replies', 'status', 'unreadByUser', 'userLastReadAt']))
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'replies', 'status', 'unreadByUser', 'userLastReadAt', 'adminUnread', 'lastMessageBy'
+          ]) &&
+          // A user can flag the ticket as unread for support, never clear it or pose as support.
+          (!('adminUnread' in incoming().diff(existing()).affectedKeys()) || incoming().adminUnread == true) &&
+          (!('lastMessageBy' in incoming().diff(existing()).affectedKeys()) || incoming().lastMessageBy == 'user'))
       );
       allow delete: if isValidId(ticketId) && isAdmin();
     }
@@ -804,7 +817,8 @@ service cloud.firestore {
       allow list: if isAdmin();
       allow create: if isValidId(errorId) && isAuthenticated() && isValidErrorLog(incoming()) &&
         incoming().id == errorId &&
-        incoming().status == 'open' && (
+        incoming().status == 'open' &&
+        (!('seen' in incoming()) || incoming().seen == false) && (
           isAdmin() ||
           !('userId' in incoming()) ||
           incoming().userId == null ||
@@ -813,7 +827,7 @@ service cloud.firestore {
       allow update: if isValidId(errorId) && isAdmin() && isValidErrorLog(incoming()) &&
         incoming().id == existing().id &&
         incoming().timestamp == existing().timestamp &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'resolvedAt', 'resolvedBy']);
+        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'resolvedAt', 'resolvedBy', 'seen']);
       allow delete: if isValidId(errorId) && isAdmin();
     }
   }

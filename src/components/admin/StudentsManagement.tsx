@@ -4,6 +4,7 @@ import { repository, subscribeToDataChanges } from '../../services/storageServic
 import { useToast } from '../../context/ToastContext';
 import { PointsAdjustmentModal } from './PointsAdjustmentModal';
 import { StudentPointsLogModal } from '../common/StudentPointsLogModal';
+import { WhatsAppIcon } from '../common/WhatsAppIcon';
 import { calculateAge } from '../../utils/dateUtils';
 import {
   Users,
@@ -28,20 +29,19 @@ import {
   LifeBuoy,
   CalendarDays,
   KeyRound,
-  ClipboardPaste,
   Copy,
   ChevronDown,
   ChevronUp,
+  SlidersHorizontal,
 } from 'lucide-react';
 import {
-  parseSingleStudentLine,
   isValidStudentIdFormat,
   stripInvisibleDirectionChars,
 } from '../../utils/studentPasteParser';
 
 import { hasMissingStudentData } from '../../utils/studentDataUtils';
 
-interface PendingTicketStudentAction {
+export interface PendingTicketStudentAction {
   ticketId: string;
   type: 'add' | 'delete';
   studentName: string;
@@ -56,7 +56,7 @@ interface StudentsManagementProps {
   onCancelTicketAction?: () => void;
 }
 
-type SortKey = 'name' | 'circle' | 'points' | 'status';
+type SortKey = 'name' | 'points';
 type SortDir = 'asc' | 'desc';
 
 const PAGE_SIZE = 25;
@@ -69,6 +69,19 @@ const normalizeArabicText = (text: string): string =>
     .replace(/ى/g, 'ي')
     .replace(/\s+/g, ' ')
     .toLowerCase();
+
+const formatWhatsAppHref = (phone: string): string => {
+  let normalized = phone.replace(/\D/g, '');
+  if (normalized.startsWith('00')) {
+    normalized = normalized.slice(2);
+  }
+  if (normalized.startsWith('05') && normalized.length === 10) {
+    normalized = `966${normalized.slice(1)}`;
+  } else if (normalized.startsWith('5') && normalized.length === 9) {
+    normalized = `966${normalized}`;
+  }
+  return `https://wa.me/${normalized}`;
+};
 
 export const StudentsManagement: React.FC<StudentsManagementProps> = ({
   adminUser,
@@ -111,6 +124,7 @@ export const StudentsManagement: React.FC<StudentsManagementProps> = ({
   const [editingStudent, setEditingStudent] = useState<Student | null>(null);
   const [inspectingStudent, setInspectingStudent] = useState<Student | null>(null);
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
+  const [isFilterSheetOpen, setIsFilterSheetOpen] = useState(false);
   const [pointsAdjustStudent, setPointsAdjustStudent] = useState<Student | null>(null);
   const [pointsLogStudent, setPointsLogStudent] = useState<Student | null>(null);
   const [deleteCandidate, setDeleteCandidate] = useState<Student | null>(null);
@@ -119,7 +133,6 @@ export const StudentsManagement: React.FC<StudentsManagementProps> = ({
 
   // Add/Edit Student Form State
   const [showOptionalDetails, setShowOptionalDetails] = useState(false);
-  const [smartPasteInput, setSmartPasteInput] = useState('');
   const [formUid, setFormUid] = useState('');
   const [isEditingUid, setIsEditingUid] = useState(false);
   const [isSavingStudent, setIsSavingStudent] = useState(false);
@@ -234,7 +247,6 @@ export const StudentsManagement: React.FC<StudentsManagementProps> = ({
   const resetForm = useCallback((prefillName = '') => {
     const defaultCircleId = repository.getCircles()[0]?.id || 'circle_othman';
     setShowOptionalDetails(false);
-    setSmartPasteInput('');
     setFormUid('');
     setIsEditingUid(false);
     setIsSavingStudent(false);
@@ -353,22 +365,6 @@ export const StudentsManagement: React.FC<StudentsManagementProps> = ({
       ) || null
     );
   }, [editingStudent, trimmedFormUid, students]);
-
-  const handleSmartPasteChange = (rawValue: string) => {
-    setSmartPasteInput(rawValue);
-    if (!rawValue.trim()) return;
-    const parsed = parseSingleStudentLine(rawValue, circles, formCircleId);
-    if (parsed.name) {
-      setFormName(parsed.name);
-      setFormFullNameQuad(parsed.name);
-    }
-    if (parsed.uid) {
-      setFormUid(parsed.uid);
-    }
-    if (parsed.detectedCircle && parsed.circleId) {
-      setFormCircleId(parsed.circleId);
-    }
-  };
 
   const handleCopyStudentUid = async (uid: string) => {
     try {
@@ -584,26 +580,14 @@ export const StudentsManagement: React.FC<StudentsManagementProps> = ({
       let cmp = 0;
       if (sortKey === 'name') {
         cmp = a.name.localeCompare(b.name, 'ar');
-      } else if (sortKey === 'circle') {
-        const infoA = circleInfoMap.get(a.circleId);
-        const infoB = circleInfoMap.get(b.circleId);
-        const primaryA = infoA?.teacherName || infoA?.name || '';
-        const primaryB = infoB?.teacherName || infoB?.name || '';
-        if (!primaryA && primaryB) return 1;
-        if (primaryA && !primaryB) return -1;
-        cmp =
-          primaryA.localeCompare(primaryB, 'ar') ||
-          (infoA?.name || '').localeCompare(infoB?.name || '', 'ar');
       } else if (sortKey === 'points') {
         cmp = a.currentPoints - b.currentPoints;
-      } else if (sortKey === 'status') {
-        cmp = Number(b.active) - Number(a.active);
       }
       const primaryCmp = sortDir === 'asc' ? cmp : -cmp;
       if (primaryCmp !== 0) return primaryCmp;
       return a.name.localeCompare(b.name, 'ar');
     });
-  }, [students, statusFilter, circleFilter, selectedFilterCircleIds, dataFilter, search, sortKey, sortDir, circleInfoMap]);
+  }, [students, statusFilter, circleFilter, selectedFilterCircleIds, dataFilter, search, sortKey, sortDir]);
 
   const duplicateNameKeys = useMemo(() => {
     const counts = new Map<string, number>();
@@ -618,6 +602,16 @@ export const StudentsManagement: React.FC<StudentsManagementProps> = ({
     return dups;
   }, [students]);
 
+  const activeStudentsCount = useMemo(
+    () => students.filter((s) => s.active).length,
+    [students]
+  );
+
+  const incompleteStudentsCount = useMemo(
+    () => students.filter((s) => hasMissingStudentData(s)).length,
+    [students]
+  );
+
   const totalCount = filteredAndSortedStudents.length;
   const totalPages = Math.max(1, Math.ceil(totalCount / PAGE_SIZE));
   const safePage = Math.min(currentPage, totalPages);
@@ -626,12 +620,28 @@ export const StudentsManagement: React.FC<StudentsManagementProps> = ({
   const rangeStart = totalCount === 0 ? 0 : startIndex + 1;
   const rangeEnd = Math.min(startIndex + PAGE_SIZE, totalCount);
 
+  const pageNumbers = useMemo(() => {
+    const pages: Array<number | 'ellipsis'> = [];
+    if (totalPages <= 7) {
+      for (let i = 1; i <= totalPages; i++) pages.push(i);
+      return pages;
+    }
+    pages.push(1);
+    if (safePage > 3) pages.push('ellipsis');
+    const start = Math.max(2, safePage - 1);
+    const end = Math.min(totalPages - 1, safePage + 1);
+    for (let i = start; i <= end; i++) pages.push(i);
+    if (safePage < totalPages - 2) pages.push('ellipsis');
+    pages.push(totalPages);
+    return pages;
+  }, [safePage, totalPages]);
+
   const renderSortIcon = (key: SortKey) => {
     if (sortKey !== key) return <ArrowUpDown className="w-3.5 h-3.5 text-slate-400" />;
     return sortDir === 'asc' ? (
-      <ArrowUp className="w-3.5 h-3.5 text-indigo-700" />
+      <ArrowUp className="w-3.5 h-3.5 text-indigo-800" />
     ) : (
-      <ArrowDown className="w-3.5 h-3.5 text-indigo-700" />
+      <ArrowDown className="w-3.5 h-3.5 text-indigo-800" />
     );
   };
 
@@ -660,8 +670,77 @@ export const StudentsManagement: React.FC<StudentsManagementProps> = ({
         </div>
       )}
 
-      {/* Top action & filter row */}
-      <div className="flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-2">
+      {/* Mobile Single-Row Search + Filters Sheet Trigger + Missing Data Chip */}
+      <div className="md:hidden space-y-2">
+        <div className="flex items-center gap-2">
+          <div className="relative flex-1 min-w-0">
+            <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="بحث باسم الطالب أو الهوية..."
+              className="w-full pr-9 pl-3 py-2 text-xs rounded-xl bg-white border border-slate-200 focus:outline-hidden focus:border-indigo-600 min-h-[42px]"
+            />
+          </div>
+          {(() => {
+            const activeSheetFilters =
+              (circleFilter !== 'all' ? 1 : 0) +
+              (statusFilter !== 'all' ? 1 : 0) +
+              (sortKey !== null ? 1 : 0);
+            return (
+              <button
+                type="button"
+                onClick={() => setIsFilterSheetOpen(true)}
+                className={`min-h-[42px] px-3 rounded-xl text-xs font-bold border inline-flex items-center gap-1.5 shrink-0 transition-colors cursor-pointer ${
+                  activeSheetFilters > 0
+                    ? 'bg-indigo-900 text-white border-indigo-900 shadow-xs'
+                    : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                }`}
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
+                <span>فلاتر</span>
+                {activeSheetFilters > 0 && (
+                  <span
+                    dir="ltr"
+                    className="px-1.5 py-0.2 rounded-md bg-white/20 text-white text-[10px] font-mono font-black tabular-nums"
+                  >
+                    {activeSheetFilters}
+                  </span>
+                )}
+              </button>
+            );
+          })()}
+        </div>
+
+        {/* Mobile Counter (Single Counter Only) + Visible Missing Data Filter Badge */}
+        <div className="flex items-center justify-between gap-2 px-0.5">
+          <span className="text-xs font-extrabold text-slate-800 tabular-nums">
+            {activeStudentsCount} نشط من {students.length}
+          </span>
+
+          <button
+            type="button"
+            onClick={() =>
+              setDataFilter((prev) => (prev === 'incomplete' ? 'all' : 'incomplete'))
+            }
+            aria-pressed={dataFilter === 'incomplete'}
+            className={`min-h-[34px] px-2.5 py-1 rounded-xl text-[11px] font-bold border inline-flex items-center gap-1 transition-colors whitespace-nowrap cursor-pointer ${
+              dataFilter === 'incomplete'
+                ? 'bg-indigo-900 text-white border-indigo-900 shadow-xs'
+                : incompleteStudentsCount > 0
+                ? 'bg-amber-50/90 text-amber-800 border-amber-200 hover:bg-amber-100/70'
+                : 'bg-white text-slate-400 border-slate-200'
+            }`}
+          >
+            <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+            <span className="tabular-nums">بيانات ناقصة ({incompleteStudentsCount})</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Desktop Top action & filter row */}
+      <div className="hidden md:flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-2">
         <div className="flex items-center gap-2 flex-1 flex-wrap">
           <div className="relative flex-1 min-w-[200px]">
             <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
@@ -694,18 +773,25 @@ export const StudentsManagement: React.FC<StudentsManagementProps> = ({
           >
             <option value="all">كل الحالات</option>
             <option value="active">النشطين فقط</option>
-            <option value="inactive">المعطلين فقط</option>
+            <option value="inactive">غير النشطين فقط</option>
           </select>
-          <select
-            value={dataFilter}
-            onChange={(e) => setDataFilter(e.target.value as any)}
-            aria-label="تصفية حسب اكتمال البيانات"
-            className="px-3 py-2 text-xs rounded-xl bg-white border border-slate-200 text-slate-700 min-h-[40px] cursor-pointer"
+          <button
+            type="button"
+            onClick={() =>
+              setDataFilter((prev) => (prev === 'incomplete' ? 'all' : 'incomplete'))
+            }
+            aria-pressed={dataFilter === 'incomplete'}
+            className={`min-h-[40px] px-3 py-2 rounded-xl text-xs font-bold border inline-flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer ${
+              dataFilter === 'incomplete'
+                ? 'bg-indigo-900 text-white border-indigo-900 shadow-xs'
+                : incompleteStudentsCount > 0
+                ? 'bg-amber-50/80 text-amber-800 border-amber-200 hover:bg-amber-100/70'
+                : 'bg-white text-slate-400 border-slate-200 hover:bg-slate-50'
+            }`}
           >
-            <option value="all">اكتمال البيانات: الكل</option>
-            <option value="incomplete">بيانات ناقصة فقط</option>
-            <option value="complete">بيانات مكتملة فقط</option>
-          </select>
+            <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+            <span className="tabular-nums">بيانات ناقصة ({incompleteStudentsCount})</span>
+          </button>
         </div>
 
         <button
@@ -718,12 +804,17 @@ export const StudentsManagement: React.FC<StudentsManagementProps> = ({
         </button>
       </div>
 
-      {/* Results Counter */}
-      <div className="flex items-center justify-between gap-2 text-xs text-slate-600 px-0.5">
-        <span className="font-bold tabular-nums">
-          عرض {rangeStart}–{rangeEnd} من أصل {totalCount} طالب
-          {totalCount !== students.length ? ` (إجمالي المسجلين: ${students.length})` : ''}
-        </span>
+      {/* Desktop Results Counter */}
+      <div className="hidden md:flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 px-0.5">
+        <div className="flex flex-wrap items-center gap-2 tabular-nums">
+          <span className="font-extrabold text-slate-800">
+            {activeStudentsCount} نشط من {students.length}
+          </span>
+          <span className="text-slate-300" aria-hidden="true">·</span>
+          <span className="text-slate-500 font-medium">
+            عرض {rangeStart}–{rangeEnd} من {totalCount}
+          </span>
+        </div>
         {(search || circleFilter !== 'all' || statusFilter !== 'all' || dataFilter !== 'all') && (
           <button
             type="button"
@@ -733,7 +824,7 @@ export const StudentsManagement: React.FC<StudentsManagementProps> = ({
               setStatusFilter('all');
               setDataFilter('all');
             }}
-            className="text-indigo-700 hover:text-indigo-950 font-bold cursor-pointer"
+            className="text-indigo-800 hover:text-indigo-950 font-bold cursor-pointer"
           >
             إعادة ضبط الفلاتر
           </button>
@@ -762,16 +853,7 @@ export const StudentsManagement: React.FC<StudentsManagementProps> = ({
                       {renderSortIcon('name')}
                     </button>
                   </th>
-                  <th className="py-2.5 px-3">
-                    <button
-                      type="button"
-                      onClick={() => handleSort('circle')}
-                      className="inline-flex items-center gap-1.5 hover:text-slate-900 cursor-pointer"
-                    >
-                      <span>المعلم والحلقة</span>
-                      {renderSortIcon('circle')}
-                    </button>
-                  </th>
+                  <th className="py-2.5 px-3">المعلم والحلقة</th>
                   <th className="py-2.5 px-3">
                     <button
                       type="button"
@@ -780,16 +862,6 @@ export const StudentsManagement: React.FC<StudentsManagementProps> = ({
                     >
                       <span>النقاط</span>
                       {renderSortIcon('points')}
-                    </button>
-                  </th>
-                  <th className="py-2.5 px-3">
-                    <button
-                      type="button"
-                      onClick={() => handleSort('status')}
-                      className="inline-flex items-center gap-1.5 hover:text-slate-900 cursor-pointer"
-                    >
-                      <span>الحالة</span>
-                      {renderSortIcon('status')}
                     </button>
                   </th>
                   <th className="py-2.5 px-2 w-12 text-center">
@@ -823,6 +895,12 @@ export const StudentsManagement: React.FC<StudentsManagementProps> = ({
                             <span className="font-extrabold text-slate-900 truncate">
                               {student.name}
                             </span>
+                            {!student.active && (
+                              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-slate-100 border border-slate-200 text-[10px] font-bold text-slate-600 shrink-0">
+                                <span className="w-1.5 h-1.5 rounded-full bg-slate-400" />
+                                <span>غير نشط</span>
+                              </span>
+                            )}
                             {isDuplicateName && (
                               <span
                                 className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-rose-50 border border-rose-200 text-[10px] font-mono font-bold text-rose-700 shrink-0"
@@ -863,32 +941,17 @@ export const StudentsManagement: React.FC<StudentsManagementProps> = ({
                         )}
                       </td>
 
-                      {/* النقاط */}
+                      {/* النقاط (بدون كلمة "نقطة" — الأصفار رمادي) */}
                       <td className="px-3 py-1.5 whitespace-nowrap">
                         <span
-                          className={`inline-flex items-center px-2.5 py-0.5 rounded-lg text-xs font-black tabular-nums border ${
+                          className={`inline-flex items-center px-2.5 py-0.5 rounded-lg text-xs font-black tabular-nums font-mono ${
                             isZero
-                              ? 'text-slate-500 bg-slate-100 border-slate-200'
-                              : 'text-teal-800 bg-teal-50 border-teal-200'
+                              ? 'text-slate-400 bg-transparent'
+                              : 'text-teal-800 bg-teal-50 border border-teal-200'
                           }`}
+                          dir="ltr"
                         >
-                          {student.currentPoints} نقطة
-                        </span>
-                      </td>
-
-                      {/* الحالة */}
-                      <td className="px-3 py-1.5 whitespace-nowrap">
-                        <span
-                          className={`inline-flex items-center gap-1.5 text-xs font-bold ${
-                            student.active ? 'text-emerald-700' : 'text-slate-500'
-                          }`}
-                        >
-                          <span
-                            className={`w-2 h-2 rounded-full ${
-                              student.active ? 'bg-emerald-500' : 'bg-slate-400'
-                            }`}
-                          />
-                          <span>{student.active ? 'نشط' : 'معطل'}</span>
+                          {student.currentPoints}
                         </span>
                       </td>
 
@@ -911,40 +974,12 @@ export const StudentsManagement: React.FC<StudentsManagementProps> = ({
             </table>
           </div>
 
-          {/* Mobile Quick Sort Bar (mirrors desktop sortable columns) */}
-          <div className="flex md:hidden flex-wrap items-center gap-1.5 px-0.5">
-            {(
-              [
-                { key: 'name' as SortKey, label: 'اسم الطالب' },
-                { key: 'circle' as SortKey, label: 'المعلم والحلقة' },
-                { key: 'points' as SortKey, label: 'النقاط' },
-                { key: 'status' as SortKey, label: 'الحالة' },
-              ] as const
-            ).map(({ key, label }) => {
-              const active = sortKey === key;
-              return (
-                <button
-                  key={key}
-                  type="button"
-                  onClick={() => handleSort(key)}
-                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-[11px] font-bold transition-colors cursor-pointer ${
-                    active
-                      ? 'bg-indigo-50 text-indigo-900 border-indigo-300'
-                      : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
-                  }`}
-                >
-                  <span>{label}</span>
-                  {renderSortIcon(key)}
-                </button>
-              );
-            })}
-          </div>
-
           {/* Mobile 2-Line Compact Cards */}
           <div className="md:hidden space-y-2">
             {paginatedStudents.map((student) => {
               const circleInfo = circleInfoMap.get(student.circleId);
               const guardianPhone = (student.guardianPhone || student.parentPhone || '').trim();
+              const whatsappHref = guardianPhone ? formatWhatsAppHref(guardianPhone) : '';
               const incomplete = hasMissingStudentData(student);
               const isZero = student.currentPoints === 0;
               const isDuplicateName = duplicateNameKeys.has(normalizeArabicText(student.name));
@@ -957,7 +992,7 @@ export const StudentsManagement: React.FC<StudentsManagementProps> = ({
                     !student.active ? 'bg-slate-50/70 opacity-75' : ''
                   }`}
                 >
-                  {/* Line 1: Name (+ missing data / inactive) + Points + ⋮ */}
+                  {/* Line 1: Name (+ missing data / inactive) + Points + 40px ⋮ */}
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2 min-w-0">
                       <span className="text-sm font-extrabold text-slate-900 truncate">
@@ -983,34 +1018,35 @@ export const StudentsManagement: React.FC<StudentsManagementProps> = ({
                       )}
                       {!student.active && (
                         <span className="text-[11px] font-bold text-slate-500 shrink-0">
-                          · معطل
+                          · غير نشط
                         </span>
                       )}
                     </div>
 
                     <div className="flex items-center gap-1 shrink-0">
                       <span
-                        className={`text-xs font-black tabular-nums px-2 py-0.5 rounded-lg border ${
+                        className={`text-xs font-black tabular-nums font-mono px-2 py-0.5 rounded-lg ${
                           isZero
-                            ? 'text-slate-500 bg-slate-100 border-slate-200'
-                            : 'text-teal-800 bg-teal-50 border-teal-200'
+                            ? 'text-slate-400'
+                            : 'text-teal-800 bg-teal-50 border border-teal-200'
                         }`}
+                        dir="ltr"
                       >
-                        {student.currentPoints} ن
+                        {student.currentPoints}
                       </span>
                       <button
                         type="button"
                         onClick={(e) => openRowMenu(e, student)}
                         aria-label={`إجراءات ${student.name}`}
-                        className="w-9 h-9 rounded-lg text-slate-500 hover:text-slate-900 hover:bg-slate-100 flex items-center justify-center cursor-pointer"
+                        className="w-10 h-10 rounded-xl text-slate-500 hover:text-slate-900 hover:bg-slate-100 flex items-center justify-center shrink-0 cursor-pointer"
                       >
                         <MoreVertical className="w-4 h-4" />
                       </button>
                     </div>
                   </div>
 
-                  {/* Line 2: Teacher (primary) + Circle (smaller) (+ Guardian Phone ONLY when present) */}
-                  <div className="flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 mt-0.5">
+                  {/* Line 2: Teacher + Circle (+ Guardian Phone as WhatsApp link) */}
+                  <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1 mt-0.5">
                     {circleInfo?.teacherName ? (
                       <>
                         <span className="text-[11px] font-bold text-slate-700">
@@ -1028,9 +1064,18 @@ export const StudentsManagement: React.FC<StudentsManagementProps> = ({
                     {guardianPhone && (
                       <>
                         <span className="text-[11px] text-slate-300">·</span>
-                        <span className="text-[11px] text-slate-500 tabular-nums font-mono" dir="ltr">
-                          {guardianPhone}
-                        </span>
+                        <a
+                          href={whatsappHref}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          onClick={(e) => e.stopPropagation()}
+                          dir="ltr"
+                          className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-700 hover:text-emerald-900 hover:underline tabular-nums font-mono py-0.5"
+                          aria-label={`مراسلة ولي أمر ${student.name} عبر واتساب`}
+                        >
+                          <WhatsAppIcon className="w-3.5 h-3.5 text-[#25D366] shrink-0" />
+                          <span>{guardianPhone}</span>
+                        </a>
                       </>
                     )}
                   </div>
@@ -1039,35 +1084,209 @@ export const StudentsManagement: React.FC<StudentsManagementProps> = ({
             })}
           </div>
 
-          {/* Pagination (25 rows/page) */}
+          {/* Numbered Pagination (25 rows/page) */}
           {totalPages > 1 && (
-            <div className="flex items-center justify-between gap-2 pt-1">
+            <nav
+              aria-label="ترقيم صفحات الطلاب"
+              className="flex flex-wrap items-center justify-between gap-2 pt-1.5"
+            >
               <button
                 type="button"
                 disabled={safePage <= 1}
                 onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
-                className="min-h-[40px] px-3 py-1.5 rounded-xl bg-white border border-slate-200 text-xs font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-1 cursor-pointer"
+                className="min-h-[38px] px-3 py-1.5 rounded-xl bg-white border border-slate-200 text-xs font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-1 cursor-pointer"
               >
                 <ChevronRight className="w-4 h-4" />
                 <span>السابق</span>
               </button>
 
-              <span className="text-xs font-bold text-slate-600 tabular-nums">
-                صفحة {safePage} من {totalPages}
-              </span>
+              <div className="flex items-center gap-1">
+                {pageNumbers.map((item, idx) =>
+                  item === 'ellipsis' ? (
+                    <span
+                      key={`ellipsis-${idx}`}
+                      className="px-1.5 text-xs font-bold text-slate-400 select-none"
+                    >
+                      …
+                    </span>
+                  ) : (
+                    <button
+                      key={item}
+                      type="button"
+                      onClick={() => setCurrentPage(item)}
+                      aria-current={item === safePage ? 'page' : undefined}
+                      className={`min-w-[34px] h-[34px] px-2 rounded-lg text-xs font-bold tabular-nums font-mono transition-colors cursor-pointer ${
+                        item === safePage
+                          ? 'bg-indigo-900 text-white shadow-xs'
+                          : 'bg-white border border-slate-200 text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+                      }`}
+                    >
+                      {item}
+                    </button>
+                  )
+                )}
+              </div>
 
               <button
                 type="button"
                 disabled={safePage >= totalPages}
                 onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
-                className="min-h-[40px] px-3 py-1.5 rounded-xl bg-white border border-slate-200 text-xs font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-1 cursor-pointer"
+                className="min-h-[38px] px-3 py-1.5 rounded-xl bg-white border border-slate-200 text-xs font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-1 cursor-pointer"
               >
                 <span>التالي</span>
                 <ChevronLeft className="w-4 h-4" />
               </button>
-            </div>
+            </nav>
           )}
         </>
+      )}
+
+      {/* Mobile Floating "+" Action Button to Add Student */}
+      <button
+        type="button"
+        onClick={handleOpenAdd}
+        aria-label="إضافة طالب جديد"
+        className="md:hidden fixed bottom-20 left-4 z-30 w-14 h-14 rounded-2xl bg-indigo-900 hover:bg-indigo-950 active:scale-95 text-white shadow-lg shadow-indigo-950/25 flex items-center justify-center transition-transform cursor-pointer"
+      >
+        <Plus className="w-6 h-6" />
+      </button>
+
+      {/* Mobile Filters & Sort Bottom Sheet */}
+      {isFilterSheetOpen && (
+        <div
+          className="md:hidden fixed inset-0 z-50 flex items-end bg-slate-950/55 backdrop-blur-xs animate-fade-in"
+          onClick={() => setIsFilterSheetOpen(false)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="تصفية وترتيب الطلاب"
+            onClick={(e) => e.stopPropagation()}
+            className="w-full bg-white rounded-t-3xl border-t border-slate-200 shadow-2xl px-4 pt-2 pb-6 space-y-4 max-h-[82vh] overflow-y-auto text-right"
+          >
+            <div className="w-10 h-1.5 bg-slate-300 rounded-full mx-auto my-1.5" />
+
+            <div className="flex items-center justify-between pb-2 border-b border-slate-100">
+              <div className="flex items-center gap-2">
+                <SlidersHorizontal className="w-4 h-4 text-indigo-800" />
+                <h3 className="text-sm font-extrabold text-slate-900">تصفية وترتيب الطلاب</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsFilterSheetOpen(false)}
+                aria-label="إغلاق"
+                className="w-9 h-9 rounded-xl text-slate-400 hover:bg-slate-100 hover:text-slate-700 flex items-center justify-center cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {/* Circles / Teacher Filter */}
+            <div className="space-y-1.5">
+              <label className="block text-xs font-bold text-slate-700">الحلقة / المعلم</label>
+              <select
+                value={circleFilter}
+                onChange={(e) => setCircleFilter(e.target.value)}
+                className="w-full px-3 py-2.5 text-xs font-semibold rounded-xl bg-slate-50 border border-slate-200 text-slate-800 min-h-[44px]"
+              >
+                <option value="all">كل الحلقات</option>
+                {teacherFilterOptions.map((opt) => (
+                  <option key={opt.key} value={opt.key}>
+                    {opt.teacherName}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {/* Status Filter */}
+            <div className="space-y-1.5">
+              <span className="block text-xs font-bold text-slate-700">الحالة</span>
+              <div className="grid grid-cols-3 gap-1.5 bg-slate-100 p-1 rounded-xl border border-slate-200">
+                {(
+                  [
+                    { value: 'all', label: 'الكل' },
+                    { value: 'active', label: 'النشطون' },
+                    { value: 'inactive', label: 'غير النشطين' },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    onClick={() => setStatusFilter(opt.value)}
+                    className={`min-h-[38px] rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+                      statusFilter === opt.value
+                        ? 'bg-indigo-900 text-white shadow-xs'
+                        : 'text-slate-600 hover:bg-white'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Sort Options */}
+            <div className="space-y-1.5">
+              <span className="block text-xs font-bold text-slate-700">الترتيب</span>
+              <div className="grid grid-cols-2 gap-1.5">
+                {(
+                  [
+                    { key: null, dir: 'asc' as SortDir, label: 'الافتراضي' },
+                    { key: 'name' as SortKey, dir: 'asc' as SortDir, label: 'الاسم (أ ← ي)' },
+                    { key: 'name' as SortKey, dir: 'desc' as SortDir, label: 'الاسم (ي ← أ)' },
+                    { key: 'points' as SortKey, dir: 'desc' as SortDir, label: 'الأعلى نقاطاً' },
+                    { key: 'points' as SortKey, dir: 'asc' as SortDir, label: 'الأقل نقاطاً' },
+                  ] as const
+                ).map((opt) => {
+                  const active =
+                    sortKey === opt.key && (opt.key === null || sortDir === opt.dir);
+                  return (
+                    <button
+                      key={opt.label}
+                      type="button"
+                      onClick={() => {
+                        setSortKey(opt.key);
+                        setSortDir(opt.dir);
+                      }}
+                      className={`min-h-[40px] px-3 rounded-xl text-xs font-bold border transition-colors cursor-pointer ${
+                        active
+                          ? 'bg-indigo-900 text-white border-indigo-900'
+                          : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Sheet Footer */}
+            <div className="flex items-center gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setIsFilterSheetOpen(false)}
+                className="flex-1 min-h-[44px] rounded-xl bg-indigo-900 hover:bg-indigo-950 text-white font-bold text-xs cursor-pointer"
+              >
+                عرض النتائج ({totalCount})
+              </button>
+              {(circleFilter !== 'all' || statusFilter !== 'all' || sortKey !== null) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCircleFilter('all');
+                    setStatusFilter('all');
+                    setSortKey(null);
+                    setSortDir('asc');
+                  }}
+                  className="px-4 min-h-[44px] rounded-xl bg-slate-100 text-slate-700 font-bold text-xs hover:bg-slate-200 cursor-pointer"
+                >
+                  إعادة ضبط
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Floating ⋮ Action Menu (Fixed Viewport Position to prevent clipping) */}
@@ -1424,23 +1643,6 @@ export const StudentsManagement: React.FC<StudentsManagementProps> = ({
             </div>
 
             <form onSubmit={handleSaveStudent} className="space-y-3 overflow-y-auto flex-1 pr-0.5 pl-0.5">
-                {/* Smart Paste Bar (Add mode only) */}
-                {!editingStudent && (
-                  <div className="p-3 rounded-2xl bg-indigo-50/70 border border-indigo-200/80 space-y-1.5">
-                    <label className="flex items-center gap-1.5 text-xs font-extrabold text-indigo-950">
-                      <ClipboardPaste className="w-3.5 h-3.5 text-indigo-700 shrink-0" />
-                      <span>لصق سريع للتعبئة التلقائية (اختياري)</span>
-                    </label>
-                    <input
-                      type="text"
-                      value={smartPasteInput}
-                      onChange={(e) => handleSmartPasteChange(e.target.value)}
-                      placeholder="الصق هنا: اسم الطالب + الحلقة + UID ليتم تعبئة الحقول تلقائياً"
-                      className="w-full px-3 py-2 text-xs rounded-xl border border-indigo-200 bg-white focus:outline-hidden focus:border-indigo-700 min-h-[40px]"
-                    />
-                  </div>
-                )}
-
                 {/* Edit Mode: UID Row with Copy & Link/Relink option */}
                 {editingStudent && (
                   <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 text-xs space-y-2">

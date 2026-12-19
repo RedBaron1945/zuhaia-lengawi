@@ -1,591 +1,828 @@
-import React, { useState, useEffect } from 'react';
-import { repository, subscribeToDataChanges } from '../../services/storageService';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { ErrorLog, ErrorLogSource, User } from '../../types';
+import { repository, subscribeToDataChanges } from '../../services/storageService';
+import { getErrorGroupKey, isErrorLogUnseen } from '../../services/adminNotifications';
+import { useToast } from '../../context/ToastContext';
+import { ConfirmationModal } from '../common/ConfirmationModal';
 import {
-  Search,
-  RefreshCw,
-  Trash2,
-  X,
   CheckCircle2,
-  RotateCcw,
-  AlertTriangle,
-  AlertCircle,
+  Trash2,
+  RefreshCw,
+  Search,
   ChevronDown,
   ChevronUp,
-  Copy,
-  Check,
-  ShieldCheck,
+  RotateCcw,
+  MoreVertical,
 } from 'lucide-react';
-import { formatHijriDateTime } from '../../utils/dateUtils';
-import { ConfirmationModal } from '../common/ConfirmationModal';
-import { useToast } from '../../context/ToastContext';
 
 interface ErrorLogsViewProps {
-  currentUser?: User;
+  adminUser: User;
+  focusedErrorId?: string | null;
+  onClearFocusedError?: () => void;
 }
 
 const SOURCE_LABELS: Record<ErrorLogSource, string> = {
-  firestore: 'قاعدة البيانات',
-  runtime: 'خطأ برمجي',
-  promise: 'عملية غير مكتملة',
-  react: 'واجهة المستخدم',
-  auth: 'المصادقة',
-  network: 'الشبكة',
+  firestore: 'Firestore',
+  auth: 'Auth',
+  runtime: 'Runtime',
+  promise: 'Promise',
+  react: 'React',
+  network: 'Network',
 };
 
 const ROLE_LABELS: Record<string, string> = {
-  admin: 'الدعم الفني',
-  supervisor: 'مدير المجمع',
-  teacher: 'معلم',
   student: 'طالب',
-  guest: 'زائر',
+  teacher: 'معلم',
+  supervisor: 'المشرف العام',
+  admin: 'الدعم الفني',
 };
 
-export const ErrorLogsView: React.FC<ErrorLogsViewProps> = ({ currentUser }) => {
+const formatDateTime = (iso: string) => {
+  try {
+    return new Date(iso).toLocaleString('ar-SA-u-nu-latn', {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  } catch {
+    return iso;
+  }
+};
+
+const getDisplayErrorUrl = (rawUrl?: string): string | null => {
+  const trimmed = (rawUrl || '').trim();
+  if (!trimmed || trimmed === '/') return null;
+  try {
+    if (/^https?:\/\//i.test(trimmed)) {
+      const parsed = new URL(trimmed);
+      const path = `${parsed.pathname || '/'}${parsed.search || ''}${parsed.hash || ''}`;
+      return path === '/' ? null : path;
+    }
+  } catch {
+    // ignore malformed URL
+  }
+  return trimmed;
+};
+
+interface GroupedErrorItem {
+  groupKey: string;
+  latest: ErrorLog;
+  logs: ErrorLog[];
+  count: number;
+  resolved: boolean;
+  hasUnseen: boolean;
+  unseenIds: string[];
+  source: ErrorLogSource;
+  affectedUsers: string[];
+}
+
+export const ErrorLogsView: React.FC<ErrorLogsViewProps> = ({
+  adminUser,
+  focusedErrorId,
+  onClearFocusedError,
+}) => {
+  const [logs, setLogs] = useState<ErrorLog[]>(() => repository.getErrorLogs());
+  const [statusFilter, setStatusFilter] = useState<'open' | 'resolved' | 'all'>('open');
+  const [sourceFilter, setSourceFilter] = useState<string>('all');
   const [search, setSearch] = useState('');
-  const [sourceFilter, setSourceFilter] = useState<'all' | ErrorLogSource>('all');
-  const [statusFilter, setStatusFilter] = useState<'all' | 'open' | 'resolved'>('all');
-  const [expandedId, setExpandedId] = useState<string | null>(null);
-  const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [refreshing, setRefreshing] = useState(false);
-  const [loadingMore, setLoadingMore] = useState(false);
-  const [busyId, setBusyId] = useState<string | null>(null);
-  const [deleteTarget, setDeleteTarget] = useState<ErrorLog | null>(null);
-  const [clearMode, setClearMode] = useState<'resolved' | 'all' | null>(null);
-  const [, setTick] = useState(0);
+  const [expandedKeys, setExpandedKeys] = useState<Record<string, boolean>>({});
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [isLoadingMore, setIsLoadingMore] = useState(false);
+  const [hasMoreLogs, setHasMoreLogs] = useState<boolean>(() =>
+    repository.hasMoreErrorLogs()
+  );
+
+  // Overflow ⋮ menus & confirmation modals
+  const [toolbarMenuOpen, setToolbarMenuOpen] = useState(false);
+  const [openRowMenuKey, setOpenRowMenuKey] = useState<string | null>(null);
+  const toolbarMenuRef = useRef<HTMLDivElement>(null);
+  const rowMenuRef = useRef<HTMLDivElement>(null);
+
+  const [confirmAction, setConfirmAction] = useState<
+    | { type: 'delete_group'; group: GroupedErrorItem }
+    | { type: 'clear_resolved' }
+    | { type: 'clear_all' }
+    | null
+  >(null);
+  const [isConfirmLoading, setIsConfirmLoading] = useState(false);
+
   const { showToast } = useToast();
 
   useEffect(() => {
-    void repository.refreshErrorLogs(false);
     const unsub = subscribeToDataChanges(() => {
-      setTick((t) => t + 1);
+      setLogs(repository.getErrorLogs());
+      setHasMoreLogs(repository.hasMoreErrorLogs());
+    });
+    void repository.refreshErrorLogs(false).then(() => {
+      setLogs(repository.getErrorLogs());
+      setHasMoreLogs(repository.hasMoreErrorLogs());
     });
     return unsub;
   }, []);
 
-  const logs = repository.getErrorLogs();
-  const hasMoreLogs = repository.hasMoreErrorLogs();
+  useEffect(() => {
+    if (!toolbarMenuOpen && !openRowMenuKey) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (
+        toolbarMenuOpen &&
+        toolbarMenuRef.current &&
+        !toolbarMenuRef.current.contains(e.target as Node)
+      ) {
+        setToolbarMenuOpen(false);
+      }
+      if (
+        openRowMenuKey &&
+        rowMenuRef.current &&
+        !rowMenuRef.current.contains(e.target as Node)
+      ) {
+        setOpenRowMenuKey(null);
+      }
+    };
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setToolbarMenuOpen(false);
+        setOpenRowMenuKey(null);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('keydown', handleKey);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('keydown', handleKey);
+    };
+  }, [toolbarMenuOpen, openRowMenuKey]);
 
-  const openCount = logs.filter((l) => l.status === 'open').length;
-  const resolvedCount = logs.filter((l) => l.status === 'resolved').length;
+  const openCount = useMemo(
+    () => logs.filter((l) => l.status !== 'resolved').length,
+    [logs]
+  );
+  const resolvedCount = useMemo(
+    () => logs.filter((l) => l.status === 'resolved').length,
+    [logs]
+  );
 
-  const filteredLogs = logs.filter((log) => {
-    if (sourceFilter !== 'all' && log.source !== sourceFilter) return false;
-    if (statusFilter !== 'all' && log.status !== statusFilter) return false;
-    if (search.trim()) {
-      const q = search.trim().toLowerCase();
-      const haystack = [
-        log.message,
-        log.code,
-        log.context,
-        log.userName,
-        log.url,
-        log.stack,
-      ]
-        .filter(Boolean)
-        .join(' ')
-        .toLowerCase();
-      if (!haystack.includes(q)) return false;
+  const groupedErrors = useMemo<GroupedErrorItem[]>(() => {
+    const q = search.trim().toLowerCase();
+    const filtered = logs.filter((log) => {
+      const isResolved = log.status === 'resolved';
+      if (statusFilter === 'open' && isResolved) return false;
+      if (statusFilter === 'resolved' && !isResolved) return false;
+      if (sourceFilter !== 'all' && log.source !== sourceFilter) return false;
+      if (q) {
+        const hay = `${log.message} ${log.code || ''} ${log.userName || ''} ${log.url || ''} ${log.stack || ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    const map = new Map<string, ErrorLog[]>();
+    filtered.forEach((log) => {
+      const isResolved = log.status === 'resolved';
+      const key = `${getErrorGroupKey(log)}::${isResolved ? '1' : '0'}`;
+      const bucket = map.get(key);
+      if (bucket) {
+        bucket.push(log);
+      } else {
+        map.set(key, [log]);
+      }
+    });
+
+    const result: GroupedErrorItem[] = [];
+    map.forEach((bucket, groupKey) => {
+      const sorted = [...bucket].sort(
+        (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
+      );
+      const unseenIds = sorted.filter((l) => isErrorLogUnseen(l)).map((l) => l.id);
+      const users = Array.from(
+        new Set(sorted.map((l) => (l.userName || '').trim()).filter(Boolean))
+      );
+      result.push({
+        groupKey,
+        latest: sorted[0],
+        logs: sorted,
+        count: sorted.length,
+        resolved: sorted[0].status === 'resolved',
+        hasUnseen: unseenIds.length > 0,
+        unseenIds,
+        source: sorted[0].source,
+        affectedUsers: users,
+      });
+    });
+
+    // Unseen groups first, then newest timestamp
+    return result.sort((a, b) => {
+      if (a.hasUnseen !== b.hasUnseen) return a.hasUnseen ? -1 : 1;
+      return (
+        new Date(b.latest.timestamp).getTime() - new Date(a.latest.timestamp).getTime()
+      );
+    });
+  }, [logs, statusFilter, sourceFilter, search]);
+
+  // Focus & expand specific error group when navigated from Bell / Toast
+  useEffect(() => {
+    if (!focusedErrorId) return;
+    const matchLog = logs.find((l) => l.id === focusedErrorId);
+    if (matchLog) {
+      const isResolved = matchLog.status === 'resolved';
+      setStatusFilter(isResolved ? 'resolved' : 'open');
+      setSourceFilter('all');
+      setSearch('');
+      const key = `${getErrorGroupKey(matchLog)}::${isResolved ? '1' : '0'}`;
+      setExpandedKeys((prev) => ({ ...prev, [key]: true }));
+
+      const sameGroupIds = logs
+        .filter(
+          (l) =>
+            getErrorGroupKey(l) === getErrorGroupKey(matchLog) &&
+            isErrorLogUnseen(l)
+        )
+        .map((l) => l.id);
+      if (sameGroupIds.length > 0) {
+        void repository.markErrorLogsSeen(sameGroupIds);
+      }
     }
-    return true;
-  });
+    onClearFocusedError?.();
+  }, [focusedErrorId, logs, onClearFocusedError]);
 
-  const handleManualRefresh = async () => {
-    setRefreshing(true);
-    await repository.refreshErrorLogs(true);
-    setTick((t) => t + 1);
-    setRefreshing(false);
-  };
-
-  const handleLoadOlder = async () => {
-    if (loadingMore) return;
-    setLoadingMore(true);
-    const res = await repository.loadOlderErrorLogs();
-    setTick((t) => t + 1);
-    setLoadingMore(false);
-    if (res.loadedCount === 0 && !res.hasMore) {
-      showToast('تم عرض جميع سجلات الأخطاء المحفوظة بالكامل.', 'info');
-    }
-  };
-
-  const handleToggleStatus = async (log: ErrorLog) => {
-    if (busyId) return;
-    setBusyId(log.id);
-    const nextStatus = log.status === 'open' ? 'resolved' : 'open';
-    const actorName = currentUser?.role === 'admin' ? 'الدعم الفني' : currentUser?.name || 'الدعم الفني';
-    const res = await repository.updateErrorLogStatus(log.id, nextStatus, actorName);
-    showToast(res.message, res.success ? 'success' : 'error');
-    setBusyId(null);
-  };
-
-  const handleConfirmDeleteSingle = async () => {
-    if (!deleteTarget) return;
-    const targetId = deleteTarget.id;
-    setDeleteTarget(null);
-    setBusyId(targetId);
-    const res = await repository.deleteErrorLog(targetId);
-    showToast(res.message, res.success ? 'info' : 'error');
-    setBusyId(null);
-  };
-
-  const handleConfirmClear = async () => {
-    if (!clearMode) return;
-    const mode = clearMode;
-    setClearMode(null);
-    setRefreshing(true);
-    const res = await repository.clearErrorLogs(mode);
-    showToast(res.message, res.success ? 'info' : 'error');
-    setRefreshing(false);
-  };
-
-  const handleCopyDetails = async (log: ErrorLog) => {
-    const payload = [
-      `ID: ${log.id}`,
-      `Time: ${log.timestamp}`,
-      `Source: ${log.source} | Severity: ${log.severity} | Status: ${log.status}`,
-      log.code ? `Code: ${log.code}` : '',
-      `Message: ${log.message}`,
-      log.context ? `Context: ${log.context}` : '',
-      log.url ? `URL: ${log.url}` : '',
-      log.userName ? `User: ${log.userName} (${log.userRole || 'guest'}) ${log.userId || ''}` : '',
-      log.userAgent ? `User-Agent: ${log.userAgent}` : '',
-      log.stack ? `\nStack:\n${log.stack}` : '',
-    ]
-      .filter(Boolean)
-      .join('\n');
-
+  const handleRefresh = async () => {
+    setIsRefreshing(true);
     try {
-      await navigator.clipboard.writeText(payload);
-      setCopiedId(log.id);
-      showToast('تم نسخ تفاصيل الخطأ بنجاح.', 'success');
-      setTimeout(() => setCopiedId((prev) => (prev === log.id ? null : prev)), 2000);
-    } catch {
-      showToast('تعذر النسخ التلقائي — يرجى تحديد النص ونسخه يدوياً.', 'error');
+      await repository.refreshErrorLogs(true);
+      setLogs(repository.getErrorLogs());
+      setHasMoreLogs(repository.hasMoreErrorLogs());
+      showToast('تم تحديث سجلات الأخطاء من الخادم', 'success');
+    } finally {
+      setIsRefreshing(false);
+    }
+  };
+
+  const handleLoadMore = async () => {
+    if (isLoadingMore) return;
+    setIsLoadingMore(true);
+    try {
+      const res = await repository.loadOlderErrorLogs();
+      setLogs(repository.getErrorLogs());
+      setHasMoreLogs(res.hasMore);
+      if (res.loadedCount === 0) {
+        showToast('لا توجد سجلات أقدم على الخادم', 'info');
+      }
+    } finally {
+      setIsLoadingMore(false);
+    }
+  };
+
+  const handleToggleResolveGroup = async (group: GroupedErrorItem) => {
+    const nextStatus = group.resolved ? 'open' : 'resolved';
+    await Promise.all(
+      group.logs.map((item) =>
+        repository.updateErrorLogStatus(item.id, nextStatus, adminUser.name)
+      )
+    );
+    if (group.unseenIds.length > 0) {
+      await repository.markErrorLogsSeen(group.unseenIds);
+    }
+    setLogs(repository.getErrorLogs());
+    showToast(
+      nextStatus === 'resolved'
+        ? group.count > 1
+          ? `تم تحديد ${group.count} تكرارات كمحلولة`
+          : 'تم تحديد الخطأ كمحلول'
+        : 'تمت إعادة فتح الخطأ',
+      'success'
+    );
+  };
+
+  const handleExecuteConfirm = async () => {
+    if (!confirmAction || isConfirmLoading) return;
+    setIsConfirmLoading(true);
+    try {
+      if (confirmAction.type === 'delete_group') {
+        await Promise.all(
+          confirmAction.group.logs.map((item) => repository.deleteErrorLog(item.id))
+        );
+        setLogs(repository.getErrorLogs());
+        showToast(
+          confirmAction.group.count > 1
+            ? `تم حذف ${confirmAction.group.count} سجلات مطابقة`
+            : 'تم حذف سجل الخطأ',
+          'info'
+        );
+      } else if (confirmAction.type === 'clear_resolved') {
+        const res = await repository.clearErrorLogs('resolved');
+        setLogs(repository.getErrorLogs());
+        showToast(res.message, res.success ? 'success' : 'error');
+      } else if (confirmAction.type === 'clear_all') {
+        const res = await repository.clearErrorLogs('all');
+        setLogs(repository.getErrorLogs());
+        showToast(res.message, res.success ? 'success' : 'error');
+      }
+      setConfirmAction(null);
+    } finally {
+      setIsConfirmLoading(false);
+    }
+  };
+
+  const toggleExpandGroup = (group: GroupedErrorItem) => {
+    const willExpand = !expandedKeys[group.groupKey];
+    setExpandedKeys((prev) => ({ ...prev, [group.groupKey]: willExpand }));
+    if (willExpand && group.unseenIds.length > 0) {
+      void repository.markErrorLogsSeen(group.unseenIds).then(() => {
+        setLogs(repository.getErrorLogs());
+      });
     }
   };
 
   return (
-    <div className="space-y-3">
-      {/* Compact Summary Strip */}
-      <div className="grid grid-cols-3 gap-2">
-        <button
-          type="button"
-          onClick={() => setStatusFilter('open')}
-          className={`p-3 rounded-2xl border text-right transition-colors cursor-pointer ${
-            statusFilter === 'open'
-              ? 'bg-rose-50 border-rose-300'
-              : 'bg-white border-slate-200 hover:bg-slate-50'
-          }`}
-        >
-          <span className="block text-[11px] font-bold text-slate-500">أخطاء مفتوحة</span>
-          <span
-            className={`block text-lg font-black tabular-nums font-mono mt-0.5 ${
-              openCount > 0 ? 'text-rose-600' : 'text-emerald-600'
+    <div className="space-y-3.5">
+      {/* Summary & Filter Strip: Mobile Full-Width Search Row + Select & ⋮ Row (No Orphan Wrap) */}
+      <div className="bg-white rounded-2xl p-3 border border-slate-200 shadow-2xs flex flex-col md:flex-row md:items-center md:justify-between gap-2.5">
+        <div className="grid grid-cols-3 md:inline-flex items-center gap-1 bg-slate-100 p-1 rounded-xl border border-slate-200 w-full md:w-auto">
+          <button
+            type="button"
+            onClick={() => setStatusFilter('open')}
+            className={`px-2.5 md:px-3 py-1.5 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+              statusFilter === 'open'
+                ? 'bg-indigo-900 text-white shadow-xs'
+                : 'text-slate-600 hover:bg-white hover:text-slate-900'
             }`}
           >
-            {openCount}
-          </span>
-        </button>
+            <span>مفتوحة</span>
+            <span
+              className={`font-mono font-black tabular-nums text-[11px] ${
+                statusFilter === 'open'
+                  ? openCount > 0
+                    ? 'text-rose-200'
+                    : 'text-indigo-200'
+                  : openCount > 0
+                  ? 'text-rose-600'
+                  : 'text-slate-400'
+              }`}
+            >
+              ({openCount})
+            </span>
+          </button>
 
-        <button
-          type="button"
-          onClick={() => setStatusFilter('resolved')}
-          className={`p-3 rounded-2xl border text-right transition-colors cursor-pointer ${
-            statusFilter === 'resolved'
-              ? 'bg-emerald-50 border-emerald-300'
-              : 'bg-white border-slate-200 hover:bg-slate-50'
-          }`}
-        >
-          <span className="block text-[11px] font-bold text-slate-500">تم حلها</span>
-          <span className="block text-lg font-black tabular-nums font-mono text-emerald-700 mt-0.5">
-            {resolvedCount}
-          </span>
-        </button>
+          <button
+            type="button"
+            onClick={() => setStatusFilter('resolved')}
+            className={`px-2.5 md:px-3 py-1.5 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+              statusFilter === 'resolved'
+                ? 'bg-indigo-900 text-white shadow-xs'
+                : 'text-slate-600 hover:bg-white hover:text-slate-900'
+            }`}
+          >
+            <span>محلولة</span>
+            <span
+              className={`font-mono font-black tabular-nums text-[11px] ${
+                statusFilter === 'resolved'
+                  ? 'text-indigo-200'
+                  : resolvedCount > 0
+                  ? 'text-slate-600'
+                  : 'text-slate-400'
+              }`}
+            >
+              ({resolvedCount})
+            </span>
+          </button>
 
-        <button
-          type="button"
-          onClick={() => setStatusFilter('all')}
-          className={`p-3 rounded-2xl border text-right transition-colors cursor-pointer ${
-            statusFilter === 'all'
-              ? 'bg-indigo-50 border-indigo-300'
-              : 'bg-white border-slate-200 hover:bg-slate-50'
-          }`}
-        >
-          <span className="block text-[11px] font-bold text-slate-500">إجمالي السجلات</span>
-          <span className="block text-lg font-black tabular-nums font-mono text-slate-900 mt-0.5">
-            {logs.length}
-          </span>
-        </button>
-      </div>
-
-      {/* Filters & Controls */}
-      <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2">
-        <div className="relative flex-1">
-          <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
-          <input
-            type="text"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="بحث في الرسالة، الرمز، المستخدم، أو المسار..."
-            className="w-full pr-9 pl-3 py-2 text-xs rounded-xl bg-white border border-slate-200 focus:outline-hidden focus:border-indigo-600 min-h-[40px]"
-          />
+          <button
+            type="button"
+            onClick={() => setStatusFilter('all')}
+            className={`px-2.5 md:px-3 py-1.5 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+              statusFilter === 'all'
+                ? 'bg-indigo-900 text-white shadow-xs'
+                : 'text-slate-600 hover:bg-white hover:text-slate-900'
+            }`}
+          >
+            <span>الكل</span>
+            <span
+              className={`font-mono font-black tabular-nums text-[11px] ${
+                statusFilter === 'all'
+                  ? 'text-indigo-200'
+                  : logs.length > 0
+                  ? 'text-slate-600'
+                  : 'text-slate-400'
+              }`}
+            >
+              ({logs.length})
+            </span>
+          </button>
         </div>
 
-        <select
-          value={sourceFilter}
-          onChange={(e) => setSourceFilter(e.target.value as 'all' | ErrorLogSource)}
-          aria-label="تصفية حسب مصدر الخطأ"
-          className="px-3 py-2 text-xs rounded-xl bg-white border border-slate-200 text-slate-700 min-h-[40px] cursor-pointer"
-        >
-          <option value="all">كل المصادر</option>
-          <option value="firestore">قاعدة البيانات</option>
-          <option value="runtime">خطأ برمجي</option>
-          <option value="promise">عملية غير مكتملة</option>
-          <option value="react">واجهة المستخدم</option>
-          <option value="auth">المصادقة</option>
-          <option value="network">الشبكة</option>
-        </select>
+        {/* Search (Row 1 full width on mobile) + Source Select & ⋮ Menu (Row 2 nowrap on mobile) */}
+        <div className="flex flex-col md:flex-row md:items-center gap-2 w-full md:w-auto md:justify-end">
+          <div className="relative w-full md:w-52">
+            <Search className="w-3.5 h-3.5 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="بحث في الأخطاء..."
+              className="w-full pr-8 pl-3 py-2 md:py-1.5 text-xs rounded-xl bg-slate-50 border border-slate-200 focus:bg-white focus:border-indigo-500 focus:outline-hidden min-h-[40px] md:min-h-[36px]"
+            />
+          </div>
 
-        <select
-          value={statusFilter}
-          onChange={(e) => setStatusFilter(e.target.value as 'all' | 'open' | 'resolved')}
-          aria-label="تصفية حسب حالة الخطأ"
-          className="px-3 py-2 text-xs rounded-xl bg-white border border-slate-200 text-slate-700 min-h-[40px] cursor-pointer"
-        >
-          <option value="all">كل الحالات</option>
-          <option value="open">مفتوحة فقط</option>
-          <option value="resolved">المحلولة فقط</option>
-        </select>
+          <div className="flex items-center gap-2 w-full md:w-auto flex-nowrap">
+            <select
+              value={sourceFilter}
+              onChange={(e) => setSourceFilter(e.target.value)}
+              aria-label="تصفية حسب النوع"
+              className="flex-1 md:flex-initial min-w-0 px-3 md:px-2.5 py-2 md:py-1.5 text-xs rounded-xl bg-slate-50 border border-slate-200 text-slate-700 min-h-[40px] md:min-h-[36px] cursor-pointer"
+            >
+              <option value="all">كل الأنواع</option>
+              {Object.entries(SOURCE_LABELS).map(([key, label]) => (
+                <option key={key} value={key}>
+                  {label}
+                </option>
+              ))}
+            </select>
 
-        <button
-          type="button"
-          onClick={() => void handleManualRefresh()}
-          disabled={refreshing}
-          className="px-3 py-2 rounded-xl bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer min-h-[40px] shrink-0"
-          title="تحديث سجلات الأخطاء من قاعدة البيانات"
-        >
-          <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
-          <span>تحديث</span>
-        </button>
+            {/* ⋮ Overflow Menu (Refresh + Clear Resolved + Clear All inside ⋮) */}
+            <div className="relative shrink-0" ref={toolbarMenuRef}>
+              <button
+                type="button"
+                onClick={() => setToolbarMenuOpen((prev) => !prev)}
+                aria-label="خيارات تحديث ومسح السجلات"
+                aria-expanded={toolbarMenuOpen}
+                aria-haspopup="menu"
+                className="w-10 h-10 md:w-9 md:h-9 rounded-xl bg-white hover:bg-slate-50 text-slate-500 hover:text-slate-800 border border-slate-200 flex items-center justify-center transition-colors cursor-pointer"
+              >
+                <MoreVertical className="w-4 h-4" />
+              </button>
 
-        {resolvedCount > 0 && (
-          <button
-            type="button"
-            onClick={() => setClearMode('resolved')}
-            className="px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer min-h-[40px] shrink-0"
-          >
-            <Trash2 className="w-3.5 h-3.5" />
-            <span>مسح المحلولة</span>
-          </button>
-        )}
-
-        {logs.length > 0 && (
-          <button
-            type="button"
-            onClick={() => setClearMode('all')}
-            className="px-3 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer min-h-[40px] shrink-0"
-          >
-            <Trash2 className="w-3.5 h-3.5" />
-            <span>مسح الكل</span>
-          </button>
-        )}
+              {toolbarMenuOpen && (
+                <div
+                  role="menu"
+                  className="absolute left-0 mt-1.5 w-48 bg-white rounded-xl border border-slate-200 shadow-lg py-1 z-30 text-right animate-fade-in"
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={isRefreshing}
+                    onClick={() => {
+                      setToolbarMenuOpen(false);
+                      void handleRefresh();
+                    }}
+                    className="w-full px-3.5 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-50 flex items-center gap-2 cursor-pointer"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 text-indigo-700 ${isRefreshing ? 'animate-spin' : ''}`} />
+                    <span>تحديث السجلات</span>
+                  </button>
+                  <div className="my-1 border-t border-slate-100" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={resolvedCount === 0}
+                    onClick={() => {
+                      setToolbarMenuOpen(false);
+                      setConfirmAction({ type: 'clear_resolved' });
+                    }}
+                    className="w-full px-3.5 py-2 text-xs font-bold text-rose-600 hover:bg-rose-50 disabled:text-slate-400 disabled:hover:bg-transparent disabled:cursor-not-allowed flex items-center gap-2 cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>مسح المحلولة ({resolvedCount})</span>
+                  </button>
+                  <div className="my-1 border-t border-slate-100" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={logs.length === 0}
+                    onClick={() => {
+                      setToolbarMenuOpen(false);
+                      setConfirmAction({ type: 'clear_all' });
+                    }}
+                    className="w-full px-3.5 py-2 text-xs font-bold text-rose-600 hover:bg-rose-50 disabled:text-slate-400 disabled:hover:bg-transparent disabled:cursor-not-allowed flex items-center gap-2 cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>مسح الكل ({logs.length})</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
       </div>
 
-      {/* Error Logs List */}
-      <div className="bg-white rounded-2xl border border-slate-200 divide-y divide-slate-100 overflow-hidden shadow-xs">
-        {filteredLogs.length === 0 ? (
-          <div className="p-10 text-center space-y-2">
-            <div className="w-11 h-11 rounded-2xl bg-emerald-50 border border-emerald-200 text-emerald-600 mx-auto flex items-center justify-center">
-              <ShieldCheck className="w-5 h-5" />
-            </div>
-            <p className="text-xs font-bold text-slate-700">
-              {logs.length === 0
-                ? 'لا توجد أخطاء مسجلة — الموقع يعمل بشكل سليم.'
-                : 'لا توجد سجلات أخطاء تطابق الفلاتر الحالية.'}
-            </p>
-            <p className="text-[11px] text-slate-400">
-              يتم التقاط أخطاء الواجهة والبرمجة وقاعدة البيانات تلقائياً وحفظها هنا للمراجعة.
-            </p>
-          </div>
-        ) : (
-          filteredLogs.map((log) => {
-            const isExpanded = expandedId === log.id;
-            const isResolved = log.status === 'resolved';
-            const isWarning = log.severity === 'warning';
-            const roleLabel = ROLE_LABELS[log.userRole || 'guest'] || 'مستخدم';
+      {/* Grouped Errors List (English errors, red edge bar + «جديد» when unseen, ×N counter) */}
+      {groupedErrors.length === 0 ? (
+        <div className="bg-white rounded-2xl p-10 text-center border border-slate-200 shadow-2xs space-y-2">
+          <CheckCircle2 className="w-10 h-10 text-slate-300 mx-auto" />
+          <p className="text-sm font-bold text-slate-700">
+            {statusFilter === 'open'
+              ? 'لا توجد أخطاء مفتوحة حالياً ✓'
+              : 'لا توجد سجلات مطابقة'}
+          </p>
+          <p className="text-xs text-slate-500">
+            أي خطأ يواجه المستخدمين يتم رصده وتجميعه هنا تلقائياً.
+          </p>
+        </div>
+      ) : (
+        <div className="bg-white rounded-2xl border border-slate-200 shadow-2xs divide-y divide-slate-100 overflow-hidden">
+          {groupedErrors.map((group) => {
+            const log = group.latest;
+            const isExpanded = Boolean(expandedKeys[group.groupKey]);
+            const isRowMenuOpen = openRowMenuKey === group.groupKey;
 
             return (
               <div
-                key={log.id}
-                className={`p-3.5 transition-colors ${
-                  isResolved ? 'bg-slate-50/40' : 'hover:bg-slate-50/70'
+                key={group.groupKey}
+                className={`p-3.5 transition-colors border-r-4 ${
+                  group.hasUnseen
+                    ? 'border-r-rose-500 bg-rose-50/25 hover:bg-rose-50/40'
+                    : group.resolved
+                    ? 'border-r-transparent bg-slate-50/50'
+                    : 'border-r-transparent hover:bg-slate-50/50'
                 }`}
               >
                 <div className="flex items-start justify-between gap-3">
-                  <div className="flex-1 min-w-0 space-y-1.5">
-                    {/* Top Metadata Row */}
-                    <div className="flex items-center justify-between gap-2 flex-wrap">
-                      <div className="flex items-center gap-1.5 flex-wrap">
+                  <div className="min-w-0 flex-1 space-y-1.5">
+                    {/* Header Row: Type + Status (gray for resolved) + «جديد» if unseen + ×N counter */}
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span
+                        dir="ltr"
+                        className="px-2 py-0.5 rounded-md text-[10px] font-mono font-bold bg-slate-100 text-slate-700 border border-slate-200"
+                      >
+                        {SOURCE_LABELS[group.source] || group.source}
+                      </span>
+
+                      {group.resolved ? (
+                        <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-slate-100 text-slate-500 border border-slate-200">
+                          محلول
+                        </span>
+                      ) : (
+                        <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-rose-50 text-rose-700 border border-rose-200">
+                          مفتوح
+                        </span>
+                      )}
+
+                      {group.hasUnseen && (
+                        <span className="px-2 py-0.5 rounded-md text-[10px] font-extrabold bg-rose-600 text-white">
+                          جديد
+                        </span>
+                      )}
+
+                      {group.count > 1 && (
                         <span
-                          className={`inline-flex items-center gap-1 text-[10px] font-black px-2 py-0.5 rounded-md border ${
-                            isWarning
-                              ? 'bg-amber-50 text-amber-800 border-amber-200'
-                              : 'bg-rose-50 text-rose-700 border-rose-200'
-                          }`}
+                          dir="ltr"
+                          className="px-1.5 py-0.5 rounded-md bg-indigo-50 text-indigo-900 border border-indigo-200 text-[10px] font-mono font-black tabular-nums"
+                          title={`تكرر هذا الخطأ ${group.count} مرات`}
                         >
-                          {isWarning ? (
-                            <AlertTriangle className="w-3 h-3" />
-                          ) : (
-                            <AlertCircle className="w-3 h-3" />
-                          )}
-                          <span>{isWarning ? 'تحذير' : 'خطأ'}</span>
+                          ×{group.count}
                         </span>
+                      )}
 
-                        <span className="text-[10px] px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 font-bold">
-                          {SOURCE_LABELS[log.source] || log.source}
-                        </span>
-
-                        <span
-                          className={`text-[10px] px-2 py-0.5 rounded-md font-bold ${
-                            isResolved
-                              ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                              : 'bg-indigo-50 text-indigo-800 border border-indigo-200'
-                          }`}
-                        >
-                          {isResolved ? 'تم الحل' : 'مفتوح'}
-                        </span>
-
-                        {log.code && (
-                          <span
-                            dir="ltr"
-                            className="text-[10px] px-2 py-0.5 rounded-md bg-slate-900 text-slate-100 font-mono"
-                          >
-                            {log.code}
-                          </span>
-                        )}
-                      </div>
-
-                      <span className="text-[10px] text-slate-400 tabular-nums shrink-0">
-                        {formatHijriDateTime(log.timestamp)}
+                      <span className="text-[11px] text-slate-400 tabular-nums mr-auto sm:mr-1">
+                        {formatDateTime(log.timestamp)}
                       </span>
                     </div>
 
-                    {/* Error Message */}
-                    <p
-                      className={`text-xs font-bold leading-relaxed break-words ${
-                        isResolved ? 'text-slate-500 line-through' : 'text-slate-900'
-                      }`}
+                    {/* English Error Message (Clickable to expand & mark seen=true) */}
+                    <button
+                      type="button"
+                      onClick={() => toggleExpandGroup(group)}
+                      aria-expanded={isExpanded}
+                      className="w-full text-left cursor-pointer group"
                     >
-                      {log.message}
-                    </p>
+                      <p
+                        dir="ltr"
+                        className={`text-xs font-mono break-words text-left rounded-lg px-2.5 py-1.5 border transition-colors ${
+                          group.hasUnseen
+                            ? 'bg-white border-rose-200/80 text-slate-950 font-bold'
+                            : 'bg-slate-50 border-slate-200/70 text-slate-700 font-medium group-hover:bg-white'
+                        }`}
+                      >
+                        {log.code ? `[${log.code}] ` : ''}
+                        {log.message}
+                      </p>
+                    </button>
 
-                    {/* Context & User Summary */}
-                    <div className="flex items-center gap-x-3 gap-y-1 flex-wrap text-[11px] text-slate-500">
-                      <span>
-                        المستخدم:{' '}
-                        <strong className="text-slate-700">
-                          {log.userName || 'غير محدد'}
-                        </strong>{' '}
-                        ({roleLabel})
-                      </span>
-                      {log.context && (
-                        <span className="font-mono text-[10px] text-slate-600 bg-slate-100 px-1.5 py-0.5 rounded">
-                          {log.context}
+                    {/* Concise Meta Line */}
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-500">
+                      {group.affectedUsers.length > 0 && (
+                        <span>
+                          المستخدم:{' '}
+                          <strong className="text-slate-700">
+                            {group.affectedUsers.slice(0, 2).join('، ')}
+                            {group.affectedUsers.length > 2
+                              ? ` (+${group.affectedUsers.length - 2})`
+                              : ''}
+                          </strong>
+                          {log.userRole ? ` (${ROLE_LABELS[log.userRole] || log.userRole})` : ''}
                         </span>
                       )}
-                      {log.url && (
-                        <span dir="ltr" className="font-mono text-[10px] text-slate-400 truncate max-w-[220px]">
-                          {log.url}
-                        </span>
-                      )}
-                    </div>
-
-                    {/* Technical Expand/Copy Bar */}
-                    <div className="flex items-center gap-2 pt-1 flex-wrap">
-                      <button
-                        type="button"
-                        onClick={() => setExpandedId(isExpanded ? null : log.id)}
-                        className="text-[11px] font-bold text-indigo-700 hover:text-indigo-900 inline-flex items-center gap-1 cursor-pointer"
-                      >
-                        {isExpanded ? (
-                          <>
-                            <ChevronUp className="w-3.5 h-3.5" />
-                            <span>إخفاء التفاصيل التقنية</span>
-                          </>
-                        ) : (
-                          <>
-                            <ChevronDown className="w-3.5 h-3.5" />
-                            <span>عرض التفاصيل التقنية</span>
-                          </>
-                        )}
-                      </button>
-
-                      <span className="text-slate-300">•</span>
-
-                      <button
-                        type="button"
-                        onClick={() => void handleCopyDetails(log)}
-                        className="text-[11px] font-bold text-slate-600 hover:text-slate-900 inline-flex items-center gap-1 cursor-pointer"
-                      >
-                        {copiedId === log.id ? (
-                          <>
-                            <Check className="w-3.5 h-3.5 text-emerald-600" />
-                            <span className="text-emerald-700">تم النسخ</span>
-                          </>
-                        ) : (
-                          <>
-                            <Copy className="w-3.5 h-3.5" />
-                            <span>نسخ التقرير</span>
-                          </>
-                        )}
-                      </button>
-                    </div>
-
-                    {/* Expanded Diagnostic Details */}
-                    {isExpanded && (
-                      <div className="mt-2 rounded-xl bg-slate-950 text-slate-100 p-3 space-y-2 text-[11px] border border-slate-800">
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-slate-300">
-                          <div>
-                            <span className="text-slate-400">معرف السجل: </span>
-                            <span dir="ltr" className="font-mono text-slate-100">
-                              {log.id}
+                      {(() => {
+                        const displayUrl = getDisplayErrorUrl(log.url);
+                        if (!displayUrl) return null;
+                        return (
+                          <span>
+                            الصفحة:{' '}
+                            <span dir="ltr" className="font-mono text-slate-600">
+                              {displayUrl}
                             </span>
-                          </div>
-                          {log.userId && (
-                            <div>
-                              <span className="text-slate-400">UID: </span>
-                              <span dir="ltr" className="font-mono text-slate-100">
-                                {log.userId}
-                              </span>
-                            </div>
-                          )}
-                          {log.resolvedAt && (
-                            <div>
-                              <span className="text-slate-400">تاريخ الحل: </span>
-                              <span>{formatHijriDateTime(log.resolvedAt)}</span>
-                              {log.resolvedBy ? ` (${log.resolvedBy})` : ''}
-                            </div>
-                          )}
-                          {log.userAgent && (
-                            <div className="sm:col-span-2">
-                              <span className="text-slate-400">المتصفح / الجهاز: </span>
-                              <span dir="ltr" className="font-mono text-[10px] text-slate-300 break-all">
-                                {log.userAgent}
-                              </span>
-                            </div>
-                          )}
-                        </div>
-                        {log.stack ? (
-                          <pre
-                            dir="ltr"
-                            className="p-2.5 rounded-lg bg-slate-900 text-rose-200 font-mono text-[10px] leading-relaxed overflow-x-auto max-h-60 whitespace-pre-wrap break-words border border-slate-800"
-                          >
-                            {log.stack}
-                          </pre>
+                          </span>
+                        );
+                      })()}
+                      <button
+                        type="button"
+                        onClick={() => toggleExpandGroup(group)}
+                        className="inline-flex items-center gap-0.5 text-indigo-800 hover:text-indigo-950 font-bold cursor-pointer"
+                      >
+                        <span>{isExpanded ? 'إخفاء التفاصيل' : 'تفاصيل تقنية'}</span>
+                        {isExpanded ? (
+                          <ChevronUp className="w-3.5 h-3.5" />
                         ) : (
-                          <p className="text-[10px] text-slate-400">
-                            لا يوجد تتبع مكدس (Stack Trace) إضافي لهذا الخطأ.
-                          </p>
+                          <ChevronDown className="w-3.5 h-3.5" />
                         )}
-                      </div>
-                    )}
+                      </button>
+                    </div>
                   </div>
 
-                  {/* Row Actions */}
+                  {/* Right Actions: Resolve/Reopen + ⋮ Overflow Menu */}
                   <div className="flex items-center gap-1.5 shrink-0">
                     <button
                       type="button"
-                      disabled={busyId === log.id}
-                      onClick={() => void handleToggleStatus(log)}
-                      title={isResolved ? 'إعادة فتح السجل' : 'تحديد كـ تم الحل'}
-                      className={`min-h-[32px] px-2.5 py-1 rounded-lg border text-[11px] font-bold inline-flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50 ${
-                        isResolved
-                          ? 'border-slate-200 bg-white hover:bg-amber-50 hover:border-amber-300 text-slate-700'
-                          : 'border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800'
+                      onClick={() => handleToggleResolveGroup(group)}
+                      className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap ${
+                        group.resolved
+                          ? 'bg-white hover:bg-slate-100 text-slate-700 border border-slate-200'
+                          : 'bg-indigo-900 hover:bg-indigo-950 text-white'
                       }`}
                     >
-                      {isResolved ? (
+                      {group.resolved ? (
                         <>
-                          <RotateCcw className="w-3.5 h-3.5" />
+                          <RotateCcw className="w-3 h-3" />
                           <span>إعادة فتح</span>
                         </>
                       ) : (
                         <>
-                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          <CheckCircle2 className="w-3 h-3" />
                           <span>تم الحل</span>
                         </>
                       )}
                     </button>
 
-                    <button
-                      type="button"
-                      disabled={busyId === log.id}
-                      onClick={() => setDeleteTarget(log)}
-                      title="حذف سجل الخطأ"
-                      aria-label="حذف سجل الخطأ"
-                      className="w-8 h-8 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 flex items-center justify-center transition-colors cursor-pointer border border-transparent hover:border-rose-100 disabled:opacity-50"
+                    <div
+                      className="relative"
+                      ref={isRowMenuOpen ? rowMenuRef : undefined}
                     >
-                      <X className="w-4 h-4" />
-                    </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setOpenRowMenuKey((prev) =>
+                            prev === group.groupKey ? null : group.groupKey
+                          )
+                        }
+                        aria-label="خيارات السجل"
+                        aria-expanded={isRowMenuOpen}
+                        aria-haspopup="menu"
+                        className="w-10 h-10 md:w-8 md:h-8 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 flex items-center justify-center cursor-pointer"
+                      >
+                        <MoreVertical className="w-4 h-4" />
+                      </button>
+
+                      {isRowMenuOpen && (
+                        <div
+                          role="menu"
+                          className="absolute left-0 mt-1 w-40 bg-white rounded-xl border border-slate-200 shadow-lg py-1 z-30 text-right animate-fade-in"
+                        >
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setOpenRowMenuKey(null);
+                              setConfirmAction({ type: 'delete_group', group });
+                            }}
+                            className="w-full px-3 py-2 text-xs font-bold text-rose-600 hover:bg-rose-50 flex items-center gap-2 cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5 text-rose-600" />
+                            <span>
+                              {group.count > 1 ? `حذف (${group.count})` : 'حذف السجل'}
+                            </span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
                   </div>
                 </div>
+
+                {/* Expanded Technical Details (English) */}
+                {isExpanded && (
+                  <div className="mt-3 pt-3 border-t border-slate-100 space-y-2 text-[11px] animate-fade-in">
+                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-slate-500">
+                      {log.code && (
+                        <span>
+                          Code:{' '}
+                          <code dir="ltr" className="font-mono text-slate-700 font-bold">
+                            {log.code}
+                          </code>
+                        </span>
+                      )}
+                      <span>
+                        Severity:{' '}
+                        <code dir="ltr" className="font-mono text-slate-700 font-bold">
+                          {log.severity}
+                        </code>
+                      </span>
+                      {group.count > 1 && (
+                        <span>
+                          أول حدوث:{' '}
+                          <span className="tabular-nums text-slate-700">
+                            {formatDateTime(group.logs[group.logs.length - 1].timestamp)}
+                          </span>
+                        </span>
+                      )}
+                    </div>
+
+                    {log.context && (
+                      <div className="bg-slate-50 rounded-xl p-2.5 border border-slate-200">
+                        <p className="font-bold text-slate-600 mb-1" dir="ltr">
+                          Context:
+                        </p>
+                        <pre
+                          dir="ltr"
+                          className="text-[10px] font-mono text-slate-700 whitespace-pre-wrap break-all max-h-36 overflow-y-auto"
+                        >
+                          {log.context}
+                        </pre>
+                      </div>
+                    )}
+
+                    {log.stack && (
+                      <div className="bg-slate-900 rounded-xl p-2.5 border border-slate-800">
+                        <p className="font-bold text-slate-300 mb-1" dir="ltr">
+                          Stack Trace:
+                        </p>
+                        <pre
+                          dir="ltr"
+                          className="text-[10px] font-mono text-amber-200/90 whitespace-pre-wrap break-all max-h-48 overflow-y-auto"
+                        >
+                          {log.stack}
+                        </pre>
+                      </div>
+                    )}
+
+                    {log.userAgent && (
+                      <p dir="ltr" className="text-[10px] text-slate-400 break-all font-mono">
+                        UA: {log.userAgent}
+                      </p>
+                    )}
+
+                    {group.resolved && log.resolvedBy && (
+                      <p className="text-[11px] text-slate-500 font-medium">
+                        تم الحل بواسطة {log.resolvedBy}
+                        {log.resolvedAt ? ` · ${formatDateTime(log.resolvedAt)}` : ''}
+                      </p>
+                    )}
+                  </div>
+                )}
               </div>
             );
-          })
-        )}
-      </div>
-
-      {/* Pagination Footer */}
-      {logs.length > 0 && (
-        <div className="flex items-center justify-between gap-3 pt-1">
-          <span className="text-[11px] font-bold text-slate-500">
-            السجلات المعروضة: {filteredLogs.length} (المحملة حالياً: {logs.length})
-          </span>
-          {hasMoreLogs && (
-            <button
-              type="button"
-              onClick={() => void handleLoadOlder()}
-              disabled={loadingMore}
-              className="px-3.5 py-2 rounded-xl bg-white hover:bg-slate-50 disabled:opacity-60 text-slate-700 border border-slate-200 text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${loadingMore ? 'animate-spin' : ''}`} />
-              <span>{loadingMore ? 'جارٍ تحميل سجلات أقدم...' : 'تحميل سجلات أقدم'}</span>
-            </button>
-          )}
+          })}
         </div>
       )}
 
-      {/* Confirmation Modal: Delete Single Error Log */}
-      {deleteTarget && (
-        <ConfirmationModal
-          isOpen={!!deleteTarget}
-          onClose={() => setDeleteTarget(null)}
-          onConfirm={() => void handleConfirmDeleteSingle()}
-          title="حذف سجل الخطأ"
-          message={`هل أنت متأكد من حذف سجل الخطأ التالي نهائياً؟\n\n"${deleteTarget.message}"`}
-          confirmText="نعم، حذف السجل"
-          cancelText="إلغاء"
-          type="danger"
-        />
+      {/* Load Older Logs Button (Hidden when no more logs exist) */}
+      {hasMoreLogs && logs.length > 0 && (
+        <div className="flex justify-center pt-1">
+          <button
+            type="button"
+            onClick={handleLoadMore}
+            disabled={isLoadingMore}
+            className="px-4 py-2 rounded-xl bg-white hover:bg-slate-50 text-indigo-900 border border-slate-200 text-xs font-bold transition-colors disabled:opacity-50 cursor-pointer"
+          >
+            {isLoadingMore ? 'جارٍ تحميل سجلات أقدم...' : 'تحميل سجلات أقدم'}
+          </button>
+        </div>
       )}
 
-      {/* Confirmation Modal: Clear Error Logs */}
-      {clearMode && (
-        <ConfirmationModal
-          isOpen={!!clearMode}
-          onClose={() => setClearMode(null)}
-          onConfirm={() => void handleConfirmClear()}
-          title={clearMode === 'resolved' ? 'مسح السجلات المحلولة' : 'مسح جميع سجلات الأخطاء'}
-          message={
-            clearMode === 'resolved'
-              ? `سيتم حذف ${resolvedCount} من سجلات الأخطاء التي تم حلها نهائياً مع الإبقاء على الأخطاء المفتوحة.`
-              : `سيتم حذف جميع سجلات الأخطاء المحملة حالياً (${logs.length} سجل) نهائياً.`
-          }
-          confirmText="نعم، تنفيذ المسح"
-          cancelText="إلغاء"
-          type="danger"
-        />
-      )}
+      {/* Confirmation Modal for Delete / Clear */}
+      <ConfirmationModal
+        isOpen={!!confirmAction}
+        onClose={() => {
+          if (!isConfirmLoading) setConfirmAction(null);
+        }}
+        onConfirm={handleExecuteConfirm}
+        title={
+          confirmAction?.type === 'clear_all'
+            ? 'مسح جميع سجلات الأخطاء'
+            : confirmAction?.type === 'clear_resolved'
+            ? 'مسح السجلات المحلولة'
+            : 'حذف سجل الخطأ'
+        }
+        message={
+          confirmAction?.type === 'clear_all'
+            ? `هل أنت متأكد من حذف جميع سجلات الأخطاء (${logs.length}) نهائياً؟`
+            : confirmAction?.type === 'clear_resolved'
+            ? `هل أنت متأكد من حذف جميع السجلات المحلولة (${resolvedCount})؟`
+            : confirmAction?.type === 'delete_group' && confirmAction.group.count > 1
+            ? `هل أنت متأكد من حذف هذا الخطأ مع جميع تكراراته (${confirmAction.group.count}) نهائياً؟`
+            : 'هل أنت متأكد من حذف سجل الخطأ هذا نهائياً؟'
+        }
+        confirmText="نعم، تأكيد الحذف"
+        type="danger"
+        loading={isConfirmLoading}
+      />
     </div>
   );
 };

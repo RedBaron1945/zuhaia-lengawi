@@ -102,7 +102,7 @@ export const Header: React.FC<HeaderProps> = () => {
               حلقات زهية لنجاوي
             </span>
             {headerSubtitle && (
-              <span className="text-[10.5px] font-medium text-teal-100/80 leading-tight truncate mt-0.5">
+              <span className="text-[10.5px] font-medium text-teal-50/90 leading-tight truncate mt-0.5">
                 {headerSubtitle}
               </span>
             )}
@@ -170,7 +170,7 @@ export const Header: React.FC<HeaderProps> = () => {
                         <span>صلاحية: إدارة النظام الكاملة</span>
                       </div>
                       <p className="text-[11px] text-slate-600 leading-relaxed">
-                        تشمل إدارة بيانات الطلاب والحلقات، التعديل الإداري للنقاط (IT)، المتجر، قواعد النقاط، معالجة تذاكر الدعم، ومراجعة سجل التدقيق.
+                        تشمل إدارة بيانات الطلاب والحلقات، التعديل الإداري للنقاط (IT)، المتجر، معالجة تذاكر الدعم، ومراجعة سجل العمليات والأخطاء.
                       </p>
                     </div>
                   )}

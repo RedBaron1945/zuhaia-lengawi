@@ -1,282 +1,308 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
+import { SupportTicket, SupportMessage, User } from '../../types';
 import { repository, subscribeToDataChanges } from '../../services/storageService';
 import {
-  SupportTicket,
-  SupportTicketType,
-  SupportTicketPriority,
-  SupportTicketReply,
-  SupportMessage,
-  SupportMessageAudience,
-} from '../../types';
+  getTicketLatestActivityIso,
+  isTicketAdminUnread,
+  isTicketNewReply,
+} from '../../services/adminNotifications';
+import { useToast } from '../../context/ToastContext';
+import { ConfirmationModal } from '../common/ConfirmationModal';
+import { SendSupportMessageModal } from './SendSupportMessageModal';
+import { PendingTicketStudentAction } from './StudentsManagement';
+import { WhatsAppIcon } from '../common/WhatsAppIcon';
 import {
-  Search,
-  ArchiveX,
-  Flame,
-  Zap,
-  Send,
-  MessageSquare,
-  CheckCheck,
-  Copy,
-  Check,
+  LifeBuoy,
   Clock,
+  CheckCircle2,
+  Trash2,
+  Phone,
+  User as UserIcon,
+  MessageSquare,
+  Send,
+  MailCheck,
+  MailOpen,
+  UserPlus,
+  UserMinus,
   ChevronDown,
   ChevronUp,
   Megaphone,
   Users,
-  BookOpen,
-  GraduationCap,
-  Shield,
-  UserCheck,
   Eye,
-  Trash2,
+  MoreVertical,
+  RotateCcw,
 } from 'lucide-react';
-import {
-  formatHijriDateTime,
-  formatRelativeTimeArabic,
-  isOlderThanHours,
-} from '../../utils/dateUtils';
-import { ConfirmationModal } from '../common/ConfirmationModal';
-import { useToast } from '../../context/ToastContext';
-import { WhatsAppIcon } from '../common/WhatsAppIcon';
-import { SendSupportMessageModal } from './SendSupportMessageModal';
 
-interface TicketGroup {
-  groupKey: string;
-  senderName: string;
-  senderRole?: SupportTicket['senderRole'];
-  tickets: SupportTicket[];
+interface SupportTicketsManagerProps {
+  adminUser: User;
+  focusedTicketId?: string | null;
+  onClearFocusedTicket?: () => void;
+  onExecuteTicketAction?: (action: PendingTicketStudentAction) => void;
 }
 
 const ROLE_LABELS: Record<string, string> = {
-  supervisor: 'مدير المجمع',
-  teacher: 'معلم',
   student: 'طالب',
-  admin: 'إدارة',
-  guest: 'زائر (صفحة الدخول)',
+  teacher: 'معلم',
+  supervisor: 'المشرف العام',
+  admin: 'الدعم الفني',
+  guest: 'زائر',
 };
 
-const getSenderGroupKey = (t: SupportTicket): string => {
-  if (t.senderId && t.senderId !== 'guest') {
-    return `id:${t.senderId}`;
+const detectStudentActionFromMessage = (
+  message: string
+): { type: 'add' | 'delete'; studentName: string } | null => {
+  const clean = (message || '').trim();
+  if (!clean) return null;
+
+  const isDelete = /(?:حذف|إزالة|ازالة|شطب)\s+(?:الطالب|طالب)/.test(clean);
+  const isAdd = /(?:إضافة|اضافة|تسجيل)\s+(?:الطالب|طالب)/.test(clean);
+  if (!isDelete && !isAdd) return null;
+
+  const nameMatch = clean.match(
+    /(?:الطالب|طالب)\s*(?:[:：\-]|\s)\s*([^\n،,.()]{3,60})/
+  );
+  const studentName = nameMatch ? nameMatch[1].trim() : '';
+  return {
+    type: isDelete ? 'delete' : 'add',
+    studentName,
+  };
+};
+
+const getFirstLine = (text: string): string => {
+  const first = text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find(Boolean);
+  return first || text.trim() || '—';
+};
+
+const formatDateTime = (iso: string) => {
+  try {
+    return new Date(iso).toLocaleString('ar-SA-u-nu-latn', {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  } catch {
+    return iso;
   }
-  return `name:${(t.senderName || '').trim()}::role:${t.senderRole || 'guest'}`;
 };
 
-const AUDIENCE_META: Record<
-  SupportMessageAudience,
-  { label: string; badgeClass: string }
-> = {
-  all: {
-    label: 'الجميع',
-    badgeClass: 'bg-indigo-100 text-indigo-900 border-indigo-200',
-  },
-  teachers: {
-    label: 'المعلمون فقط',
-    badgeClass: 'bg-sky-50 text-sky-900 border-sky-200',
-  },
-  students: {
-    label: 'الطلاب فقط',
-    badgeClass: 'bg-emerald-50 text-emerald-900 border-emerald-200',
-  },
-  supervisors: {
-    label: 'مدير المجمع',
-    badgeClass: 'bg-amber-50 text-amber-900 border-amber-200',
-  },
-  custom: {
-    label: 'أسماء محددة',
-    badgeClass: 'bg-purple-50 text-purple-900 border-purple-200',
-  },
+const formatWhatsAppLink = (phone: string, senderName: string) => {
+  const digits = phone.replace(/\D/g, '');
+  let normalized = digits;
+  if (normalized.startsWith('05')) {
+    normalized = `966${normalized.slice(1)}`;
+  } else if (normalized.startsWith('5') && normalized.length === 9) {
+    normalized = `966${normalized}`;
+  }
+  const text = encodeURIComponent(
+    `السلام عليكم أخي ${senderName}، معك الدعم الفني لحلقات زهية لنجاوي بخصوص تذكرتك...`
+  );
+  return `https://wa.me/${normalized}?text=${text}`;
 };
 
-export const SupportTicketsManager: React.FC = () => {
-  const [activeSection, setActiveSection] = useState<'tickets' | 'sent_messages'>('tickets');
-  const [search, setSearch] = useState('');
-  const [sentSearch, setSentSearch] = useState('');
-  const [isComposeOpen, setIsComposeOpen] = useState(false);
-  const [closeTarget, setCloseTarget] = useState<SupportTicket | null>(null);
-  const [isClosing, setIsClosing] = useState(false);
+/**
+ * Sorting priority:
+ * 0 = جديدة (new ticket)
+ * 1 = رد جديد (unread user reply)
+ * 2 = قيد المعالجة (in progress / read)
+ * 3 = مغلقة (resolved)
+ */
+const getTicketSortRank = (ticket: SupportTicket): number => {
+  if (ticket.status === 'resolved') return 3;
+  if (isTicketNewReply(ticket)) return 1;
+  if (ticket.status === 'new' || isTicketAdminUnread(ticket)) return 0;
+  return 2;
+};
+
+export const SupportTicketsManager: React.FC<SupportTicketsManagerProps> = ({
+  adminUser,
+  focusedTicketId,
+  onClearFocusedTicket,
+  onExecuteTicketAction,
+}) => {
+  const [section, setSection] = useState<'tickets' | 'sent_messages'>('tickets');
+  const [ticketTab, setTicketTab] = useState<'open' | 'closed'>('open');
+  const [tickets, setTickets] = useState<SupportTicket[]>(() =>
+    repository.getSupportTickets()
+  );
+  const [sentMessages, setSentMessages] = useState<SupportMessage[]>(() =>
+    repository.getSupportMessages()
+  );
+  const [expandedTicketIds, setExpandedTicketIds] = useState<Record<string, boolean>>({});
+  const [deleteTarget, setDeleteTarget] = useState<SupportTicket | null>(null);
+  const [isDeletingTicket, setIsDeletingTicket] = useState(false);
   const [deleteMsgTarget, setDeleteMsgTarget] = useState<SupportMessage | null>(null);
   const [isDeletingMsg, setIsDeletingMsg] = useState(false);
-  const [expandedReadersMsgId, setExpandedReadersMsgId] = useState<string | null>(null);
-  const [expandedRecipientsMsgIds, setExpandedRecipientsMsgIds] = useState<Record<string, boolean>>({});
-  const [replyOpenId, setReplyOpenId] = useState<string | null>(null);
   const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
-  const [copiedPhoneId, setCopiedPhoneId] = useState<string | null>(null);
-  const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
-  const [, setTick] = useState(0);
+  const [isSendModalOpen, setIsSendModalOpen] = useState(false);
+  const [expandedReadMsgId, setExpandedReadMsgId] = useState<string | null>(null);
+
+  // Overflow ⋮ menu (shared for tickets & sent messages)
+  const [openMenuId, setOpenMenuId] = useState<string | null>(null);
+  const openMenuRef = useRef<HTMLDivElement>(null);
+
   const { showToast } = useToast();
 
   useEffect(() => {
-    void repository.refreshAdminSupportMessages(false);
-    const unsub = subscribeToDataChanges(() => {
-      setTick((t) => t + 1);
-    });
+    const sync = () => {
+      setTickets(repository.getSupportTickets());
+      setSentMessages(repository.getSupportMessages());
+    };
+    const unsub = subscribeToDataChanges(sync);
     return unsub;
   }, []);
 
-  const tickets = repository.getSupportTickets();
-  const sentMessages = repository.getSupportMessages();
-  const allMessageReads = repository.getSupportMessageReads();
-
-  const readsByMessageId = useMemo(() => {
-    const map = new Map<string, typeof allMessageReads>();
-    allMessageReads.forEach((r) => {
-      const arr = map.get(r.messageId);
-      if (arr) arr.push(r);
-      else map.set(r.messageId, [r]);
-    });
-    return map;
-  }, [allMessageReads]);
-
-  const filteredSentMessages = useMemo(() => {
-    const q = sentSearch.trim().toLowerCase();
-    if (!q) return sentMessages;
-    return sentMessages.filter((m) => {
-      const titleMatch = (m.title || '').toLowerCase().includes(q);
-      const bodyMatch = m.body.toLowerCase().includes(q);
-      const audienceMatch = AUDIENCE_META[m.audienceType]?.label.includes(q);
-      const recipientsMatch = (m.recipientNames || []).some((n) => n.toLowerCase().includes(q));
-      return titleMatch || bodyMatch || audienceMatch || recipientsMatch;
-    });
-  }, [sentMessages, sentSearch]);
-
-  // Filtered and Sorted Tickets
-  const filteredTickets = useMemo(() => {
-    return tickets
-      .filter((t) => {
-        if (search.trim()) {
-          const q = search.trim();
-          if (
-            !t.message.includes(q) &&
-            !t.senderName.includes(q) &&
-            !(t.senderPhone && t.senderPhone.includes(q))
-          ) {
-            return false;
-          }
-        }
-        return true;
-      })
-      .sort((a, b) => {
-        const priorityWeights: Record<SupportTicketPriority, number> = {
-          high: 3,
-          medium: 2,
-          low: 1,
-        };
-        const weightA = priorityWeights[a.priority] || 2;
-        const weightB = priorityWeights[b.priority] || 2;
-
-        if (weightB !== weightA) {
-          return weightB - weightA;
-        }
-        return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
-      });
-  }, [tickets, search]);
-
-  // Group consecutive tickets from the same sender
-  const groupedTickets = useMemo<TicketGroup[]>(() => {
-    const groups: TicketGroup[] = [];
-    filteredTickets.forEach((ticket, idx) => {
-      const senderKey = getSenderGroupKey(ticket);
-      const prev = groups[groups.length - 1];
-      if (prev && prev.groupKey.startsWith(`${senderKey}__run_`) && getSenderGroupKey(prev.tickets[0]) === senderKey) {
-        prev.tickets.push(ticket);
-      } else {
-        groups.push({
-          groupKey: `${senderKey}__run_${idx}_${ticket.id}`,
-          senderName: ticket.senderName,
-          senderRole: ticket.senderRole,
-          tickets: [ticket],
-        });
+  // Focus & expand specific ticket when navigated from Bell / Toast
+  useEffect(() => {
+    if (!focusedTicketId) return;
+    const match = tickets.find((t) => t.id === focusedTicketId);
+    if (match) {
+      setSection('tickets');
+      setTicketTab(match.status === 'resolved' ? 'closed' : 'open');
+      setExpandedTicketIds((prev) => ({ ...prev, [match.id]: true }));
+      if (isTicketAdminUnread(match)) {
+        repository.markSupportTicketAdminRead(match.id);
       }
-    });
-    return groups;
-  }, [filteredTickets]);
+    }
+    onClearFocusedTicket?.();
+  }, [focusedTicketId, tickets, onClearFocusedTicket]);
 
-  const handleStatusChange = (ticketId: string, newStatus: 'new' | 'in_progress' | 'resolved') => {
-    const res = repository.updateSupportTicket(ticketId, { status: newStatus });
-    if (res.success) {
-      showToast('تم تحديث حالة التذكرة', 'info');
-      setTick((t) => t + 1);
+  useEffect(() => {
+    if (!openMenuId) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (openMenuRef.current && !openMenuRef.current.contains(e.target as Node)) {
+        setOpenMenuId(null);
+      }
+    };
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpenMenuId(null);
+    };
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('keydown', handleKey);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('keydown', handleKey);
+    };
+  }, [openMenuId]);
+
+  const sortedTickets = useMemo(() => {
+    return [...tickets].sort((a, b) => {
+      const rankDiff = getTicketSortRank(a) - getTicketSortRank(b);
+      if (rankDiff !== 0) return rankDiff;
+      return getTicketLatestActivityIso(b).localeCompare(getTicketLatestActivityIso(a));
+    });
+  }, [tickets]);
+
+  const openTickets = useMemo(
+    () => sortedTickets.filter((t) => t.status !== 'resolved'),
+    [sortedTickets]
+  );
+  const closedTickets = useMemo(
+    () => sortedTickets.filter((t) => t.status === 'resolved'),
+    [sortedTickets]
+  );
+  const unreadTicketsCount = useMemo(
+    () => tickets.filter((t) => isTicketAdminUnread(t)).length,
+    [tickets]
+  );
+
+  const visibleTickets = ticketTab === 'open' ? openTickets : closedTickets;
+
+  const toggleExpandTicket = (ticket: SupportTicket) => {
+    const willExpand = !expandedTicketIds[ticket.id];
+    setExpandedTicketIds((prev) => ({ ...prev, [ticket.id]: willExpand }));
+    if (willExpand && isTicketAdminUnread(ticket)) {
+      repository.markSupportTicketAdminRead(ticket.id);
+      setTickets(repository.getSupportTickets());
     }
   };
 
-  const handleConfirmCloseTicket = async () => {
-    if (!closeTarget || isClosing) return;
-    const targetId = closeTarget.id;
-    setIsClosing(true);
+  const handleStatusChange = (id: string, status: SupportTicket['status']) => {
+    repository.updateSupportTicket(id, { status });
+    setTickets(repository.getSupportTickets());
+    showToast(
+      status === 'resolved'
+        ? 'تم إغلاق التذكرة ونقلها إلى تبويب المغلقة'
+        : status === 'in_progress'
+        ? 'تم تحديث حالة التذكرة إلى قيد المعالجة'
+        : 'تم تحديث حالة التذكرة',
+      'success'
+    );
+  };
+
+  const handleSendReply = (ticket: SupportTicket, closeAfterReply: boolean) => {
+    const text = (replyDrafts[ticket.id] || '').trim();
+    if (!text) {
+      showToast('الرجاء كتابة نص الرد أولاً', 'error');
+      return;
+    }
+
+    const res = repository.replyToSupportTicket({
+      ticketId: ticket.id,
+      message: text,
+      senderName: adminUser.name,
+      senderRole: 'admin',
+      markResolved: closeAfterReply,
+    });
+
+    if (res.success) {
+      setReplyDrafts((prev) => ({ ...prev, [ticket.id]: '' }));
+      setTickets(repository.getSupportTickets());
+      showToast(
+        closeAfterReply
+          ? 'تم إرسال الرد وإغلاق التذكرة'
+          : 'تم إرسال الرد لصندوق وارد المرسل بنجاح',
+        'success'
+      );
+    } else {
+      showToast(res.message, 'error');
+    }
+  };
+
+  const handleConfirmPermanentDelete = async () => {
+    if (!deleteTarget || isDeletingTicket) return;
+    setIsDeletingTicket(true);
     try {
+      const targetId = deleteTarget.id;
       const res = await repository.closeSupportTicket(targetId);
       if (res.success) {
         setReplyDrafts((prev) => {
-          if (!(targetId in prev)) return prev;
           const next = { ...prev };
           delete next[targetId];
           return next;
         });
-        setReplyOpenId((prev) => (prev === targetId ? null : prev));
-        setCloseTarget(null);
-        showToast(res.message, 'success');
-        setTick((t) => t + 1);
+        setTickets(repository.getSupportTickets());
+        setDeleteTarget(null);
+        showToast('تم حذف التذكرة نهائياً', 'info');
       } else {
         showToast(res.message, 'error');
       }
-    } catch {
-      showToast('تعذر إغلاق التذكرة من الخادم، يرجى المحاولة لاحقاً', 'error');
     } finally {
-      setIsClosing(false);
+      setIsDeletingTicket(false);
     }
   };
 
-  const handleConfirmDeleteMessage = async () => {
+  const handleConfirmDeleteSentMessage = async () => {
     if (!deleteMsgTarget || isDeletingMsg) return;
-    const targetId = deleteMsgTarget.id;
     setIsDeletingMsg(true);
     try {
-      const res = await repository.deleteSupportMessage(targetId);
+      const res = await repository.deleteSupportMessage(deleteMsgTarget.id);
       if (res.success) {
-        setExpandedReadersMsgId((prev) => (prev === targetId ? null : prev));
+        setSentMessages(repository.getSupportMessages());
         setDeleteMsgTarget(null);
-        showToast(res.message, 'success');
-        setTick((t) => t + 1);
+        showToast(res.message, 'info');
       } else {
         showToast(res.message, 'error');
       }
-    } catch {
-      showToast('تعذر حذف الرسالة من الخادم، يرجى المحاولة لاحقاً', 'error');
     } finally {
       setIsDeletingMsg(false);
     }
   };
 
-  const renderAudienceIcon = (audienceType: SupportMessageAudience) => {
-    switch (audienceType) {
-      case 'all':
-        return <Users className="w-3.5 h-3.5" />;
-      case 'teachers':
-        return <BookOpen className="w-3.5 h-3.5" />;
-      case 'students':
-        return <GraduationCap className="w-3.5 h-3.5" />;
-      case 'supervisors':
-        return <Shield className="w-3.5 h-3.5" />;
-      case 'custom':
-        return <UserCheck className="w-3.5 h-3.5" />;
-    }
-  };
-
-  const handleCopyPhone = async (ticketId: string, phone: string) => {
-    try {
-      await navigator.clipboard.writeText(phone);
-      setCopiedPhoneId(ticketId);
-      showToast('تم نسخ رقم الجوال', 'info');
-      window.setTimeout(() => {
-        setCopiedPhoneId((prev) => (prev === ticketId ? null : prev));
-      }, 1800);
-    } catch {
-      showToast('تعذر نسخ الرقم تلقائياً', 'error');
-    }
-  };
-
-  const getTicketReplies = (ticket: SupportTicket): SupportTicketReply[] => {
+  const getTicketReplies = (ticket: SupportTicket) => {
     if (Array.isArray(ticket.replies) && ticket.replies.length > 0) {
       return ticket.replies;
     }
@@ -285,8 +311,8 @@ export const SupportTicketsManager: React.FC = () => {
         {
           id: `legacy_${ticket.id}`,
           message: ticket.adminReply,
-          senderName: 'الدعم الفني',
-          senderRole: 'admin',
+          senderName: ticket.adminReplyBy || 'الدعم الفني',
+          senderRole: 'admin' as const,
           createdAt: ticket.adminReplyAt || ticket.createdAt,
         },
       ];
@@ -294,715 +320,856 @@ export const SupportTicketsManager: React.FC = () => {
     return [];
   };
 
-  const handleSendReply = (ticketId: string, markResolved: boolean) => {
-    const draft = (replyDrafts[ticketId] || '').trim();
-    if (!draft) {
-      showToast('الرجاء كتابة نص الرد أولاً', 'error');
-      return;
+  const getAudienceLabel = (msg: SupportMessage): string => {
+    if (msg.audienceType === 'custom') {
+      if (msg.recipientNames && msg.recipientNames.length > 0) {
+        const preview = msg.recipientNames.slice(0, 2).join('، ');
+        const extra = msg.recipientNames.length > 2 ? ` (+${msg.recipientNames.length - 2})` : '';
+        return `محددون · ${preview}${extra}`;
+      }
+      return 'مستلمون محددون';
     }
-
-    const res = repository.replyToSupportTicket({
-      ticketId,
-      message: draft,
-      senderName: 'الدعم الفني',
-      senderRole: 'admin',
-      markResolved,
-    });
-
-    if (res.success) {
-      setReplyDrafts((prev) => ({ ...prev, [ticketId]: '' }));
-      setReplyOpenId(null);
-      showToast(res.message, 'success');
-      setTick((t) => t + 1);
-    } else {
-      showToast(res.message, 'error');
-    }
-  };
-
-  const getTypeBadgeClass = (type: SupportTicketType) => {
-    switch (type) {
-      case 'مشكلة':
-        return 'bg-rose-50 text-rose-800 border-rose-200';
-      case 'اقتراح':
-        return 'bg-purple-50 text-purple-800 border-purple-200';
-      case 'استفسار':
-        return 'bg-sky-50 text-sky-800 border-sky-200';
-      default:
-        return 'bg-slate-100 text-slate-800 border-slate-200';
-    }
-  };
-
-  const getCleanWhatsappUrl = (phone?: string) => {
-    if (!phone) return null;
-    let clean = phone.replace(/[^0-9]/g, '');
-    if (!clean) return null;
-    if (clean.startsWith('05')) {
-      clean = '966' + clean.slice(1);
-    } else if (clean.startsWith('5')) {
-      clean = '966' + clean;
-    }
-    return `https://wa.me/${clean}`;
-  };
-
-  const renderTicketCard = (ticket: SupportTicket) => {
-    const cleanPhone = (ticket.senderPhone || '').trim();
-    const waUrl = getCleanWhatsappUrl(cleanPhone);
-    const isHigh = ticket.priority === 'high';
-    const isMedium = ticket.priority === 'medium';
-    const replies = getTicketReplies(ticket);
-    const hasAdminReply = replies.some((r) => r.senderRole === 'admin');
-    const isReplyOpen = replyOpenId === ticket.id;
-    const draft = replyDrafts[ticket.id] || '';
-    const isGuest = ticket.senderRole === 'guest' || ticket.senderId === 'guest';
-    const relativeTime = formatRelativeTimeArabic(ticket.createdAt);
-    const isOverdue = ticket.status !== 'resolved' && isOlderThanHours(ticket.createdAt, 24);
-
-    return (
-      <div
-        key={ticket.id}
-        className="bg-white rounded-2xl p-4 border border-slate-200 hover:border-slate-300 transition-colors space-y-3 shadow-2xs"
-      >
-        {/* Header Strip */}
-        <div className="flex items-start justify-between gap-2 flex-wrap">
-          <div className="flex items-center gap-2 flex-wrap">
-            {/* Priority Badge (Color restricted to badge only, no pulse) */}
-            {isHigh ? (
-              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg text-xs font-black bg-rose-100 text-rose-800 border border-rose-200">
-                <Flame className="w-3.5 h-3.5 text-rose-600" />
-                <span>أولوية عالية</span>
-              </span>
-            ) : isMedium ? (
-              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg text-xs font-bold bg-amber-100 text-amber-900 border border-amber-200">
-                <Zap className="w-3.5 h-3.5 text-amber-600" />
-                <span>أولوية متوسطة</span>
-              </span>
-            ) : (
-              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg text-xs font-medium bg-slate-100 text-slate-700 border border-slate-200">
-                <span>أولوية منخفضة</span>
-              </span>
-            )}
-
-            {/* Type Badge */}
-            <span
-              className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg text-xs font-bold border ${getTypeBadgeClass(
-                ticket.ticketType
-              )}`}
-            >
-              {ticket.ticketType}
-            </span>
-
-            {/* Overdue >24h Flag */}
-            {isOverdue && (
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11px] font-bold bg-rose-50 text-rose-700 border border-rose-200">
-                <Clock className="w-3 h-3 text-rose-600" />
-                <span>متأخرة +24 ساعة</span>
-              </span>
-            )}
-
-            {/* Sender Name & Role */}
-            <span className="text-xs sm:text-sm font-black text-slate-900">
-              {ticket.senderName}
-            </span>
-
-            <span className="text-[11px] text-slate-500 font-semibold">
-              · {ROLE_LABELS[ticket.senderRole || 'guest'] || 'مستخدم'}
-            </span>
-          </div>
-
-          <div className="flex items-center gap-2 shrink-0">
-            <span className="text-[11px] text-slate-500 tabular-nums">
-              {relativeTime ? `${relativeTime} · ` : ''}
-              {formatHijriDateTime(ticket.createdAt)}
-            </span>
-          </div>
-        </div>
-
-        {/* Message Body */}
-        <div className="p-3 bg-slate-50/90 rounded-xl border border-slate-100 text-xs sm:text-sm text-slate-800 leading-relaxed font-medium whitespace-pre-line">
-          {ticket.message}
-        </div>
-
-        {/* Conversation Thread (Replies) */}
-        {replies.length > 0 && (
-          <div className="space-y-2 pt-1">
-            {replies.map((reply) => {
-              const isFromSupport = reply.senderRole === 'admin';
-              return (
-                <div
-                  key={reply.id}
-                  className={`p-3 rounded-xl border text-xs sm:text-sm leading-relaxed space-y-1 ${
-                    isFromSupport
-                      ? 'bg-indigo-50/60 border-indigo-200/80 text-slate-900'
-                      : 'bg-slate-50 border-slate-200 text-slate-800'
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-2 text-[11px] flex-wrap">
-                    <span
-                      className={`font-black flex items-center gap-1 ${
-                        isFromSupport ? 'text-indigo-900' : 'text-slate-700'
-                      }`}
-                    >
-                      <CheckCheck className="w-3.5 h-3.5 text-indigo-700" />
-                      <span>
-                        {isFromSupport
-                          ? 'رد الدعم الفني'
-                          : `تعقيب المرسل (${reply.senderName})`}
-                      </span>
-                    </span>
-                    <span className="text-slate-400 tabular-nums">
-                      {formatHijriDateTime(reply.createdAt)}
-                    </span>
-                  </div>
-                  <p className="whitespace-pre-line font-medium">{reply.message}</p>
-                </div>
-              );
-            })}
-
-            {hasAdminReply && !isGuest && (
-              <div className="text-[11px] font-bold text-slate-500 flex items-center gap-1.5 px-1">
-                <span className={ticket.unreadByUser ? 'text-amber-700' : 'text-emerald-700'}>
-                  {ticket.unreadByUser
-                    ? 'بانتظار قراءة المرسل في صندوق الوارد'
-                    : 'تمت قراءة الرد من قِبل المرسل'}
-                </span>
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* Inline Reply Composer */}
-        {isReplyOpen && (
-          <div className="p-3 rounded-xl bg-slate-50 border border-indigo-200/80 space-y-2.5">
-            {isGuest && (
-              <p className="text-[11px] text-amber-800 font-bold">
-                ملاحظة: هذه تذكرة زائر من صفحة الدخول ولا يملك صندوق وارد؛ يفضّل التواصل معه عبر الواتساب.
-              </p>
-            )}
-            <textarea
-              value={draft}
-              onChange={(e) =>
-                setReplyDrafts((prev) => ({ ...prev, [ticket.id]: e.target.value }))
-              }
-              placeholder="اكتب ردك هنا ليصل مباشرة إلى صندوق وارد المرسل..."
-              rows={3}
-              className="w-full p-3 text-base sm:text-xs rounded-xl bg-white border border-slate-200 focus:outline-hidden focus:border-indigo-600 text-slate-800 placeholder:text-slate-400 font-[inherit] resize-none"
-            />
-            <div className="flex items-center gap-2 flex-wrap">
-              <button
-                type="button"
-                onClick={() => handleSendReply(ticket.id, false)}
-                disabled={!draft.trim()}
-                className="min-h-[40px] px-3.5 py-2 rounded-xl bg-indigo-900 hover:bg-indigo-950 disabled:bg-slate-200 disabled:text-slate-400 text-white text-xs font-extrabold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
-              >
-                <Send className="w-3.5 h-3.5" />
-                <span>إرسال الرد</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => handleSendReply(ticket.id, true)}
-                disabled={!draft.trim()}
-                className="min-h-[40px] px-3.5 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:bg-slate-200 disabled:text-slate-400 text-white text-xs font-extrabold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
-              >
-                <CheckCheck className="w-3.5 h-3.5" />
-                <span>إرسال وتم الحل</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setReplyOpenId(null)}
-                className="min-h-[40px] px-3 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-100 text-slate-600 text-xs font-bold transition-colors cursor-pointer"
-              >
-                إلغاء
-              </button>
-            </div>
-          </div>
-        )}
-
-        {/* Controls & Optional Contact Details */}
-        <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-100 flex-wrap">
-          {/* Phone Bar: Hidden completely if no phone */}
-          {cleanPhone ? (
-            <div className="flex items-center gap-2 text-xs text-slate-700">
-              {waUrl && (
-                <a
-                  href={waUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  title="فتح محادثة واتساب"
-                  aria-label={`مراسلة ${cleanPhone} عبر واتساب`}
-                  className="min-h-[34px] min-w-[34px] px-2 rounded-lg bg-[#25D366] hover:bg-[#20ba59] text-white inline-flex items-center justify-center shadow-2xs transition-colors cursor-pointer"
-                >
-                  <WhatsAppIcon className="w-4 h-4 fill-white" />
-                </a>
-              )}
-              <span className="font-bold text-slate-900 tabular-nums font-mono" dir="ltr">
-                {cleanPhone}
-              </span>
-              <button
-                type="button"
-                onClick={() => handleCopyPhone(ticket.id, cleanPhone)}
-                className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 text-[11px] font-bold inline-flex items-center gap-1 transition-colors cursor-pointer"
-              >
-                {copiedPhoneId === ticket.id ? (
-                  <>
-                    <Check className="w-3 h-3 text-emerald-600" />
-                    <span>تم النسخ</span>
-                  </>
-                ) : (
-                  <>
-                    <Copy className="w-3 h-3 text-slate-500" />
-                    <span>نسخ</span>
-                  </>
-                )}
-              </button>
-            </div>
-          ) : (
-            <div />
-          )}
-
-          {/* Actions: Segmented Status + Reply */}
-          <div className="flex items-center gap-2 flex-wrap">
-            {/* Segmented Status Buttons: جديدة · قيد المعالجة · تمت */}
-            <div
-              role="group"
-              aria-label="حالة التذكرة"
-              className="inline-flex items-center rounded-xl border border-slate-200 bg-slate-100 p-0.5 text-[11px] font-bold"
-            >
-              <button
-                type="button"
-                onClick={() => handleStatusChange(ticket.id, 'new')}
-                className={`px-2.5 py-1.5 rounded-lg transition-colors cursor-pointer ${
-                  ticket.status === 'new'
-                    ? 'bg-white text-slate-900 shadow-2xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                جديدة
-              </button>
-              <button
-                type="button"
-                onClick={() => handleStatusChange(ticket.id, 'in_progress')}
-                className={`px-2.5 py-1.5 rounded-lg transition-colors cursor-pointer ${
-                  ticket.status === 'in_progress'
-                    ? 'bg-blue-600 text-white shadow-2xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                قيد المعالجة
-              </button>
-              <button
-                type="button"
-                onClick={() => handleStatusChange(ticket.id, 'resolved')}
-                className={`px-2.5 py-1.5 rounded-lg transition-colors cursor-pointer ${
-                  ticket.status === 'resolved'
-                    ? 'bg-emerald-600 text-white shadow-2xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                تمت
-              </button>
-            </div>
-
-            {/* In-Site Reply Toggle Button */}
-            <button
-              type="button"
-              onClick={() => setReplyOpenId(isReplyOpen ? null : ticket.id)}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[40px] rounded-xl text-xs font-extrabold border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-                isReplyOpen
-                  ? 'bg-indigo-100 border-indigo-300 text-indigo-950'
-                  : 'bg-indigo-50 hover:bg-indigo-100 border-indigo-200 text-indigo-900'
-              }`}
-            >
-              <MessageSquare className="w-3.5 h-3.5" />
-              <span>{hasAdminReply ? 'إضافة رد' : 'رد داخل الموقع'}</span>
-            </button>
-
-            {/* Close Ticket (Permanent Deletion Everywhere) Button */}
-            <button
-              type="button"
-              onClick={() => setCloseTarget(ticket)}
-              title="إغلاق التذكرة وحذفها نهائياً من السجلات والخادم"
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[40px] rounded-xl text-xs font-extrabold border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-800 transition-colors cursor-pointer whitespace-nowrap shrink-0"
-            >
-              <ArchiveX className="w-3.5 h-3.5" />
-              <span>إغلاق التذكرة</span>
-            </button>
-          </div>
-        </div>
-      </div>
-    );
+    if (msg.audienceType === 'teachers') return 'جميع المعلمين';
+    if (msg.audienceType === 'students') return 'جميع الطلاب';
+    if (msg.audienceType === 'supervisors') return 'المشرف العام';
+    return 'الجميع (المشرف، المعلمون، الطلاب)';
   };
 
   return (
-    <div className="space-y-3">
-      {/* Section Switcher & Send Message CTA */}
-      <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2.5">
+    <div className="space-y-3.5">
+      {/* Mobile Compact Toolbar: Single Open/Closed Filter + ⋮ Menu (Sent Messages & Send Message) */}
+      <div className="md:hidden bg-white rounded-2xl p-2.5 border border-slate-200 shadow-2xs flex items-center justify-between gap-2">
+        {section === 'tickets' ? (
+          <div className="flex-1 grid grid-cols-2 gap-1 bg-slate-100 p-1 rounded-xl border border-slate-200">
+            <button
+              type="button"
+              onClick={() => setTicketTab('open')}
+              className={`min-h-[36px] px-2.5 py-1.5 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+                ticketTab === 'open'
+                  ? 'bg-indigo-900 text-white shadow-xs'
+                  : 'text-slate-600 hover:bg-white hover:text-slate-900'
+              }`}
+            >
+              <span>مفتوحة</span>
+              <span
+                className={`text-[11px] font-black tabular-nums ${
+                  ticketTab === 'open'
+                    ? 'text-indigo-200'
+                    : openTickets.length > 0
+                    ? 'text-slate-700'
+                    : 'text-slate-400'
+                }`}
+              >
+                ({openTickets.length})
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setTicketTab('closed')}
+              className={`min-h-[36px] px-2.5 py-1.5 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+                ticketTab === 'closed'
+                  ? 'bg-indigo-900 text-white shadow-xs'
+                  : 'text-slate-600 hover:bg-white hover:text-slate-900'
+              }`}
+            >
+              <span>مغلقة</span>
+              <span
+                className={`text-[11px] font-black tabular-nums ${
+                  ticketTab === 'closed'
+                    ? 'text-indigo-200'
+                    : closedTickets.length > 0
+                    ? 'text-slate-600'
+                    : 'text-slate-400'
+                }`}
+              >
+                ({closedTickets.length})
+              </span>
+            </button>
+          </div>
+        ) : (
+          <div className="flex items-center gap-2 flex-1 min-w-0">
+            <button
+              type="button"
+              onClick={() => setSection('tickets')}
+              className="min-h-[38px] px-3 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold flex items-center gap-1.5 shrink-0 cursor-pointer"
+            >
+              <LifeBuoy className="w-3.5 h-3.5 text-indigo-800" />
+              <span>التذاكر</span>
+            </button>
+            <span className="text-xs font-extrabold text-slate-800 truncate tabular-nums">
+              الرسائل المرسلة ({sentMessages.length})
+            </span>
+          </div>
+        )}
+
+        {/* Mobile Toolbar ⋮ Overflow Menu */}
         <div
-          role="tablist"
-          aria-label="أقسام الدعم الفني"
-          className="inline-flex items-center rounded-xl border border-slate-200 bg-white p-1 text-xs font-bold shadow-2xs"
+          className="relative shrink-0"
+          ref={openMenuId === 'mobile_toolbar' ? openMenuRef : undefined}
         >
           <button
             type="button"
-            role="tab"
-            aria-selected={activeSection === 'tickets'}
-            onClick={() => setActiveSection('tickets')}
-            className={`flex-1 sm:flex-none px-3.5 py-2 rounded-lg transition-colors cursor-pointer inline-flex items-center justify-center gap-1.5 tabular-nums ${
-              activeSection === 'tickets'
-                ? 'bg-indigo-900 text-white shadow-2xs'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
+            onClick={() =>
+              setOpenMenuId((prev) => (prev === 'mobile_toolbar' ? null : 'mobile_toolbar'))
+            }
+            aria-label="خيارات الدعم والرسائل"
+            aria-expanded={openMenuId === 'mobile_toolbar'}
+            aria-haspopup="menu"
+            className="w-10 h-10 rounded-xl bg-slate-50 hover:bg-slate-100 text-slate-600 border border-slate-200 flex items-center justify-center transition-colors cursor-pointer"
           >
-            <MessageSquare className="w-3.5 h-3.5" />
-            <span>التذاكر الواردة ({tickets.length})</span>
+            <MoreVertical className="w-4 h-4" />
           </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeSection === 'sent_messages'}
-            onClick={() => setActiveSection('sent_messages')}
-            className={`flex-1 sm:flex-none px-3.5 py-2 rounded-lg transition-colors cursor-pointer inline-flex items-center justify-center gap-1.5 tabular-nums ${
-              activeSection === 'sent_messages'
-                ? 'bg-indigo-900 text-white shadow-2xs'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            <Megaphone className="w-3.5 h-3.5" />
-            <span>الرسائل المرسلة ({sentMessages.length})</span>
-          </button>
+
+          {openMenuId === 'mobile_toolbar' && (
+            <div
+              role="menu"
+              className="absolute left-0 mt-1.5 w-48 bg-white rounded-xl border border-slate-200 shadow-lg py-1 z-30 text-right animate-fade-in"
+            >
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setOpenMenuId(null);
+                  setIsSendModalOpen(true);
+                }}
+                className="w-full px-3.5 py-2.5 text-xs font-bold text-indigo-900 hover:bg-indigo-50 flex items-center gap-2 cursor-pointer"
+              >
+                <Send className="w-3.5 h-3.5 text-indigo-700" />
+                <span>إرسال رسالة جديدة</span>
+              </button>
+              <div className="my-1 border-t border-slate-100" />
+              {section === 'tickets' ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setOpenMenuId(null);
+                    setSection('sent_messages');
+                  }}
+                  className="w-full px-3.5 py-2.5 text-xs font-bold text-slate-700 hover:bg-slate-50 flex items-center justify-between gap-2 cursor-pointer"
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <Megaphone className="w-3.5 h-3.5 text-slate-500" />
+                    <span>الرسائل المرسلة</span>
+                  </span>
+                  <span className="text-[11px] font-mono text-slate-400 tabular-nums">
+                    {sentMessages.length}
+                  </span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setOpenMenuId(null);
+                    setSection('tickets');
+                  }}
+                  className="w-full px-3.5 py-2.5 text-xs font-bold text-slate-700 hover:bg-slate-50 flex items-center gap-2 cursor-pointer"
+                >
+                  <LifeBuoy className="w-3.5 h-3.5 text-slate-500" />
+                  <span>العودة للتذاكر الواردة</span>
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Desktop Top Toolbar: Section Switcher + Open/Closed Sub-tabs + Send Message CTA */}
+      <div className="hidden md:flex bg-white rounded-2xl p-3 border border-slate-200 shadow-2xs flex-wrap items-center justify-between gap-2.5">
+        <div className="flex flex-wrap items-center gap-2">
+          {/* Primary Section Toggle (Unified Active Color: bg-indigo-900 text-white) */}
+          <div className="inline-flex items-center gap-1 bg-slate-100 p-1 rounded-xl border border-slate-200">
+            <button
+              type="button"
+              onClick={() => setSection('tickets')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+                section === 'tickets'
+                  ? 'bg-indigo-900 text-white shadow-xs'
+                  : 'text-slate-600 hover:bg-white hover:text-slate-900'
+              }`}
+            >
+              <LifeBuoy className="w-3.5 h-3.5" />
+              <span>التذاكر الواردة</span>
+              {unreadTicketsCount > 0 && (
+                <span
+                  dir="ltr"
+                  className="px-1.5 py-0.5 rounded-md text-[10px] font-mono font-black tabular-nums bg-amber-500 text-white"
+                >
+                  {unreadTicketsCount}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setSection('sent_messages')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+                section === 'sent_messages'
+                  ? 'bg-indigo-900 text-white shadow-xs'
+                  : 'text-slate-600 hover:bg-white hover:text-slate-900'
+              }`}
+            >
+              <Megaphone className="w-3.5 h-3.5" />
+              <span>الرسائل المرسلة</span>
+              <span
+                className={`px-1.5 py-0.5 rounded-md text-[10px] font-black tabular-nums ${
+                  section === 'sent_messages'
+                    ? 'bg-white/20 text-white'
+                    : sentMessages.length > 0
+                    ? 'bg-slate-200 text-slate-600'
+                    : 'bg-slate-200 text-slate-400'
+                }`}
+              >
+                {sentMessages.length}
+              </span>
+            </button>
+          </div>
+
+          {/* Open / Closed Tabs (Default: مفتوحة) */}
+          {section === 'tickets' && (
+            <div className="inline-flex items-center gap-1 bg-slate-100 p-1 rounded-xl border border-slate-200">
+              <button
+                type="button"
+                onClick={() => setTicketTab('open')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+                  ticketTab === 'open'
+                    ? 'bg-indigo-900 text-white shadow-xs'
+                    : 'text-slate-600 hover:bg-white hover:text-slate-900'
+                }`}
+              >
+                <span>مفتوحة</span>
+                <span
+                  className={`text-[11px] font-black tabular-nums ${
+                    ticketTab === 'open'
+                      ? 'text-indigo-200'
+                      : openTickets.length > 0
+                      ? 'text-slate-700'
+                      : 'text-slate-400'
+                  }`}
+                >
+                  ({openTickets.length})
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setTicketTab('closed')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+                  ticketTab === 'closed'
+                    ? 'bg-indigo-900 text-white shadow-xs'
+                    : 'text-slate-600 hover:bg-white hover:text-slate-900'
+                }`}
+              >
+                <span>مغلقة</span>
+                <span
+                  className={`text-[11px] font-black tabular-nums ${
+                    ticketTab === 'closed'
+                      ? 'text-indigo-200'
+                      : closedTickets.length > 0
+                      ? 'text-slate-600'
+                      : 'text-slate-400'
+                  }`}
+                >
+                  ({closedTickets.length})
+                </span>
+              </button>
+            </div>
+          )}
         </div>
 
         <button
           type="button"
-          onClick={() => setIsComposeOpen(true)}
-          className="min-h-[42px] px-4 py-2 rounded-xl bg-indigo-900 hover:bg-indigo-950 text-white text-xs font-extrabold inline-flex items-center justify-center gap-1.5 shadow-xs transition-colors cursor-pointer shrink-0"
+          onClick={() => setIsSendModalOpen(true)}
+          className="min-h-[38px] px-3.5 py-2 rounded-xl bg-indigo-900 hover:bg-indigo-950 text-white text-xs font-bold flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer whitespace-nowrap"
         >
           <Send className="w-3.5 h-3.5" />
-          <span>إرسال رسالة للمستخدمين</span>
+          <span>إرسال رسالة</span>
         </button>
       </div>
 
-      {activeSection === 'tickets' ? (
-        <>
-          {/* Search Bar */}
-          <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2 flex-wrap">
-            <div className="relative flex-1 min-w-[200px]">
-              <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                placeholder="بحث في تذاكر الدعم بالاسم أو الرسالة أو الجوال..."
-                className="w-full pr-9 pl-3 py-2 text-xs rounded-xl bg-white border border-slate-200 focus:outline-hidden focus:border-indigo-600 min-h-[40px]"
-              />
-            </div>
+      {/* SECTION 1: Support Tickets List (Collapsed 1-line cards by default) */}
+      {section === 'tickets' &&
+        (visibleTickets.length === 0 ? (
+          <div className="bg-white rounded-2xl p-10 text-center border border-slate-200 shadow-2xs">
+            <LifeBuoy className="w-10 h-10 text-slate-300 mx-auto mb-2.5" />
+            <p className="text-sm font-bold text-slate-700">
+              {ticketTab === 'open' ? 'لا توجد تذاكر مفتوحة ✓' : 'لا توجد تذاكر مغلقة'}
+            </p>
+            <p className="text-xs text-slate-500 mt-1">
+              {ticketTab === 'open'
+                ? 'ستظهر هنا فور وصول أي تذكرة جديدة أو رد من المستخدمين.'
+                : 'التذاكر التي يتم إغلاقها ستظهر هنا للرجوع إليها.'}
+            </p>
           </div>
+        ) : (
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-2xs divide-y divide-slate-100">
+            {visibleTickets.map((ticket) => {
+              const isExpanded = Boolean(expandedTicketIds[ticket.id]);
+              const isClosed = ticket.status === 'resolved';
+              const isUnread = !isClosed && isTicketAdminUnread(ticket);
+              const isNewReply = !isClosed && isTicketNewReply(ticket);
+              const isMenuOpen = openMenuId === `ticket_${ticket.id}`;
+              const replies = getTicketReplies(ticket);
+              const hasSupportReply = replies.some((r) => r.senderRole === 'admin');
+              const draft = replyDrafts[ticket.id] || '';
+              const firstLine = getFirstLine(ticket.message);
+              const categoryLabel = ticket.ticketType || 'أخرى..';
+              const detectedAction = detectStudentActionFromMessage(ticket.message);
+              const senderRoleLabel = ticket.senderRole
+                ? ROLE_LABELS[ticket.senderRole] || ticket.senderRole
+                : 'مستخدم';
 
-          {/* Tickets List (Grouped by consecutive same-sender) */}
-          {groupedTickets.length === 0 ? (
-            <div className="bg-white rounded-2xl p-8 text-center border border-slate-200 text-slate-500 text-xs">
-              لا توجد تذاكر دعم فني تطابق التصفية المحددة.
-            </div>
-          ) : (
-            <div className="space-y-3">
-              {groupedTickets.map((group) => {
-                if (group.tickets.length === 1) {
-                  return renderTicketCard(group.tickets[0]);
-                }
+              // Badge logic: NO «مغلقة» badge on closed rows; «جديدة» or «رد جديد» when unread; «قيد المعالجة» when read open
+              const statusBadge = isClosed ? null : isNewReply ? (
+                <span className="px-2 py-0.5 rounded-md text-[10px] font-extrabold bg-blue-50 text-blue-700 border border-blue-200 shrink-0">
+                  رد جديد
+                </span>
+              ) : isUnread || ticket.status === 'new' ? (
+                <span className="px-2 py-0.5 rounded-md text-[10px] font-extrabold bg-amber-50 text-amber-800 border border-amber-200 shrink-0">
+                  جديدة
+                </span>
+              ) : (
+                <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-slate-100 text-slate-600 border border-slate-200 shrink-0">
+                  قيد المعالجة
+                </span>
+              );
 
-                const isExpanded = Boolean(expandedGroups[group.groupKey]);
-                const extraCount = group.tickets.length - 1;
-
-                return (
-                  <div
-                    key={group.groupKey}
-                    className="rounded-2xl border border-slate-200 bg-slate-50/70 p-2 space-y-2"
-                  >
+              return (
+                <div
+                  key={ticket.id}
+                  className={`transition-colors ${
+                    isExpanded
+                      ? 'bg-slate-50/50'
+                      : isUnread
+                      ? 'bg-blue-50/30 hover:bg-blue-50/50'
+                      : 'hover:bg-slate-50/70'
+                  }`}
+                >
+                  {/* Collapsed 1-Line Summary Row: Unread Blue Dot, Name, Category, First Line, Status */}
+                  <div className="flex items-center gap-2 px-3.5 py-2.5">
                     <button
                       type="button"
-                      onClick={() =>
-                        setExpandedGroups((prev) => ({
-                          ...prev,
-                          [group.groupKey]: !prev[group.groupKey],
-                        }))
-                      }
-                      className="w-full px-3 py-2 rounded-xl bg-white border border-slate-200 hover:bg-slate-50 flex items-center justify-between gap-2 text-xs transition-colors cursor-pointer"
+                      onClick={() => toggleExpandTicket(ticket)}
+                      aria-expanded={isExpanded}
+                      className="flex-1 min-w-0 flex items-center gap-2.5 text-right cursor-pointer"
                     >
-                      <div className="flex items-center gap-2 min-w-0">
-                        <span className="font-extrabold text-slate-900 truncate">
-                          {group.senderName}
-                        </span>
-                        <span className="text-[11px] text-slate-500 font-semibold shrink-0">
-                          · {ROLE_LABELS[group.senderRole || 'guest'] || 'مستخدم'}
-                        </span>
-                      </div>
-                      <div className="flex items-center gap-1.5 text-indigo-800 font-extrabold shrink-0 tabular-nums">
-                        <span>
-                          {isExpanded
-                            ? `إخفاء (${group.tickets.length} تذاكر)`
-                            : `${group.tickets.length} تذاكر متتالية (+${extraCount})`}
-                        </span>
+                      <span className="text-slate-400 shrink-0">
                         {isExpanded ? (
                           <ChevronUp className="w-4 h-4" />
                         ) : (
                           <ChevronDown className="w-4 h-4" />
                         )}
-                      </div>
+                      </span>
+
+                      {isUnread && (
+                        <span
+                          className="w-2 h-2 rounded-full bg-blue-600 shrink-0"
+                          aria-label="غير مقروءة"
+                        />
+                      )}
+
+                      {/* Name */}
+                      <span
+                        className={`text-xs whitespace-nowrap shrink-0 max-w-[160px] truncate ${
+                          isUnread
+                            ? 'font-black text-slate-950'
+                            : 'font-bold text-slate-800'
+                        }`}
+                      >
+                        {ticket.senderName}
+                      </span>
+
+                      {/* Category */}
+                      <span className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-600 border border-slate-200/80 text-[10px] font-bold whitespace-nowrap shrink-0">
+                        {categoryLabel}
+                      </span>
+
+                      {/* First Line of Message */}
+                      <span
+                        className={`flex-1 min-w-0 text-xs truncate ${
+                          isUnread ? 'font-bold text-slate-900' : 'text-slate-600'
+                        }`}
+                      >
+                        {firstLine}
+                      </span>
+
+                      {/* Status Badge (omitted for closed rows) */}
+                      {statusBadge}
                     </button>
 
-                    {/* Always show the top/first ticket in the consecutive run */}
-                    {renderTicketCard(group.tickets[0])}
+                    {/* ⋮ Overflow Menu (Permanent Delete inside ⋮ only) */}
+                    <div
+                      className="relative shrink-0"
+                      ref={isMenuOpen ? openMenuRef : undefined}
+                    >
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setOpenMenuId((prev) =>
+                            prev === `ticket_${ticket.id}` ? null : `ticket_${ticket.id}`
+                          );
+                        }}
+                        aria-label={`خيارات تذكرة ${ticket.senderName}`}
+                        aria-expanded={isMenuOpen}
+                        aria-haspopup="menu"
+                        className="w-10 h-10 md:w-8 md:h-8 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 flex items-center justify-center cursor-pointer"
+                      >
+                        <MoreVertical className="w-4 h-4" />
+                      </button>
 
-                    {/* Show remaining consecutive tickets when expanded */}
-                    {isExpanded && (
-                      <div className="space-y-2 pt-0.5">
-                        {group.tickets.slice(1).map((t) => renderTicketCard(t))}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </>
-      ) : (
-        <>
-          {/* Sent Messages Search */}
-          <div className="relative">
-            <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
-            <input
-              type="text"
-              value={sentSearch}
-              onChange={(e) => setSentSearch(e.target.value)}
-              placeholder="بحث في الرسائل المرسلة بالعنوان أو النص أو اسم المستلم..."
-              className="w-full pr-9 pl-3 py-2 text-xs rounded-xl bg-white border border-slate-200 focus:outline-hidden focus:border-indigo-600 min-h-[40px]"
-            />
-          </div>
-
-          {filteredSentMessages.length === 0 ? (
-            <div className="bg-white rounded-2xl p-8 text-center border border-slate-200 space-y-3">
-              <div className="w-11 h-11 rounded-2xl bg-indigo-50 text-indigo-700 flex items-center justify-center mx-auto">
-                <Megaphone className="w-5 h-5" />
-              </div>
-              <div className="space-y-1">
-                <p className="text-sm font-extrabold text-slate-800">
-                  {sentMessages.length === 0
-                    ? 'لم يتم إرسال أي رسائل للمستخدمين بعد'
-                    : 'لا توجد رسائل مطابقة لبحثك'}
-                </p>
-                <p className="text-xs text-slate-500">
-                  يمكنك إرسال رسالة فورية تصل إلى صندوق الوارد للجميع أو للمعلمين فقط أو لأسماء محددة.
-                </p>
-              </div>
-              {sentMessages.length === 0 && (
-                <button
-                  type="button"
-                  onClick={() => setIsComposeOpen(true)}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 min-h-[40px] rounded-xl bg-indigo-900 hover:bg-indigo-950 text-white text-xs font-extrabold transition-colors cursor-pointer"
-                >
-                  <Send className="w-3.5 h-3.5" />
-                  <span>إرسال أول رسالة</span>
-                </button>
-              )}
-            </div>
-          ) : (
-            <div className="space-y-3">
-              {filteredSentMessages.map((msg) => {
-                const audienceInfo = AUDIENCE_META[msg.audienceType] || AUDIENCE_META.all;
-                const reads = readsByMessageId.get(msg.id) || [];
-                const isReadersOpen = expandedReadersMsgId === msg.id;
-                const relativeTime = formatRelativeTimeArabic(msg.createdAt);
-                const customNames = msg.recipientNames || [];
-                const showAllNames = Boolean(expandedRecipientsMsgIds[msg.id]);
-                const displayedNames = showAllNames ? customNames : customNames.slice(0, 6);
-
-                return (
-                  <div
-                    key={msg.id}
-                    className="bg-white rounded-2xl p-4 border border-slate-200 hover:border-slate-300 transition-colors space-y-3 shadow-2xs"
-                  >
-                    {/* Header Strip */}
-                    <div className="flex items-start justify-between gap-2 flex-wrap">
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <span
-                          className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg text-xs font-extrabold border ${audienceInfo.badgeClass}`}
+                      {isMenuOpen && (
+                        <div
+                          role="menu"
+                          className="absolute left-0 mt-1 w-44 bg-white rounded-xl border border-slate-200 shadow-lg py-1 z-30 text-right animate-fade-in"
                         >
-                          {renderAudienceIcon(msg.audienceType)}
-                          <span>
-                            إلى: {audienceInfo.label}
-                            {msg.recipientCount > 0 ? ` (${msg.recipientCount})` : ''}
+                          {!isClosed ? (
+                            <button
+                              type="button"
+                              role="menuitem"
+                              onClick={() => {
+                                setOpenMenuId(null);
+                                handleStatusChange(ticket.id, 'resolved');
+                              }}
+                              className="w-full px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50 flex items-center gap-2 cursor-pointer"
+                            >
+                              <CheckCircle2 className="w-3.5 h-3.5 text-indigo-700" />
+                              <span>إغلاق التذكرة</span>
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              role="menuitem"
+                              onClick={() => {
+                                setOpenMenuId(null);
+                                handleStatusChange(ticket.id, 'in_progress');
+                              }}
+                              className="w-full px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50 flex items-center gap-2 cursor-pointer"
+                            >
+                              <RotateCcw className="w-3.5 h-3.5 text-indigo-700" />
+                              <span>إعادة فتح التذكرة</span>
+                            </button>
+                          )}
+                          <div className="my-1 border-t border-slate-100" />
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setOpenMenuId(null);
+                              setDeleteTarget(ticket);
+                            }}
+                            className="w-full px-3 py-2 text-xs font-bold text-rose-600 hover:bg-rose-50 flex items-center gap-2 cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5 text-rose-600" />
+                            <span>حذف التذكرة نهائياً</span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Expanded Ticket Body */}
+                  {isExpanded && (
+                    <div className="px-4 pb-4 pt-1 border-t border-slate-100/80 space-y-3 animate-fade-in">
+                      {/* Meta Info Bar */}
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 pt-1.5">
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                          <span className="inline-flex items-center gap-1 font-bold text-slate-700">
+                            <UserIcon className="w-3.5 h-3.5 text-slate-400" />
+                            {senderRoleLabel}
                           </span>
-                        </span>
-                        <span className="text-[11px] text-slate-500 font-semibold">
-                          · {msg.senderName}
-                        </span>
+                          <span className="inline-flex items-center gap-1 tabular-nums">
+                            <Clock className="w-3 h-3 text-slate-400" />
+                            {formatDateTime(ticket.createdAt)}
+                          </span>
+                          {ticket.senderPhone && (
+                            <span className="inline-flex items-center gap-2" dir="ltr">
+                              <a
+                                href={`tel:${ticket.senderPhone.replace(/[^\d+]/g, '')}`}
+                                className="inline-flex items-center gap-1 font-mono font-bold text-indigo-800 hover:underline"
+                              >
+                                <Phone className="w-3 h-3 text-indigo-600" />
+                                {ticket.senderPhone}
+                              </a>
+                              <a
+                                href={formatWhatsAppLink(ticket.senderPhone, ticket.senderName)}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 text-[10px] font-bold"
+                                dir="rtl"
+                              >
+                                <WhatsAppIcon className="w-3 h-3 text-[#25D366]" />
+                                <span>واتساب</span>
+                              </a>
+                            </span>
+                          )}
+                        </div>
+
+                        {/* Unified Non-Red Ticket Actions */}
+                        <div className="flex items-center gap-1.5">
+                          {!isClosed ? (
+                            <>
+                              {ticket.status === 'new' && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleStatusChange(ticket.id, 'in_progress')}
+                                  className="px-2.5 py-1 rounded-lg bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 text-[11px] font-bold transition-colors cursor-pointer"
+                                >
+                                  قيد المعالجة
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => handleStatusChange(ticket.id, 'resolved')}
+                                className="px-3 py-1 rounded-lg bg-indigo-900 hover:bg-indigo-950 text-white text-[11px] font-bold flex items-center gap-1 transition-colors cursor-pointer"
+                              >
+                                <CheckCircle2 className="w-3.5 h-3.5" />
+                                <span>إغلاق التذكرة</span>
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => handleStatusChange(ticket.id, 'in_progress')}
+                              className="px-3 py-1 rounded-lg bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 text-[11px] font-bold flex items-center gap-1 transition-colors cursor-pointer"
+                            >
+                              <RotateCcw className="w-3.5 h-3.5" />
+                              <span>إعادة فتح التذكرة</span>
+                            </button>
+                          )}
+                        </div>
                       </div>
 
-                      <span className="text-[11px] text-slate-500 tabular-nums shrink-0">
-                        {relativeTime ? `${relativeTime} · ` : ''}
-                        {formatHijriDateTime(msg.createdAt)}
-                      </span>
-                    </div>
+                      {/* Full Message */}
+                      <div className="bg-white rounded-xl p-3 border border-slate-200/90 text-xs text-slate-800 leading-relaxed whitespace-pre-wrap">
+                        {ticket.message}
+                      </div>
 
-                    {/* Custom recipients list */}
-                    {msg.audienceType === 'custom' && customNames.length > 0 && (
-                      <div className="flex items-center gap-1.5 flex-wrap text-[11px]">
-                        <span className="font-bold text-slate-500">المستلمون:</span>
-                        {displayedNames.map((name, i) => (
-                          <span
-                            key={`${msg.id}_rec_${i}`}
-                            className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 font-bold border border-slate-200/80"
-                          >
-                            {name}
-                          </span>
-                        ))}
-                        {customNames.length > 6 && (
+                      {/* Execute Student Add / Delete CTA */}
+                      {onExecuteTicketAction && !isClosed && detectedAction && (
+                        <div className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-indigo-50/70 border border-indigo-200">
+                          <div className="min-w-0">
+                            <p className="text-[11px] font-extrabold text-indigo-950">
+                              {detectedAction.type === 'add'
+                                ? 'إجراء سريع: إضافة الطالب المطلوب'
+                                : 'إجراء سريع: حذف الطالب المطلوب'}
+                            </p>
+                            {detectedAction.studentName && (
+                              <p className="text-[11px] text-indigo-800 font-bold truncate mt-0.5">
+                                الطالب: {detectedAction.studentName}
+                              </p>
+                            )}
+                          </div>
                           <button
                             type="button"
                             onClick={() =>
-                              setExpandedRecipientsMsgIds((prev) => ({
-                                ...prev,
-                                [msg.id]: !prev[msg.id],
-                              }))
+                              onExecuteTicketAction({
+                                ticketId: ticket.id,
+                                type: detectedAction.type,
+                                studentName: detectedAction.studentName,
+                              })
                             }
-                            className="text-indigo-800 hover:text-indigo-950 font-extrabold cursor-pointer px-1"
+                            className="px-3 py-1.5 rounded-lg bg-indigo-900 hover:bg-indigo-950 text-white text-[11px] font-bold flex items-center gap-1.5 shrink-0 cursor-pointer"
                           >
-                            {showAllNames
-                              ? 'عرض أقل'
-                              : `+${customNames.length - 6} آخرين`}
+                            {detectedAction.type === 'add' ? (
+                              <>
+                                <UserPlus className="w-3.5 h-3.5" />
+                                <span>تنفيذ الإضافة</span>
+                              </>
+                            ) : (
+                              <>
+                                <UserMinus className="w-3.5 h-3.5" />
+                                <span>تنفيذ الحذف</span>
+                              </>
+                            )}
                           </button>
-                        )}
-                      </div>
-                    )}
-
-                    {/* Title & Message Body */}
-                    <div className="p-3 bg-slate-50/90 rounded-xl border border-slate-100 space-y-1">
-                      {msg.title && (
-                        <h4 className="text-xs sm:text-sm font-black text-slate-900">
-                          {msg.title}
-                        </h4>
+                        </div>
                       )}
-                      <p className="text-xs sm:text-sm text-slate-800 leading-relaxed font-medium whitespace-pre-line">
-                        {msg.body}
+
+                      {/* Reply Thread */}
+                      {replies.length > 0 && (
+                        <div className="space-y-2">
+                          <div className="flex items-center justify-between text-[11px] text-slate-500">
+                            <span className="font-bold flex items-center gap-1 text-slate-700">
+                              <MessageSquare className="w-3.5 h-3.5 text-indigo-700" />
+                              المحادثة ({replies.length})
+                            </span>
+                            {hasSupportReply && (
+                              <span
+                                className={`inline-flex items-center gap-1 font-bold ${
+                                  ticket.unreadByUser ? 'text-amber-700' : 'text-slate-500'
+                                }`}
+                              >
+                                {ticket.unreadByUser ? (
+                                  <>
+                                    <MailCheck className="w-3.5 h-3.5" />
+                                    <span>لم يقرأ المرسل الرد بعد</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <MailOpen className="w-3.5 h-3.5" />
+                                    <span>تمت القراءة</span>
+                                  </>
+                                )}
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="space-y-1.5">
+                            {replies.map((reply) => {
+                              const isSupport = reply.senderRole === 'admin';
+                              return (
+                                <div
+                                  key={reply.id}
+                                  className={`rounded-xl p-2.5 border text-xs ${
+                                    isSupport
+                                      ? 'bg-indigo-50/70 border-indigo-200/80 text-indigo-950'
+                                      : 'bg-white border-slate-200 text-slate-800'
+                                  }`}
+                                >
+                                  <div className="flex items-center justify-between gap-2 mb-1 text-[10px]">
+                                    <span className="font-extrabold">
+                                      {isSupport ? 'الدعم الفني' : reply.senderName}
+                                    </span>
+                                    <span className="text-slate-400 tabular-nums">
+                                      {formatDateTime(reply.createdAt)}
+                                    </span>
+                                  </div>
+                                  <p className="leading-relaxed whitespace-pre-wrap">
+                                    {reply.message}
+                                  </p>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Reply Composer */}
+                      <div className="bg-white rounded-xl p-2.5 border border-slate-200 space-y-2">
+                        <textarea
+                          rows={2}
+                          value={draft}
+                          onChange={(e) =>
+                            setReplyDrafts((prev) => ({
+                              ...prev,
+                              [ticket.id]: e.target.value,
+                            }))
+                          }
+                          placeholder="اكتب رد الدعم الفني ليصل مباشرة لصندوق وارد المرسل..."
+                          className="w-full px-3 py-2 text-xs rounded-lg bg-slate-50 border border-slate-200 focus:bg-white focus:border-indigo-500 focus:outline-hidden resize-none"
+                        />
+                        <div className="flex flex-wrap items-center justify-end gap-2">
+                          <button
+                            type="button"
+                            onClick={() => handleSendReply(ticket, false)}
+                            disabled={!draft.trim()}
+                            className="px-3 py-1.5 rounded-lg bg-indigo-900 hover:bg-indigo-950 disabled:opacity-40 text-white text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer disabled:cursor-not-allowed"
+                          >
+                            <Send className="w-3.5 h-3.5" />
+                            <span>إرسال الرد</span>
+                          </button>
+                          {!isClosed && (
+                            <button
+                              type="button"
+                              onClick={() => handleSendReply(ticket, true)}
+                              disabled={!draft.trim()}
+                              className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-900 disabled:opacity-40 text-white text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer disabled:cursor-not-allowed"
+                            >
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              <span>إرسال وإغلاق التذكرة</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        ))}
+
+      {/* SECTION 2: Sent Outbound Support Messages */}
+      {section === 'sent_messages' &&
+        (sentMessages.length === 0 ? (
+          <div className="bg-white rounded-2xl p-10 text-center border border-slate-200 shadow-2xs space-y-2.5">
+            <Megaphone className="w-10 h-10 text-slate-300 mx-auto" />
+            <p className="text-sm font-bold text-slate-700">
+              لم تُرسل أي رسائل من الدعم الفني بعد
+            </p>
+            <p className="text-xs text-slate-500">
+              يمكنك إرسال رسالة فردية أو جماعية للمعلمين أو الطلاب أو المشرف العام مع تتبّع القراءة.
+            </p>
+          </div>
+        ) : (
+          <div className="space-y-2.5">
+            {sentMessages.map((msg) => {
+              const reads = repository.getSupportMessageReads(msg.id);
+              const totalTarget = msg.recipientCount || 0;
+              const readCount = reads.length;
+              const isReadsExpanded = expandedReadMsgId === msg.id;
+              const isMenuOpen = openMenuId === `msg_${msg.id}`;
+
+              return (
+                <div
+                  key={msg.id}
+                  className="bg-white rounded-2xl p-4 border border-slate-200 shadow-2xs space-y-2.5"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <h4 className="text-xs font-extrabold text-slate-900">
+                          {msg.title || 'رسالة من الدعم الفني'}
+                        </h4>
+                        <span className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-600 border border-slate-200 text-[10px] font-bold inline-flex items-center gap-1">
+                          <Users className="w-3 h-3" />
+                          <span>{getAudienceLabel(msg)}</span>
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-400 tabular-nums">
+                        {formatDateTime(msg.createdAt)} · المرسل: {msg.senderName}
                       </p>
                     </div>
 
-                    {/* Footer: Read Receipts + Delete */}
-                    <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-100 flex-wrap">
+                    {/* ⋮ Overflow Menu for Sent Message Delete */}
+                    <div
+                      className="relative shrink-0"
+                      ref={isMenuOpen ? openMenuRef : undefined}
+                    >
                       <button
                         type="button"
                         onClick={() =>
-                          setExpandedReadersMsgId(isReadersOpen ? null : msg.id)
+                          setOpenMenuId((prev) =>
+                            prev === `msg_${msg.id}` ? null : `msg_${msg.id}`
+                          )
                         }
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[36px] rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 text-xs font-bold transition-colors cursor-pointer tabular-nums"
+                        aria-label="خيارات الرسالة"
+                        aria-expanded={isMenuOpen}
+                        aria-haspopup="menu"
+                        className="w-8 h-8 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 flex items-center justify-center cursor-pointer"
                       >
-                        <Eye className="w-3.5 h-3.5 text-emerald-700" />
-                        <span>
-                          قرأها {reads.length}
-                          {msg.recipientCount > 0 ? ` من ${msg.recipientCount}` : ''}
-                        </span>
-                        {isReadersOpen ? (
-                          <ChevronUp className="w-3.5 h-3.5 text-slate-400" />
-                        ) : (
-                          <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
-                        )}
+                        <MoreVertical className="w-4 h-4" />
                       </button>
 
+                      {isMenuOpen && (
+                        <div
+                          role="menu"
+                          className="absolute left-0 mt-1 w-36 bg-white rounded-xl border border-slate-200 shadow-lg py-1 z-30 text-right animate-fade-in"
+                        >
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setOpenMenuId(null);
+                              setDeleteMsgTarget(msg);
+                            }}
+                            className="w-full px-3 py-2 text-xs font-bold text-rose-600 hover:bg-rose-50 flex items-center gap-2 cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5 text-rose-600" />
+                            <span>حذف الرسالة</span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  <p className="text-xs text-slate-700 bg-slate-50 rounded-xl p-3 border border-slate-100 whitespace-pre-wrap leading-relaxed">
+                    {msg.body}
+                  </p>
+
+                  <div className="flex items-center justify-between pt-1 text-[11px]">
+                    <span className="inline-flex items-center gap-1.5 text-slate-600 font-bold tabular-nums">
+                      <Eye className="w-3.5 h-3.5 text-indigo-700" />
+                      <span>
+                        قرأها: {readCount}
+                        {totalTarget > 0 ? ` من ${totalTarget}` : ''}
+                      </span>
+                    </span>
+
+                    {readCount > 0 && (
                       <button
                         type="button"
-                        onClick={() => setDeleteMsgTarget(msg)}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[36px] rounded-xl text-xs font-extrabold border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-800 transition-colors cursor-pointer"
+                        onClick={() =>
+                          setExpandedReadMsgId(isReadsExpanded ? null : msg.id)
+                        }
+                        className="text-indigo-800 hover:text-indigo-950 font-bold flex items-center gap-1 cursor-pointer"
                       >
-                        <Trash2 className="w-3.5 h-3.5" />
-                        <span>حذف الرسالة</span>
-                      </button>
-                    </div>
-
-                    {/* Expanded Readers Drawer */}
-                    {isReadersOpen && (
-                      <div className="p-3 rounded-xl bg-slate-50 border border-slate-200/80 space-y-2">
-                        <div className="text-[11px] font-extrabold text-slate-700">
-                          سجل القراءة ({reads.length})
-                        </div>
-                        {reads.length === 0 ? (
-                          <p className="text-xs text-slate-500">
-                            لم يقرأ أي مستلم هذه الرسالة حتى الآن.
-                          </p>
+                        <span>{isReadsExpanded ? 'إخفاء القارئين' : 'عرض القارئين'}</span>
+                        {isReadsExpanded ? (
+                          <ChevronUp className="w-3.5 h-3.5" />
                         ) : (
-                          <div className="max-h-44 overflow-y-auto divide-y divide-slate-200/60 bg-white rounded-lg border border-slate-200/70">
-                            {reads.map((r) => (
-                              <div
-                                key={r.id}
-                                className="px-3 py-2 flex items-center justify-between gap-2 text-xs"
-                              >
-                                <div className="flex items-center gap-1.5 min-w-0">
-                                  <CheckCheck className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                                  <span className="font-bold text-slate-800 truncate">
-                                    {r.userName}
-                                  </span>
-                                  <span className="text-[11px] text-slate-500 shrink-0">
-                                    · {ROLE_LABELS[r.userRole] || 'مستخدم'}
-                                  </span>
-                                </div>
-                                <span className="text-[11px] text-slate-400 tabular-nums shrink-0">
-                                  {formatHijriDateTime(r.readAt)}
-                                </span>
-                              </div>
-                            ))}
-                          </div>
+                          <ChevronDown className="w-3.5 h-3.5" />
                         )}
-                      </div>
+                      </button>
                     )}
                   </div>
-                );
-              })}
-            </div>
-          )}
-        </>
-      )}
 
-      {/* Compose Support Message Modal */}
+                  {isReadsExpanded && reads.length > 0 && (
+                    <div className="bg-slate-50 rounded-xl p-2.5 border border-slate-200/80 space-y-1">
+                      {reads.map((r) => (
+                        <div
+                          key={r.id}
+                          className="flex items-center justify-between text-[11px] py-1 border-b border-slate-100 last:border-b-0"
+                        >
+                          <span className="font-bold text-slate-700">
+                            {r.userName}{' '}
+                            <span className="text-slate-400 font-normal">
+                              ({ROLE_LABELS[r.userRole] || r.userRole})
+                            </span>
+                          </span>
+                          <span className="text-slate-400 tabular-nums">
+                            {formatDateTime(r.readAt)}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        ))}
+
+      {/* Send Outbound Support Message Modal */}
       <SendSupportMessageModal
-        isOpen={isComposeOpen}
-        onClose={() => setIsComposeOpen(false)}
+        isOpen={isSendModalOpen}
+        onClose={() => setIsSendModalOpen(false)}
         onSent={() => {
-          setActiveSection('sent_messages');
-          setTick((t) => t + 1);
+          setSentMessages(repository.getSupportMessages());
+          setSection('sent_messages');
         }}
       />
 
-      {/* Close Ticket Confirmation Modal */}
-      {closeTarget && (
-        <ConfirmationModal
-          isOpen={!!closeTarget}
-          onClose={() => {
-            if (!isClosing) setCloseTarget(null);
-          }}
-          onConfirm={handleConfirmCloseTicket}
-          title="إغلاق التذكرة وحذفها نهائياً"
-          message={`هل أنت متأكد من إغلاق تذكرة "${closeTarget.ticketType}" المقدمة من (${closeTarget.senderName})؟\n\nسيتم حذف التذكرة وكافة ردودها وسجلاتها نهائياً من حسابك، ومن صندوق وارد صاحب التذكرة، ومن الخادم لتوفير المساحة، ولا يمكن استعادتها بعد الإغلاق.`}
-          confirmText="نعم، إغلاق وحذف نهائياً"
-          cancelText="إلغاء"
-          type="danger"
-          loading={isClosing}
-        />
-      )}
+      {/* Permanent Delete Ticket Confirmation Modal */}
+      <ConfirmationModal
+        isOpen={!!deleteTarget}
+        onClose={() => {
+          if (!isDeletingTicket) setDeleteTarget(null);
+        }}
+        onConfirm={handleConfirmPermanentDelete}
+        title="حذف التذكرة نهائياً"
+        message={`هل أنت متأكد من حذف تذكرة «${deleteTarget?.senderName}» نهائياً مع كافة الردود؟ لا يمكن التراجع عن هذا الإجراء.`}
+        confirmText="نعم، حذف نهائياً"
+        type="danger"
+        loading={isDeletingTicket}
+      />
 
-      {/* Delete Sent Message Confirmation Modal */}
-      {deleteMsgTarget && (
-        <ConfirmationModal
-          isOpen={!!deleteMsgTarget}
-          onClose={() => {
-            if (!isDeletingMsg) setDeleteMsgTarget(null);
-          }}
-          onConfirm={handleConfirmDeleteMessage}
-          title="حذف الرسالة المرسلة"
-          message={`هل أنت متأكد من حذف هذه الرسالة؟\n\nسيتم إزالتها نهائياً من سجل الرسائل المرسلة ومن صندوق الوارد لدى جميع المستلمين، ولن يمكن استعادتها بعد الحذف.`}
-          confirmText="نعم، حذف الرسالة"
-          cancelText="إلغاء"
-          type="danger"
-          loading={isDeletingMsg}
-        />
-      )}
+      {/* Delete Sent Support Message Confirmation Modal */}
+      <ConfirmationModal
+        isOpen={!!deleteMsgTarget}
+        onClose={() => {
+          if (!isDeletingMsg) setDeleteMsgTarget(null);
+        }}
+        onConfirm={handleConfirmDeleteSentMessage}
+        title="حذف الرسالة المرسلة"
+        message={`هل تريد حذف الرسالة «${deleteMsgTarget?.title || 'رسالة من الدعم الفني'}» من صندوق وارد المستلمين وسجلات القراءة؟`}
+        confirmText="نعم، حذف الرسالة"
+        type="danger"
+        loading={isDeletingMsg}
+      />
     </div>
   );
 };

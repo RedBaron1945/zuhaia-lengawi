@@ -23,7 +23,7 @@ const firebaseConfig = {
   measurementId: env.VITE_FIREBASE_MEASUREMENT_ID || 'G-TDRM5SJJ25',
 };
 
-export const app = getApps().length ? getApp() : initializeApp(firebaseConfig);
+const app = getApps().length ? getApp() : initializeApp(firebaseConfig);
 
 // Firestore with a persistent multi-tab IndexedDB cache to minimise reads across tabs & reloads.
 let firestoreDb: Firestore;

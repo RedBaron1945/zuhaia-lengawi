@@ -1,5 +1,5 @@
 import React from 'react';
-import { Home, Gift, Clock, Award, Users, BookOpen, BarChart3, Settings, LifeBuoy, Trophy, AlertTriangle } from 'lucide-react';
+import { Home, Gift, Clock, Award, Users, BookOpen, BarChart3, LifeBuoy, Trophy, AlertTriangle } from 'lucide-react';
 import { Role } from '../../types';
 
 interface BottomNavProps {
@@ -39,7 +39,6 @@ export const BottomNav: React.FC<BottomNavProps> = ({ role, activeTab, onTabChan
           { id: 'students', label: 'الطلاب', icon: Users },
           { id: 'rewards_mgmt', label: 'المتجر', icon: Gift },
           { id: 'tickets', label: 'الدعم', icon: LifeBuoy },
-          { id: 'settings', label: 'القواعد', icon: Settings },
           { id: 'audit', label: 'السجل', icon: Clock },
           { id: 'errors', label: 'الأخطاء', icon: AlertTriangle },
         ];
@@ -59,37 +58,50 @@ export const BottomNav: React.FC<BottomNavProps> = ({ role, activeTab, onTabChan
         {tabs.map((tab) => {
           const Icon = tab.icon;
           const isActive = activeTab === tab.id;
+          const rawBadge = badges ? badges[tab.id] : undefined;
+          const numericBadge = typeof rawBadge === 'number' ? rawBadge : 0;
+          const showNumericBadge = typeof rawBadge === 'number' && numericBadge > 0;
+          const showBooleanDot = rawBadge === true;
+          const badgeColorClass =
+            tab.id === 'errors' ? 'bg-rose-600' : 'bg-amber-500';
+
           return (
             <button
               key={tab.id}
+              type="button"
               onClick={() => onTabChange(tab.id)}
-              className={`flex flex-col items-center justify-center h-full min-h-[44px] transition-colors relative ${
+              className={`flex flex-col items-center justify-center h-full min-h-[44px] transition-colors relative cursor-pointer ${
                 isActive ? 'text-teal-700 font-bold' : 'text-slate-500 hover:text-slate-800 font-medium'
               }`}
               aria-label={tab.label}
+              aria-current={isActive ? 'page' : undefined}
             >
               <div
-                className={`p-1 rounded-xl transition-all relative ${
-                  isActive ? 'bg-teal-50 text-teal-700 scale-105' : ''
+                className={`px-2.5 py-1 rounded-xl transition-all relative ${
+                  isActive ? 'bg-teal-50 text-teal-700' : ''
                 }`}
               >
                 <Icon className="w-5 h-5 stroke-[2.2]" />
-                {badges && badges[tab.id] ? (
-                  typeof badges[tab.id] === 'number' && (badges[tab.id] as number) > 0 ? (
-                    <span className="absolute -top-1 -right-1 bg-amber-500 text-white text-[9px] font-black rounded-full min-w-[16px] h-4 px-1 flex items-center justify-center border-2 border-white shadow-xs">
-                      {badges[tab.id]}
-                    </span>
-                  ) : (
-                    <span className="absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-amber-500 border-2 border-white" />
-                  )
+                {showNumericBadge ? (
+                  <span
+                    dir="ltr"
+                    className={`absolute -top-1 -right-0.5 ${badgeColorClass} text-white text-[9px] font-mono font-black tabular-nums rounded-full min-w-[16px] h-4 px-1 flex items-center justify-center border-2 border-white shadow-xs`}
+                  >
+                    {numericBadge > 99 ? '99+' : numericBadge}
+                  </span>
+                ) : showBooleanDot ? (
+                  <span
+                    className={`absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full ${badgeColorClass} border-2 border-white`}
+                  />
                 ) : null}
               </div>
-              <span className={`text-[10px] mt-0.5 tracking-tight ${isActive ? 'font-bold text-teal-800' : ''}`}>
+              <span
+                className={`text-[10px] mt-0.5 tracking-tight ${
+                  isActive ? 'font-extrabold text-teal-800' : ''
+                }`}
+              >
                 {tab.label}
               </span>
-              {isActive && (
-                <span className="absolute bottom-1 w-1.5 h-1.5 rounded-full bg-teal-600" />
-              )}
             </button>
           );
         })}
