@@ -155,6 +155,18 @@ export const SupportTicketsManager: React.FC<SupportTicketsManagerProps> = ({
     return unsub;
   }, []);
 
+  useEffect(() => {
+    if (section !== 'sent_messages') return;
+    let active = true;
+    void repository.refreshAdminSupportMessages(true).then(() => {
+      if (!active) return;
+      setSentMessages(repository.getSupportMessages());
+    });
+    return () => {
+      active = false;
+    };
+  }, [section]);
+
   // Focus & expand specific ticket when navigated from Bell / Toast
   useEffect(() => {
     if (!focusedTicketId) return;

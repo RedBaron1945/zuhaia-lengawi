@@ -89,6 +89,11 @@ export const RewardsCatalog: React.FC<RewardsCatalogProps> = ({ student, onRedee
   };
 
   const handleOpenRedeem = (reward: Reward) => {
+    if (isRedeeming) return;
+    if (reward.remainingQuantity <= 0) {
+      showToast('عذراً، نفدت كمية هذه المكافأة حالياً.', 'error');
+      return;
+    }
     if (student.currentPoints < reward.costPoints) {
       showToast(
         `عفواً، رصيدك (${student.currentPoints} نقطة) لا يكفي لاسترداد هذه المكافأة (${reward.costPoints} نقطة).`,
@@ -100,19 +105,21 @@ export const RewardsCatalog: React.FC<RewardsCatalogProps> = ({ student, onRedee
     setIsModalOpen(true);
   };
 
-  const handleConfirmRedeem = () => {
+  const handleConfirmRedeem = async () => {
     if (!selectedReward || isRedeeming) return;
     setIsRedeeming(true);
     try {
-      const result = repository.createRedemptionRequest(student.id, selectedReward.id);
+      const result = await repository.createRedemptionRequest(student.id, selectedReward.id);
 
       if (result.success) {
-        showToast(`تم استرداد ${selectedReward.title} بنجاح! طلبك الآن بانتظار موافقة المشرف. 🎉`, 'success');
+        showToast(result.message, 'success');
         setIsModalOpen(false);
         setSelectedReward(null);
         if (onRedeemSuccess) onRedeemSuccess();
       } else {
         showToast(result.message, 'error');
+        setIsModalOpen(false);
+        setSelectedReward(null);
       }
     } finally {
       setIsRedeeming(false);
@@ -195,7 +202,8 @@ export const RewardsCatalog: React.FC<RewardsCatalogProps> = ({ student, onRedee
         ) : (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
             {availableRewards.map((reward) => {
-              const canAfford = student.currentPoints >= reward.costPoints;
+              const isOutOfStock = reward.remainingQuantity <= 0;
+              const canAfford = !isOutOfStock && student.currentPoints >= reward.costPoints;
 
               return (
                 <div
@@ -233,7 +241,7 @@ export const RewardsCatalog: React.FC<RewardsCatalogProps> = ({ student, onRedee
                     </div>
 
                     {/* Points deficit notice if not enough points */}
-                    {!canAfford && (
+                    {!isOutOfStock && !canAfford && (
                       <div className="flex items-center justify-center text-[11px] mb-3 pt-2 border-t border-slate-100">
                         <span className="text-amber-700 font-semibold">
                           ينقصك {reward.costPoints - student.currentPoints} نقطة
@@ -246,14 +254,16 @@ export const RewardsCatalog: React.FC<RewardsCatalogProps> = ({ student, onRedee
                   <button
                     type="button"
                     onClick={() => handleOpenRedeem(reward)}
-                    disabled={!canAfford}
+                    disabled={!canAfford || isRedeeming}
                     className={`w-full min-h-[44px] rounded-xl font-bold text-xs transition-all flex items-center justify-center gap-1.5 shadow-xs ${
                       canAfford
-                        ? 'bg-teal-700 hover:bg-teal-800 text-white active:scale-[0.98] cursor-pointer'
+                        ? 'bg-teal-700 hover:bg-teal-800 text-white active:scale-[0.98] cursor-pointer disabled:opacity-60'
                         : 'bg-slate-100 text-slate-400 cursor-not-allowed border border-slate-200'
                     }`}
                   >
-                    {canAfford ? (
+                    {isOutOfStock ? (
+                      <span>نفدت الكمية</span>
+                    ) : canAfford ? (
                       <>
                         <ShoppingBag className="w-4 h-4" />
                         <span>استرداد المكافأة</span>
@@ -273,13 +283,16 @@ export const RewardsCatalog: React.FC<RewardsCatalogProps> = ({ student, onRedee
       {selectedReward && (
         <ConfirmationModal
           isOpen={isModalOpen}
-          onClose={() => setIsModalOpen(false)}
+          onClose={() => {
+            if (!isRedeeming) setIsModalOpen(false);
+          }}
           onConfirm={handleConfirmRedeem}
           title="🎁 استرداد المكافأة"
-          message={`هل أنت متأكد من استرداد ${selectedReward.title}؟\nسيتم خصم ${selectedReward.costPoints} نقطة من رصيدك الحالي (${student.currentPoints} نقطة).`}
+          message={`هل أنت متأكد من استرداد ${selectedReward.title}؟\nسيتم خصم ${selectedReward.costPoints} نقطة من رصيدك الحالي (${student.currentPoints} نقطة) فوراً، ولا تُسترجع إلا إذا ألغى المشرف الطلب.`}
           confirmText="تأكيد الاسترداد"
           cancelText="إلغاء"
           type="reward"
+          loading={isRedeeming}
           iconEmoji={selectedReward.emoji}
           imageUrl={selectedReward.imageUrl}
         />

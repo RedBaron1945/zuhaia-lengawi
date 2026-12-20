@@ -38,7 +38,7 @@ const TOAST_THROTTLE_MS = 10_000;
 export const AdminView: React.FC<AdminViewProps> = ({ currentUser }) => {
   const [activeTab, setActiveTab] = useState<AdminTab>('students');
   const [lastSystemTab, setLastSystemTab] = useState<SystemSubTab>('audit');
-  const [refreshKey, setRefreshKey] = useState(0);
+  const [, setRefreshKey] = useState(0);
   const [pendingTicketAction, setPendingTicketAction] =
     useState<PendingTicketStudentAction | null>(null);
   const [focusedTicketId, setFocusedTicketId] = useState<string | null>(null);
@@ -137,7 +137,7 @@ export const AdminView: React.FC<AdminViewProps> = ({ currentUser }) => {
   const isSystemTabActive = SYSTEM_TABS.includes(activeTab as SystemSubTab);
 
   return (
-    <div key={refreshKey} className="pb-24 md:pb-12 min-h-screen bg-slate-50">
+    <div className="pb-24 md:pb-12 min-h-screen bg-slate-50">
       <div className="max-w-6xl mx-auto px-3 sm:px-4 pt-3.5 sm:pt-4 space-y-3.5">
         {/* Compact Single-Row Operational Strip */}
         <section

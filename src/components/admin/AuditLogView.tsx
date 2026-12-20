@@ -21,6 +21,7 @@ import {
   Gift,
   SlidersHorizontal,
   Activity,
+  RefreshCw,
 } from 'lucide-react';
 
 type AuditFilter = 'all' | 'points' | 'other';
@@ -240,14 +241,34 @@ export const AuditLogView: React.FC = () => {
   const [menuOpen, setMenuOpen] = useState(false);
   const [confirmClearOthers, setConfirmClearOthers] = useState(false);
   const [isClearing, setIsClearing] = useState(false);
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [isLoadingMore, setIsLoadingMore] = useState(false);
+  const [hasMoreLogs, setHasMoreLogs] = useState<boolean>(() =>
+    repository.hasMoreAuditLogs()
+  );
   const menuRef = useRef<HTMLDivElement>(null);
   const { showToast } = useToast();
 
   useEffect(() => {
+    let active = true;
     const unsub = subscribeToDataChanges(() => {
+      if (!active) return;
       setLogs(repository.getAuditLogs());
+      setHasMoreLogs(repository.hasMoreAuditLogs());
     });
-    return unsub;
+    setIsRefreshing(true);
+    void repository
+      .refreshAuditLogs(true)
+      .finally(() => {
+        if (!active) return;
+        setLogs(repository.getAuditLogs());
+        setHasMoreLogs(repository.hasMoreAuditLogs());
+        setIsRefreshing(false);
+      });
+    return () => {
+      active = false;
+      unsub();
+    };
   }, []);
 
   useEffect(() => {
@@ -328,6 +349,34 @@ export const AuditLogView: React.FC = () => {
     }
   };
 
+  const handleRefresh = async () => {
+    if (isRefreshing) return;
+    setIsRefreshing(true);
+    try {
+      await repository.refreshAuditLogs(true);
+      setLogs(repository.getAuditLogs());
+      setHasMoreLogs(repository.hasMoreAuditLogs());
+      showToast('تم تحديث سجل العمليات', 'success');
+    } finally {
+      setIsRefreshing(false);
+    }
+  };
+
+  const handleLoadMore = async () => {
+    if (isLoadingMore || !hasMoreLogs) return;
+    setIsLoadingMore(true);
+    try {
+      const res = await repository.loadOlderAuditLogs();
+      setLogs(repository.getAuditLogs());
+      setHasMoreLogs(repository.hasMoreAuditLogs());
+      if (res.loadedCount === 0 && !res.hasMore) {
+        showToast('لا توجد سجلات أقدم', 'info');
+      }
+    } finally {
+      setIsLoadingMore(false);
+    }
+  };
+
   const handleConfirmClearOtherLogs = async () => {
     if (isClearing) return;
     setIsClearing(true);
@@ -337,6 +386,7 @@ export const AuditLogView: React.FC = () => {
         repository.deleteAuditLog(l.id);
       });
       setLogs(repository.getAuditLogs());
+      setHasMoreLogs(repository.hasMoreAuditLogs());
       setConfirmClearOthers(false);
       showToast(`تم مسح ${otherLogs.length} سجل من السجلات الأخرى مع الإبقاء على سجلات النقاط`, 'success');
     } finally {
@@ -453,6 +503,20 @@ export const AuditLogView: React.FC = () => {
                 <button
                   type="button"
                   role="menuitem"
+                  disabled={isRefreshing}
+                  onClick={() => {
+                    setMenuOpen(false);
+                    void handleRefresh();
+                  }}
+                  className="w-full px-3.5 py-2.5 text-xs font-bold text-slate-700 hover:bg-slate-50 disabled:text-slate-400 flex items-center gap-2 cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
+                  <span>تحديث السجل</span>
+                </button>
+                <div className="my-1 border-t border-slate-100" />
+                <button
+                  type="button"
+                  role="menuitem"
                   disabled={otherLogsCount === 0}
                   onClick={() => {
                     setMenuOpen(false);
@@ -472,7 +536,9 @@ export const AuditLogView: React.FC = () => {
       {/* Date-Grouped Audit Log List */}
       {groupedByDate.length === 0 ? (
         <div className="bg-white rounded-2xl p-10 text-center border border-slate-200 text-slate-500 text-xs">
-          {logs.length === 0
+          {isRefreshing && logs.length === 0
+            ? 'جارٍ تحميل سجل العمليات...'
+            : logs.length === 0
             ? 'لا توجد عمليات مسجلة في السجل بعد.'
             : 'لا توجد سجلات مطابقة لمعايير البحث أو التصفية.'}
         </div>
@@ -631,6 +697,19 @@ export const AuditLogView: React.FC = () => {
               </div>
             </section>
           ))}
+
+          {hasMoreLogs && logs.length > 0 && (
+            <div className="flex justify-center pt-1">
+              <button
+                type="button"
+                onClick={handleLoadMore}
+                disabled={isLoadingMore}
+                className="px-4 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-bold text-slate-700 transition-colors cursor-pointer disabled:opacity-50"
+              >
+                {isLoadingMore ? 'جارٍ تحميل سجلات أقدم...' : 'تحميل سجلات أقدم'}
+              </button>
+            </div>
+          )}
         </div>
       )}
 

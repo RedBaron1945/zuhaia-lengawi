@@ -72,6 +72,7 @@ import {
   where,
   orderBy,
   limit,
+  runTransaction,
 } from 'firebase/firestore';
 
 const STORAGE_KEYS = {
@@ -445,6 +446,35 @@ function pickAuthoritativeEvaluation(
 function isAttendanceBeforeStart(att: AttendanceRecord): boolean {
   const iso = extractRecordISODate(att.date, [att.id, att.timestamp]);
   return !!iso && iso < RECORDING_START_DATE;
+}
+
+function computeStudentBalancesMap(transactions: PointTransaction[]): Map<string, number> {
+  const byStudent = new Map<string, PointTransaction[]>();
+  transactions.forEach((tx) => {
+    if (isTransactionBeforeStart(tx)) return;
+    if (tx.studentId && typeof tx.amount === 'number') {
+      const list = byStudent.get(tx.studentId);
+      if (list) list.push(tx);
+      else byStudent.set(tx.studentId, [tx]);
+    }
+  });
+
+  const balances = new Map<string, number>();
+  byStudent.forEach((txs, studentId) => {
+    const sorted = [...txs].sort((a, b) => {
+      const da = (a.date || '').split('T')[0];
+      const db = (b.date || '').split('T')[0];
+      if (da !== db) return da.localeCompare(db);
+      return (b.amount || 0) - (a.amount || 0);
+    });
+    let balance = 0;
+    for (const tx of sorted) {
+      balance = Math.max(0, balance + tx.amount);
+    }
+    balances.set(studentId, balance);
+  });
+
+  return balances;
 }
 
 function isStoreSpendingOrRefundTx(tx: PointTransaction): boolean {
@@ -1054,7 +1084,7 @@ export interface IRepository {
   createRedemptionRequest(
     studentId: string,
     rewardId: string
-  ): { success: boolean; message: string; request?: RedemptionRequest };
+  ): Promise<{ success: boolean; message: string; request?: RedemptionRequest }>;
   updateRedemptionStatus(
     params: {
       requestId: string;
@@ -1218,9 +1248,10 @@ class FirestoreConnectedRepository implements IRepository {
   private pendingLocalExamNominations = new Map<string, ExamNomination>();
   private examNominationsSyncedSessionKey: string | null = null;
   private examNominationsInFlight: Promise<void> | null = null;
-  private auditLogsHasMore = true;
+  private auditLogsHasMore = false;
   private errorLogsHasMore = false;
   private recentRedemptionLock = new Map<string, number>();
+  private inFlightRedemptionStudents = new Set<string>();
 
   constructor() {
     // 0 Firestore reads at module boot / LoginView — listeners and cached static fetches start only in setSessionUser()
@@ -2168,6 +2199,13 @@ class FirestoreConnectedRepository implements IRepository {
 
   public async refreshAdminSupportMessages(force = false): Promise<void> {
     if (this.activeUser?.role !== 'admin') return;
+    if (!auth.currentUser && typeof auth.authStateReady === 'function') {
+      try {
+        await auth.authStateReady();
+      } catch {
+        // Ignore auth readiness check failures
+      }
+    }
     if (!auth.currentUser || auth.currentUser.isAnonymous) return;
 
     try {
@@ -2200,16 +2238,18 @@ class FirestoreConnectedRepository implements IRepository {
 
           const mergedMessages = new Map<string, SupportMessage>();
           msgSnap.forEach((d) => {
-            const msg = d.data() as SupportMessage;
-            if (msg && msg.id && !deletedDocIds.has(msg.id)) {
-              mergedMessages.set(msg.id, msg);
+            const raw = d.data() as SupportMessage;
+            const resolvedId = d.id || raw?.id;
+            if (raw && resolvedId && !deletedDocIds.has(resolvedId)) {
+              mergedMessages.set(resolvedId, { ...raw, id: resolvedId });
             }
           });
           const mergedReads = new Map<string, SupportMessageRead>();
           readSnap.forEach((d) => {
-            const rec = d.data() as SupportMessageRead;
-            if (rec && rec.id && !deletedDocIds.has(rec.id)) {
-              mergedReads.set(rec.id, rec);
+            const raw = d.data() as SupportMessageRead;
+            const resolvedId = d.id || raw?.id;
+            if (raw && resolvedId && !deletedDocIds.has(resolvedId)) {
+              mergedReads.set(resolvedId, { ...raw, id: resolvedId });
             }
           });
 
@@ -2468,6 +2508,14 @@ class FirestoreConnectedRepository implements IRepository {
 
   public async refreshAuditLogs(force = false): Promise<void> {
     if (this.activeUser?.role !== 'admin') return;
+    if (!auth.currentUser && typeof auth.authStateReady === 'function') {
+      try {
+        await auth.authStateReady();
+      } catch {
+        // Ignore auth readiness check failures
+      }
+    }
+    if (!auth.currentUser || auth.currentUser.isAnonymous) return;
     try {
       const meta = this.getStaticCacheMeta();
       const lastFetchedAt = meta.audit_logs || 0;
@@ -2475,6 +2523,7 @@ class FirestoreConnectedRepository implements IRepository {
         typeof localStorage !== 'undefined' && Boolean(localStorage.getItem(STORAGE_KEYS.AUDIT_LOGS));
 
       if (!force && hasCached && Date.now() - lastFetchedAt < AUDIT_LOGS_CACHE_TTL_MS) {
+        this.auditLogsHasMore = this.getAuditLogs().length >= AUDIT_LOGS_PAGE_SIZE;
         return;
       }
 
@@ -2491,9 +2540,10 @@ class FirestoreConnectedRepository implements IRepository {
           const mergedMap = new Map<string, AuditLog>();
           if (!snap.empty) {
             snap.forEach((d) => {
-              const log = d.data() as AuditLog;
-              if (log && log.id && !deletedDocIds.has(log.id)) {
-                mergedMap.set(log.id, log);
+              const raw = d.data() as AuditLog;
+              const resolvedId = d.id || raw?.id;
+              if (raw && resolvedId && !deletedDocIds.has(resolvedId)) {
+                mergedMap.set(resolvedId, { ...raw, id: resolvedId });
               }
             });
           }
@@ -2529,7 +2579,7 @@ class FirestoreConnectedRepository implements IRepository {
   }
 
   public hasMoreAuditLogs(): boolean {
-    return this.auditLogsHasMore;
+    return this.auditLogsHasMore && this.getAuditLogs().length >= AUDIT_LOGS_PAGE_SIZE;
   }
 
   public async loadOlderAuditLogs(): Promise<{ loadedCount: number; hasMore: boolean }> {
@@ -2588,6 +2638,13 @@ class FirestoreConnectedRepository implements IRepository {
 
   public async refreshErrorLogs(force = false): Promise<void> {
     if (this.activeUser?.role !== 'admin') return;
+    if (!auth.currentUser && typeof auth.authStateReady === 'function') {
+      try {
+        await auth.authStateReady();
+      } catch {
+        // Ignore auth readiness check failures
+      }
+    }
     if (!auth.currentUser || auth.currentUser.isAnonymous) return;
     try {
       const meta = this.getStaticCacheMeta();
@@ -4483,13 +4540,10 @@ class FirestoreConnectedRepository implements IRepository {
     saveItem(STORAGE_KEYS.TRANSACTIONS, transactions);
     syncToFirestore('transactions', newTx);
 
-    // Derive balanceAfter from the true algebraic ledger sum so cross-day refunds
-    // after an overspend never inflate Firestore's denormalized currentPoints field.
-    const balanceAfter =
-      this.getStudentById(student.id)?.currentPoints ??
-      Math.max(0, balanceBefore + params.amount);
+    // Compute balanceAfter directly from authoritative balanceBefore + delta
+    const balanceAfter = Math.max(0, balanceBefore + params.amount);
 
-    // Atomically update student denormalized current points
+    // Update student denormalized current points immediately
     student.currentPoints = balanceAfter;
     student.lastActivityDate = newTx.date;
     students[studentIndex] = student;
@@ -4500,6 +4554,13 @@ class FirestoreConnectedRepository implements IRepository {
         lastActivityDate: newTx.date,
       }).catch((err: any) => {
         console.warn("Firestore sync notice on 'students':", err?.message || err);
+      });
+    } else if (params.type === 'refund' && params.amount > 0) {
+      void updateDoc(doc(db, 'students', student.id), {
+        currentPoints: increment(params.amount),
+        lastActivityDate: newTx.date,
+      }).catch(() => {
+        syncToFirestore('students', student);
       });
     } else {
       syncToFirestore('students', student);
@@ -4642,7 +4703,11 @@ class FirestoreConnectedRepository implements IRepository {
       );
       saveItem(STORAGE_KEYS.TRANSACTIONS, remainingTxs);
 
-      const newBalance = this.getStudentById(studentId)?.currentPoints ?? 0;
+      const remainingServerTxs = txSnap.docs
+        .map((d) => d.data() as PointTransaction)
+        .filter((tx) => isDailyEvalTransaction(tx));
+      const recomputedMap = computeStudentBalancesMap(remainingServerTxs);
+      const newBalance = recomputedMap.get(studentId) ?? 0;
       const updatedStudent: Student = { ...student, currentPoints: newBalance };
       students[studentIndex] = updatedStudent;
       saveItem(STORAGE_KEYS.STUDENTS, students);
@@ -5931,93 +5996,288 @@ class FirestoreConnectedRepository implements IRepository {
     return requests;
   }
 
-  createRedemptionRequest(
+  async createRedemptionRequest(
     studentId: string,
     rewardId: string
-  ): { success: boolean; message: string; request?: RedemptionRequest } {
-    const lockKey = `${studentId}::${rewardId}`;
-    const lastAttempt = this.recentRedemptionLock.get(lockKey) || 0;
+  ): Promise<{ success: boolean; message: string; request?: RedemptionRequest }> {
+    if (this.inFlightRedemptionStudents.has(studentId)) {
+      return { success: false, message: 'جارٍ معالجة طلبك، يرجى الانتظار لحظة.' };
+    }
+
+    const lastAttempt = this.recentRedemptionLock.get(studentId) || 0;
     if (Date.now() - lastAttempt < 1500) {
       return { success: false, message: 'جارٍ معالجة طلبك، يرجى الانتظار لحظة.' };
     }
-    this.recentRedemptionLock.set(lockKey, Date.now());
 
-    const student = this.getStudentById(studentId);
-    if (!student) return { success: false, message: 'الطالب غير موجود' };
-
-    const rewards = this.getRewards();
-    const reward = rewards.find((r) => r.id === rewardId);
-    if (!reward) return { success: false, message: 'المكافأة غير موجودة' };
-
-    if (!reward.available || reward.remainingQuantity <= 0) {
-      return { success: false, message: 'عذراً، هذه المكافأة غير متاحة حالياً أو نفدت الكمية.' };
-    }
-
-    if (student.currentPoints < reward.costPoints) {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
       return {
         success: false,
-        message: `نقاطك غير كافية لاسترداد ${reward.title}. تحتاج ${reward.costPoints} نقطة ورصيدك الحالي ${student.currentPoints} نقطة.`,
+        message: 'يرجى التأكد من اتصالك بالإنترنت لإتمام عملية الاسترداد.',
       };
     }
 
-    const txResult = this.addPointTransaction({
-      studentId: student.id,
-      amount: -reward.costPoints,
-      type: 'reward_redemption',
-      reason: `استرداد مكافأة: ${reward.title}`,
-      createdBy: student.name,
-      createdByRole: 'student',
-    });
-
-    if (!txResult.success) {
-      return { success: false, message: txResult.message };
+    if (!auth.currentUser && typeof auth.authStateReady === 'function') {
+      try {
+        await auth.authStateReady();
+      } catch {
+        // Ignore auth readiness errors
+      }
+    }
+    if (!auth.currentUser || auth.currentUser.isAnonymous) {
+      return {
+        success: false,
+        message: 'يرجى إعادة تسجيل الدخول لإتمام عملية الاسترداد.',
+      };
     }
 
-    reward.remainingQuantity = Math.max(0, reward.remainingQuantity - 1);
-    saveItem(STORAGE_KEYS.REWARDS, rewards);
-    this.markStaticCacheFresh('rewards');
-    void updateDoc(doc(db, 'rewards', reward.id), {
-      remainingQuantity: reward.remainingQuantity,
-    }).catch((err: any) => {
-      console.warn("Firestore sync notice on 'rewards':", err?.message || err);
-    });
+    const localStudent = this.getStudentById(studentId);
+    if (!localStudent) return { success: false, message: 'الطالب غير موجود' };
 
-    const circle = this.getCircleById(student.circleId);
-    const request: RedemptionRequest = {
-      id: `req_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
-      studentId: student.id,
-      studentName: student.name,
-      circleName: circle?.name || 'حلقة القرآن',
-      rewardId: reward.id,
-      rewardTitle: reward.title,
-      rewardCost: reward.costPoints,
-      rewardEmoji: reward.emoji,
-      status: 'pending',
-      requestDate: new Date().toISOString(),
-    };
+    const localRewards = this.getRewards();
+    const localReward = localRewards.find((r) => r.id === rewardId);
+    if (!localReward) return { success: false, message: 'المكافأة غير موجودة' };
 
-    const requests = this.getRedemptionRequests();
-    requests.unshift(request);
-    saveItem(STORAGE_KEYS.REDEMPTIONS, requests);
-    syncToFirestore('redemptions', request);
+    if (!localReward.available || localReward.remainingQuantity <= 0) {
+      return { success: false, message: 'عذراً، هذه المكافأة غير متاحة حالياً أو نفدت الكمية.' };
+    }
 
-    this.addAuditLog({
-      actorId: student.id,
-      actorName: student.name,
-      actorRole: 'student',
-      action: 'رفع طلب استرداد',
-      details: `تم رفع طلب استرداد (${reward.title}) للطالب ${student.name} [${reward.costPoints} نقطة] وهو بانتظار موافقة المشرف`,
-      targetType: 'redemption',
-      targetId: request.id,
-    });
+    if (localStudent.currentPoints < localReward.costPoints) {
+      return {
+        success: false,
+        message: `نقاطك غير كافية لاسترداد ${localReward.title}. تحتاج ${localReward.costPoints} نقطة ورصيدك الحالي ${localStudent.currentPoints} نقطة.`,
+      };
+    }
 
-    const updatedBalance = this.getStudentById(student.id)?.currentPoints ?? 0;
-    notifySubscribers();
-    return {
-      success: true,
-      message: `تم إرسال طلب استرداد ${reward.title} بنجاح! رصيدك المتبقي: ${updatedBalance} نقطة.`,
-      request,
-    };
+    this.inFlightRedemptionStudents.add(studentId);
+    this.recentRedemptionLock.set(studentId, Date.now());
+
+    class RedemptionValidationError extends Error {
+      public readonly serverPoints?: number;
+      public readonly serverQty?: number;
+      constructor(message: string, serverPoints?: number, serverQty?: number) {
+        super(message);
+        this.name = 'RedemptionValidationError';
+        this.serverPoints = serverPoints;
+        this.serverQty = serverQty;
+      }
+    }
+
+    try {
+      const circle = this.getCircleById(localStudent.circleId);
+      const circleName = circle?.name || 'حلقة القرآن';
+      const nowIso = new Date().toISOString();
+      const todayDate = nowIso.split('T')[0];
+      const requestId = `req_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+      const txId = `tx_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+
+      const studentRef = doc(db, 'students', studentId);
+      const rewardRef = doc(db, 'rewards', rewardId);
+
+      const committed = await runTransaction(db, async (firestoreTx) => {
+        const [studentSnap, rewardSnap] = await Promise.all([
+          firestoreTx.get(studentRef),
+          firestoreTx.get(rewardRef),
+        ]);
+
+        if (!studentSnap.exists()) {
+          throw new RedemptionValidationError('الطالب غير موجود');
+        }
+        if (!rewardSnap.exists()) {
+          throw new RedemptionValidationError('المكافأة غير موجودة');
+        }
+
+        const serverStudent = studentSnap.data() as Student;
+        const serverReward = rewardSnap.data() as Reward;
+
+        const livePoints =
+          typeof serverStudent.currentPoints === 'number' && Number.isFinite(serverStudent.currentPoints)
+            ? serverStudent.currentPoints
+            : 0;
+        const liveQty =
+          typeof serverReward.remainingQuantity === 'number' && Number.isFinite(serverReward.remainingQuantity)
+            ? serverReward.remainingQuantity
+            : 0;
+        const liveCost =
+          typeof serverReward.costPoints === 'number' && Number.isFinite(serverReward.costPoints)
+            ? serverReward.costPoints
+            : 0;
+        const rewardTitle = serverReward.title || localReward.title;
+        const studentName = serverStudent.name || localStudent.name;
+
+        if (!serverReward.available || liveQty <= 0) {
+          throw new RedemptionValidationError(
+            'عذراً، هذه المكافأة غير متاحة حالياً أو نفدت الكمية.',
+            livePoints,
+            liveQty
+          );
+        }
+
+        if (livePoints < liveCost) {
+          throw new RedemptionValidationError(
+            `نقاطك غير كافية لاسترداد ${rewardTitle}. تحتاج ${liveCost} نقطة ورصيدك الحالي ${livePoints} نقطة.`,
+            livePoints,
+            liveQty
+          );
+        }
+
+        const nextBalance = Math.max(0, livePoints - liveCost);
+        const nextQty = Math.max(0, liveQty - 1);
+
+        const newTx: PointTransaction | null =
+          liveCost > 0
+            ? {
+                id: txId,
+                studentId,
+                studentName,
+                amount: -liveCost,
+                type: 'reward_redemption',
+                reason: `استرداد مكافأة: ${rewardTitle}`,
+                date: todayDate,
+                createdBy: studentName,
+                createdByRole: 'student',
+              }
+            : null;
+
+        const request: RedemptionRequest = {
+          id: requestId,
+          studentId,
+          studentName,
+          circleName,
+          rewardId,
+          rewardTitle,
+          rewardCost: liveCost,
+          rewardEmoji: serverReward.emoji || localReward.emoji || '🎁',
+          status: 'pending',
+          requestDate: nowIso,
+        };
+
+        firestoreTx.update(studentRef, {
+          currentPoints: nextBalance,
+          lastActivityDate: todayDate,
+        });
+        firestoreTx.update(rewardRef, {
+          remainingQuantity: nextQty,
+        });
+        if (newTx) {
+          firestoreTx.set(doc(db, 'transactions', newTx.id), sanitizeForFirestore(newTx));
+        }
+        firestoreTx.set(doc(db, 'redemptions', request.id), sanitizeForFirestore(request));
+
+        return {
+          nextBalance,
+          nextQty,
+          newTx,
+          request,
+          rewardTitle,
+          liveCost,
+          studentName,
+        };
+      });
+
+      // Commit verified server state to local cache immediately
+      const freshStudents = this.getStudents();
+      const sIdx = freshStudents.findIndex((s) => s.id === studentId);
+      if (sIdx >= 0) {
+        freshStudents[sIdx] = {
+          ...freshStudents[sIdx],
+          currentPoints: committed.nextBalance,
+          lastActivityDate: todayDate,
+        };
+        saveItem(STORAGE_KEYS.STUDENTS, freshStudents);
+      }
+
+      const freshRewards = this.getRewards();
+      const rIdx = freshRewards.findIndex((r) => r.id === rewardId);
+      if (rIdx >= 0) {
+        freshRewards[rIdx] = {
+          ...freshRewards[rIdx],
+          remainingQuantity: committed.nextQty,
+        };
+        saveItem(STORAGE_KEYS.REWARDS, freshRewards);
+        this.markStaticCacheFresh('rewards');
+      }
+
+      if (committed.newTx) {
+        const freshTxs = this.getTransactions();
+        if (!freshTxs.some((t) => t.id === committed.newTx!.id)) {
+          freshTxs.unshift(committed.newTx);
+          saveItem(STORAGE_KEYS.TRANSACTIONS, freshTxs);
+        }
+        syncedHashes.set(
+          `transactions_${committed.newTx.id}`,
+          JSON.stringify(sanitizeForFirestore(committed.newTx))
+        );
+      }
+
+      const freshRequests = this.getRedemptionRequests();
+      if (!freshRequests.some((r) => r.id === committed.request.id)) {
+        freshRequests.unshift(committed.request);
+        saveItem(STORAGE_KEYS.REDEMPTIONS, freshRequests);
+      }
+      syncedHashes.set(
+        `redemptions_${committed.request.id}`,
+        JSON.stringify(sanitizeForFirestore(committed.request))
+      );
+
+      this.addAuditLog({
+        actorId: studentId,
+        actorName: committed.studentName,
+        actorRole: 'student',
+        action: 'رفع طلب استرداد',
+        details: `تم رفع طلب استرداد (${committed.rewardTitle}) للطالب ${committed.studentName} [${committed.liveCost} نقطة] وهو بانتظار موافقة المشرف`,
+        targetType: 'redemption',
+        targetId: committed.request.id,
+      });
+
+      notifySubscribers();
+      return {
+        success: true,
+        message: `تم إرسال طلب استرداد ${committed.rewardTitle} بنجاح! رصيدك المتبقي: ${committed.nextBalance} نقطة.`,
+        request: committed.request,
+      };
+    } catch (err: any) {
+      if (err instanceof RedemptionValidationError) {
+        // Sync live server balance & stock to local cache so UI immediately shows accurate values
+        let cacheUpdated = false;
+        if (typeof err.serverPoints === 'number') {
+          const freshStudents = this.getStudents();
+          const sIdx = freshStudents.findIndex((s) => s.id === studentId);
+          if (sIdx >= 0 && freshStudents[sIdx].currentPoints !== err.serverPoints) {
+            freshStudents[sIdx] = { ...freshStudents[sIdx], currentPoints: err.serverPoints };
+            saveItem(STORAGE_KEYS.STUDENTS, freshStudents);
+            cacheUpdated = true;
+          }
+        }
+        if (typeof err.serverQty === 'number') {
+          const freshRewards = this.getRewards();
+          const rIdx = freshRewards.findIndex((r) => r.id === rewardId);
+          if (rIdx >= 0 && freshRewards[rIdx].remainingQuantity !== err.serverQty) {
+            freshRewards[rIdx] = { ...freshRewards[rIdx], remainingQuantity: err.serverQty };
+            saveItem(STORAGE_KEYS.REWARDS, freshRewards);
+            cacheUpdated = true;
+          }
+        }
+        if (cacheUpdated) {
+          notifySubscribers();
+        }
+        return { success: false, message: err.message };
+      }
+
+      console.warn('Atomic redemption transaction failed:', err?.code || err?.message || err);
+      reportAppError({
+        source: 'firestore',
+        severity: 'error',
+        error: err,
+        code: err?.code,
+        context: `Atomic redemption: student=${studentId}, reward=${rewardId}`,
+      });
+      return {
+        success: false,
+        message: 'تعذر إتمام عملية الاسترداد حالياً، يرجى المحاولة مرة أخرى.',
+      };
+    } finally {
+      this.inFlightRedemptionStudents.delete(studentId);
+    }
   }
 
   updateRedemptionStatus(params: {
@@ -6566,6 +6826,7 @@ class FirestoreConnectedRepository implements IRepository {
     };
     logs.unshift(newLog);
     saveItem(STORAGE_KEYS.AUDIT_LOGS, logs);
+    debouncedNotifySubscribers();
     syncToFirestore('audit_logs', newLog);
   }
 

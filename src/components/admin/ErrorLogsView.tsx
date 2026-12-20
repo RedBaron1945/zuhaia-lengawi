@@ -110,15 +110,25 @@ export const ErrorLogsView: React.FC<ErrorLogsViewProps> = ({
   const { showToast } = useToast();
 
   useEffect(() => {
+    let active = true;
     const unsub = subscribeToDataChanges(() => {
+      if (!active) return;
       setLogs(repository.getErrorLogs());
       setHasMoreLogs(repository.hasMoreErrorLogs());
     });
-    void repository.refreshErrorLogs(false).then(() => {
-      setLogs(repository.getErrorLogs());
-      setHasMoreLogs(repository.hasMoreErrorLogs());
-    });
-    return unsub;
+    setIsRefreshing(true);
+    void repository
+      .refreshErrorLogs(true)
+      .finally(() => {
+        if (!active) return;
+        setLogs(repository.getErrorLogs());
+        setHasMoreLogs(repository.hasMoreErrorLogs());
+        setIsRefreshing(false);
+      });
+    return () => {
+      active = false;
+      unsub();
+    };
   }, []);
 
   useEffect(() => {
@@ -509,7 +519,9 @@ export const ErrorLogsView: React.FC<ErrorLogsViewProps> = ({
         <div className="bg-white rounded-2xl p-10 text-center border border-slate-200 shadow-2xs space-y-2">
           <CheckCircle2 className="w-10 h-10 text-slate-300 mx-auto" />
           <p className="text-sm font-bold text-slate-700">
-            {statusFilter === 'open'
+            {isRefreshing && logs.length === 0
+              ? 'جارٍ تحميل سجلات الأخطاء...'
+              : statusFilter === 'open'
               ? 'لا توجد أخطاء مفتوحة حالياً ✓'
               : 'لا توجد سجلات مطابقة'}
           </p>

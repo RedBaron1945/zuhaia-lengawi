@@ -204,7 +204,13 @@ export function reportAppError(input: ReportAppErrorInput): void {
 
     isReporting = true;
     void setDoc(doc(db, 'error_logs', logEntry.id), logEntry)
-      .catch(() => {
+      .catch((err: any) => {
+        if (err?.code === 'permission-denied') {
+          const { seen: _omitSeen, ...legacyEntry } = logEntry;
+          return setDoc(doc(db, 'error_logs', logEntry.id), legacyEntry).catch(() => {
+            // Silently ignore secondary failure to prevent cascading errors
+          });
+        }
         // Silently ignore error_logs write failures to prevent cascading errors
       })
       .finally(() => {
