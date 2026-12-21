@@ -17,13 +17,26 @@ interface StudentHistoryProps {
 export const StudentHistory: React.FC<StudentHistoryProps> = ({ studentId }) => {
   const [activeTab, setActiveTab] = useState<'points' | 'rewards'>('points');
   const [expandedDays, setExpandedDays] = useState<Record<string, boolean>>({});
+  const [isLoadingOlder, setIsLoadingOlder] = useState(false);
 
+  const student = repository.getStudentById(studentId);
   const transactions = repository.getTransactions({ studentId });
   const redemptionRequests = repository.getRedemptionRequests({ studentId });
   const evaluations = repository.getEvaluationsHistory(studentId);
   const dailyGroups = groupTransactionsByDay(transactions, evaluations);
   const recordedDaysCount = dailyGroups.length;
-  const ledgerBalance = dailyGroups[0]?.cumulativePointsSoFar ?? 0;
+  const ledgerBalance = student?.currentPoints ?? (dailyGroups[0]?.cumulativePointsSoFar ?? 0);
+  const isFullHistoryLoaded = repository.isFullLedgerLoaded();
+
+  const handleLoadFullHistory = async () => {
+    if (isLoadingOlder || isFullHistoryLoaded) return;
+    setIsLoadingOlder(true);
+    try {
+      await repository.loadFullLedgerHistory();
+    } finally {
+      setIsLoadingOlder(false);
+    }
+  };
 
   const toggleDayExpanded = (dateKey: string) => {
     setExpandedDays((prev) => ({
@@ -389,6 +402,19 @@ export const StudentHistory: React.FC<StudentHistoryProps> = ({ studentId }) => 
                 </div>
               );
             })
+          )}
+
+          {!isFullHistoryLoaded && (
+            <div className="flex justify-center pt-1">
+              <button
+                type="button"
+                onClick={handleLoadFullHistory}
+                disabled={isLoadingOlder}
+                className="px-4 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-bold text-teal-800 transition-colors cursor-pointer disabled:opacity-50"
+              >
+                {isLoadingOlder ? 'جارٍ تحميل السجل الأقدم...' : 'عرض السجل الأقدم (أكثر من 35 يوماً)'}
+              </button>
+            </div>
           )}
         </div>
       ) : (

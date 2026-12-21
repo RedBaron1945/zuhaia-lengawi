@@ -61,7 +61,7 @@ export const SupervisorStats: React.FC<SupervisorStatsProps> = ({
   dataVersion = 0,
   onNavigateToRanking,
 }) => {
-  const [period, setPeriod] = useState<StatsPeriod>('all');
+  const [period, setPeriod] = useState<StatsPeriod>('month');
   const [settings, setSettings] = useState<AttendanceSettings>(() =>
     getAttendanceSettings()
   );
@@ -72,22 +72,27 @@ export const SupervisorStats: React.FC<SupervisorStatsProps> = ({
   );
   const [showAllCircles, setShowAllCircles] = useState(false);
   const [isLoadingOlderData, setIsLoadingOlderData] = useState(false);
+  const [fullHistoryLoaded, setFullHistoryLoaded] = useState<boolean>(() =>
+    repository.isFullLedgerLoaded()
+  );
   const exportMenuRef = useRef<HTMLDivElement>(null);
   const { showToast } = useToast();
 
   useEffect(() => {
-    if (repository.isFullLedgerLoaded()) return;
-    let cancelled = false;
+    setFullHistoryLoaded(repository.isFullLedgerLoaded());
+  }, [dataVersion]);
+
+  const handleLoadFullHistory = async () => {
+    if (isLoadingOlderData || repository.isFullLedgerLoaded()) return;
     setIsLoadingOlderData(true);
-    void repository.loadFullLedgerHistory().finally(() => {
-      if (!cancelled) {
-        setIsLoadingOlderData(false);
-      }
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
+    try {
+      await repository.loadFullLedgerHistory();
+      setFullHistoryLoaded(repository.isFullLedgerLoaded());
+      showToast('تم تحميل كامل السجل التاريخي بنجاح', 'success');
+    } finally {
+      setIsLoadingOlderData(false);
+    }
+  };
 
   useEffect(() => {
     return subscribeToAttendanceSettings(() => {
@@ -396,10 +401,11 @@ export const SupervisorStats: React.FC<SupervisorStatsProps> = ({
 
   const handleExportCurrentPeriod = async () => {
     setExportMenuOpen(false);
-    if (period !== 'week' && !repository.isFullLedgerLoaded()) {
+    if (period === 'all' && !repository.isFullLedgerLoaded()) {
       setIsLoadingOlderData(true);
       try {
         await repository.loadFullLedgerHistory();
+        setFullHistoryLoaded(repository.isFullLedgerLoaded());
       } finally {
         setIsLoadingOlderData(false);
       }
@@ -478,11 +484,22 @@ export const SupervisorStats: React.FC<SupervisorStatsProps> = ({
               );
             })}
           </div>
-          {isLoadingOlderData && (
+          {isLoadingOlderData ? (
             <span className="inline-flex items-center gap-1 text-[11px] font-bold text-teal-700">
               <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
               <span>جارٍ التحميل...</span>
             </span>
+          ) : (
+            period === 'all' &&
+            !fullHistoryLoaded && (
+              <button
+                type="button"
+                onClick={handleLoadFullHistory}
+                className="min-h-[34px] px-2.5 py-1 rounded-xl border border-teal-200 bg-teal-50/70 hover:bg-teal-100/70 text-[11px] font-bold text-teal-800 transition-colors cursor-pointer"
+              >
+                تحميل كامل السجل الأقدم
+              </button>
+            )
           )}
         </div>
 
@@ -501,7 +518,7 @@ export const SupervisorStats: React.FC<SupervisorStatsProps> = ({
           {exportMenuOpen && (
             <div
               role="menu"
-              className="absolute left-0 mt-1.5 w-52 bg-white rounded-2xl border border-slate-200 shadow-lg py-1.5 px-1.5 text-right z-30 animate-fade-in"
+              className="absolute left-0 mt-1.5 w-56 bg-white rounded-2xl border border-slate-200 shadow-lg py-1.5 px-1.5 text-right z-30 animate-fade-in"
             >
               <button
                 type="button"
@@ -512,6 +529,21 @@ export const SupervisorStats: React.FC<SupervisorStatsProps> = ({
                 <Download className="w-4 h-4 text-teal-700 shrink-0" />
                 <span>تصدير تقرير ({periodBounds.label})</span>
               </button>
+              {!fullHistoryLoaded && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={isLoadingOlderData}
+                  onClick={() => {
+                    setExportMenuOpen(false);
+                    void handleLoadFullHistory();
+                  }}
+                  className="w-full min-h-[40px] px-3 py-2 rounded-xl text-xs font-bold text-teal-800 hover:bg-teal-50 flex items-center gap-2 cursor-pointer disabled:opacity-50"
+                >
+                  <Loader2 className={`w-4 h-4 shrink-0 ${isLoadingOlderData ? 'animate-spin' : ''}`} />
+                  <span>تحميل كامل السجل التاريخي</span>
+                </button>
+              )}
             </div>
           )}
         </div>
