@@ -61,7 +61,7 @@ export const SupervisorStats: React.FC<SupervisorStatsProps> = ({
   dataVersion = 0,
   onNavigateToRanking,
 }) => {
-  const [period, setPeriod] = useState<StatsPeriod>('month');
+  const [period, setPeriod] = useState<StatsPeriod>('week');
   const [settings, setSettings] = useState<AttendanceSettings>(() =>
     getAttendanceSettings()
   );
@@ -123,14 +123,31 @@ export const SupervisorStats: React.FC<SupervisorStatsProps> = ({
     () => repository.getAttendanceHistory(),
     [dataVersion]
   );
-  const transactions = useMemo(() => repository.getTransactions(), [dataVersion]);
-
   const activeStudents = useMemo(
     () => students.filter((s) => s.active),
     [students]
   );
 
   const periodBounds = useMemo(() => getPeriodBounds(period), [period]);
+
+  // Lazy-load 30-day evaluations range only when Supervisor switches to 'month'
+  useEffect(() => {
+    if (period !== 'month') return;
+    if (repository.isFullLedgerLoaded()) return;
+    if (periodBounds.minDate >= repository.getLedgerWindowCutoff()) return;
+    let cancelled = false;
+    setIsLoadingOlderData(true);
+    void repository
+      .loadEvaluationsForDateRange(periodBounds.minDate, periodBounds.maxDate)
+      .finally(() => {
+        if (!cancelled) {
+          setIsLoadingOlderData(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [period, periodBounds.minDate, periodBounds.maxDate]);
 
   // Unified per-student metrics in the selected period (single calculation engine)
   const studentStatsMap = useMemo(() => {
@@ -300,20 +317,21 @@ export const SupervisorStats: React.FC<SupervisorStatsProps> = ({
     return buckets;
   }, [activeStudents, evaluations, attendanceRecords, settings]);
 
-  // Period recitation & revision session counts
+  // Period recitation & revision session counts derived directly from evaluations (0 transaction reads)
   const { recitationCount, revisionCount } = useMemo(() => {
     let mem = 0;
     let rev = 0;
-    transactions.forEach((tx) => {
-      const d = (tx.date || '').split('T')[0];
+    evaluations.forEach((ev) => {
+      if (ev.attendance === 'absent') return;
+      const d = (ev.date || '').split('T')[0];
       if (period !== 'all') {
         if (!d || d < periodBounds.minDate || d > periodBounds.maxDate) return;
       }
-      if (tx.type === 'memorization') mem++;
-      else if (tx.type === 'revision') rev++;
+      if ((ev.memorizationScore || 0) > 0) mem++;
+      if ((ev.revisionScore || 0) > 0) rev++;
     });
     return { recitationCount: mem, revisionCount: rev };
-  }, [transactions, period, periodBounds]);
+  }, [evaluations, period, periodBounds]);
 
   // Student status distribution from the single shared tier engine
   // منتظم + متابعة + تدخل + جدد === إجمالي الطلاب النشطين

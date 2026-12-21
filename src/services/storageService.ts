@@ -31,6 +31,7 @@ import {
   buildErrorAlertItem,
   buildTicketAlertItem,
   emitAdminLiveAlert,
+  getErrorGroupKey,
   isErrorLogUnseen,
   isTicketAdminUnread,
 } from './adminNotifications';
@@ -73,6 +74,7 @@ import {
   orderBy,
   limit,
   runTransaction,
+  writeBatch,
 } from 'firebase/firestore';
 
 const STORAGE_KEYS = {
@@ -102,17 +104,19 @@ const STORAGE_KEYS = {
 const CIRCLES_CACHE_TTL_MS = 60 * 60 * 1000; // 60 minutes
 const TEACHERS_CACHE_TTL_MS = 60 * 60 * 1000; // 60 minutes
 const REWARDS_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
-const STUDENTS_CACHE_TTL_MS = 15 * 60 * 1000; // 15 minutes (Supervisor / Admin roster cache)
+const STUDENTS_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes (Supervisor / Admin roster cache)
 const AUDIT_LOGS_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const ERROR_LOGS_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
-const SUPPORT_INBOX_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
+const SUPPORT_INBOX_CACHE_TTL_MS = 60 * 60 * 1000; // 60 minutes
 const STUDENT_LEDGER_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes (per-student modal inspection)
 const STUDENT_OWN_LEDGER_TTL_MS = 60 * 60 * 1000; // 60 minutes (live balance comes from 1-doc students/{id})
-const STAFF_LEDGER_TTL_MS = 60 * 60 * 1000; // 60 minutes (Teacher / Supervisor)
+const STAFF_LEDGER_TTL_MS = 60 * 60 * 1000; // 60 minutes (Teacher)
+const SUPERVISOR_LEDGER_TTL_MS = 3 * 60 * 60 * 1000; // 3 hours (Supervisor evaluations window)
 const FULL_LEDGER_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours (on-demand full history load)
 const LEDGER_WINDOW_DAYS = 35;
 const STUDENT_RECENT_LEDGER_DAYS = 3; // days re-fetched when a student's balance changes remotely
 const TEACHER_LEDGER_WINDOW_DAYS = 14; // 2 weeks (current + previous week; older weeks load on-demand)
+const SUPERVISOR_LEDGER_WINDOW_DAYS = 14; // 2 weeks by default; month/older ranges load on-demand
 const EXAM_NOMINATIONS_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
 const ADMIN_SUPPORT_MESSAGES_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const AUDIT_LOGS_PAGE_SIZE = 40;
@@ -609,6 +613,8 @@ const HARD_DELETED_SEED_STUDENT_IDS = [
 ];
 const HARD_DELETED_SEED_STUDENT_SET = new Set<string>(HARD_DELETED_SEED_STUDENT_IDS);
 const inFlightStudentDeletions = new Set<string>();
+const recentLocalEvalSaves = new Map<string, number>();
+const RECENT_LOCAL_EVAL_PROTECT_MS = 20 * 1000;
 const deletedDocIds = new Set<string>([
   ...HARD_DELETED_SEED_STUDENT_IDS,
   ...(typeof localStorage !== 'undefined'
@@ -1124,6 +1130,12 @@ export interface IRepository {
     status: ErrorLogStatus,
     resolvedBy?: string
   ): Promise<{ success: boolean; message: string }>;
+  updateErrorLogGroupStatus(
+    sampleLog: ErrorLog,
+    status: ErrorLogStatus,
+    resolvedBy?: string,
+    explicitIds?: string[]
+  ): Promise<{ success: boolean; updatedCount: number; message: string }>;
   markErrorLogsSeen(logIds: string[]): Promise<{ success: boolean }>;
   markAllErrorLogsSeen(): Promise<{ success: boolean }>;
   deleteErrorLog(logId: string): Promise<{ success: boolean; message: string }>;
@@ -1669,9 +1681,13 @@ class FirestoreConnectedRepository implements IRepository {
   }
 
   public getLedgerWindowCutoff(): string {
-    return getLedgerWindowCutoffDate(
-      this.activeUser?.role === 'teacher' ? TEACHER_LEDGER_WINDOW_DAYS : LEDGER_WINDOW_DAYS
-    );
+    const days =
+      this.activeUser?.role === 'teacher'
+        ? TEACHER_LEDGER_WINDOW_DAYS
+        : this.activeUser?.role === 'supervisor'
+        ? SUPERVISOR_LEDGER_WINDOW_DAYS
+        : LEDGER_WINDOW_DAYS;
+    return getLedgerWindowCutoffDate(days);
   }
 
   public isFullLedgerLoaded(): boolean {
@@ -1705,18 +1721,31 @@ class FirestoreConnectedRepository implements IRepository {
     const existing = loadItem<EvaluationRecord[]>(STORAGE_KEYS.EVALUATIONS, []);
     const byId = new Map<string, EvaluationRecord>();
 
+    const nowMs = Date.now();
     existing.forEach((ev) => {
       if (!ev || !ev.id || deletedDocIds.has(ev.id) || isEvaluationBeforeStart(ev)) return;
       const belongsToScope = inScope ? inScope(ev) : true;
       const d = normalizeRecordDate(ev.date);
-      // Preserve out-of-scope docs and older on-demand docs (< cutoff); drop in-window docs so server deletions are reflected
-      if (!belongsToScope || (d && d < cutoff)) {
+      const localSavedAt = recentLocalEvalSaves.get(ev.id) || 0;
+      const isRecentlySavedLocally = localSavedAt > 0 && nowMs - localSavedAt < RECENT_LOCAL_EVAL_PROTECT_MS;
+      // Preserve out-of-scope docs, older on-demand docs (< cutoff), and very recent local writes still syncing
+      if (!belongsToScope || (d && d < cutoff) || isRecentlySavedLocally) {
         byId.set(ev.id, ev);
       }
     });
 
     fetched.forEach((ev) => {
       if (ev && ev.id && !deletedDocIds.has(ev.id) && !isEvaluationBeforeStart(ev)) {
+        const localSavedAt = recentLocalEvalSaves.get(ev.id) || 0;
+        const existingLocal = byId.get(ev.id);
+        if (
+          existingLocal &&
+          localSavedAt > 0 &&
+          nowMs - localSavedAt < RECENT_LOCAL_EVAL_PROTECT_MS &&
+          (existingLocal.timestamp || '') > (ev.timestamp || '')
+        ) {
+          return;
+        }
         byId.set(ev.id, ev);
       }
     });
@@ -1893,6 +1922,8 @@ class FirestoreConnectedRepository implements IRepository {
     const ttlMs =
       user.role === 'student'
         ? STUDENT_OWN_LEDGER_TTL_MS
+        : user.role === 'supervisor'
+        ? SUPERVISOR_LEDGER_TTL_MS
         : STAFF_LEDGER_TTL_MS;
 
     try {
@@ -1905,7 +1936,9 @@ class FirestoreConnectedRepository implements IRepository {
         typeof localStorage !== 'undefined' && Boolean(localStorage.getItem(STORAGE_KEYS.TRANSACTIONS));
 
       const hasRequiredCache =
-        user.role === 'teacher' ? hasCachedEvals : hasCachedEvals && hasCachedTxs;
+        user.role === 'teacher' || user.role === 'supervisor'
+          ? hasCachedEvals
+          : hasCachedEvals && hasCachedTxs;
 
       if (!force && hasRequiredCache && Date.now() - lastFetchedAt < ttlMs) {
         this.evalsSnapshotLoaded = true;
@@ -1923,7 +1956,11 @@ class FirestoreConnectedRepository implements IRepository {
       }
 
       const cutoff = getLedgerWindowCutoffDate(
-        user.role === 'teacher' ? TEACHER_LEDGER_WINDOW_DAYS : LEDGER_WINDOW_DAYS
+        user.role === 'teacher'
+          ? TEACHER_LEDGER_WINDOW_DAYS
+          : user.role === 'supervisor'
+          ? SUPERVISOR_LEDGER_WINDOW_DAYS
+          : LEDGER_WINDOW_DAYS
       );
 
       let fetchPromise: Promise<void> | undefined;
@@ -2025,11 +2062,11 @@ class FirestoreConnectedRepository implements IRepository {
             this.evalsSnapshotLoaded = true;
             this.txsSnapshotLoaded = true;
           } else {
-            // Supervisor: 35-day rolling window fetch using single-field date index
-            const [evalSnap, txSnap] = await Promise.all([
-              getDocs(query(collection(db, 'evaluations'), where('date', '>=', cutoff))),
-              getDocs(query(collection(db, 'transactions'), where('date', '>=', cutoff))),
-            ]);
+            // Supervisor: 14-day rolling evaluations-only fetch (zero bulk transaction reads;
+            // student points come from students/{id}, and individual ledgers load on demand via refreshStudentLedger)
+            const evalSnap = await getDocs(
+              query(collection(db, 'evaluations'), where('date', '>=', cutoff))
+            );
             if (this.activeSessionKey !== sessionKeyAtStart) return;
 
             const evalList: EvaluationRecord[] = [];
@@ -2042,18 +2079,7 @@ class FirestoreConnectedRepository implements IRepository {
               }
             });
 
-            const txList: PointTransaction[] = [];
-            txSnap.forEach((d) => {
-              const raw = d.data() as PointTransaction;
-              const resolvedId = d.id || raw?.id;
-              if (raw && resolvedId && !deletedDocIds.has(resolvedId)) {
-                const tx: PointTransaction = { ...raw, id: resolvedId };
-                if (!isTransactionBeforeStart(tx)) txList.push(tx);
-              }
-            });
-
             this.mergeWindowedEvaluations(evalList, cutoff);
-            this.mergeWindowedTransactions(txList, cutoff);
             this.evalsSnapshotLoaded = true;
             this.txsSnapshotLoaded = true;
           }
@@ -2097,7 +2123,7 @@ class FirestoreConnectedRepository implements IRepository {
       !force &&
       effectiveFullAt > 0 &&
       hasCachedEvals &&
-      (user.role === 'teacher' || hasCachedTxs) &&
+      (user.role === 'teacher' || user.role === 'supervisor' || hasCachedTxs) &&
       Date.now() - effectiveFullAt < FULL_LEDGER_TTL_MS
     ) {
       this.fullLedgerLoaded = true;
@@ -2165,6 +2191,24 @@ class FirestoreConnectedRepository implements IRepository {
               if (!isEvaluationBeforeStart(rec)) evalList.push(rec);
             }
           });
+          saveItem(STORAGE_KEYS.EVALUATIONS, evalList);
+          this.evalsSnapshotLoaded = true;
+          this.txsSnapshotLoaded = true;
+        } else if (user.role === 'supervisor') {
+          // Supervisor stats, ranking & CSV export only require full evaluations; per-student transactions load on demand
+          const evalSnap = await getDocs(collection(db, 'evaluations'));
+          if (this.activeSessionKey !== sessionKeyAtStart) return;
+
+          const evalList: EvaluationRecord[] = [];
+          evalSnap.forEach((d) => {
+            const raw = d.data() as EvaluationRecord;
+            const resolvedId = d.id || raw?.id;
+            if (raw && resolvedId && !deletedDocIds.has(resolvedId)) {
+              const rec: EvaluationRecord = { ...raw, id: resolvedId };
+              if (!isEvaluationBeforeStart(rec)) evalList.push(rec);
+            }
+          });
+
           saveItem(STORAGE_KEYS.EVALUATIONS, evalList);
           this.evalsSnapshotLoaded = true;
           this.txsSnapshotLoaded = true;
@@ -2366,9 +2410,9 @@ class FirestoreConnectedRepository implements IRepository {
         try {
           const [msgSnap, readSnap] = await Promise.all([
             getDocs(
-              query(collection(db, 'support_messages'), orderBy('createdAt', 'desc'), limit(100))
+              query(collection(db, 'support_messages'), orderBy('createdAt', 'desc'), limit(60))
             ),
-            getDocs(query(collection(db, 'support_message_reads'), limit(250))),
+            getDocs(query(collection(db, 'support_message_reads'), limit(120))),
           ]);
           if (this.activeSessionKey !== sessionKeyAtStart) return;
 
@@ -2485,9 +2529,23 @@ class FirestoreConnectedRepository implements IRepository {
             try {
               const ticketsQuery =
                 user.role === 'supervisor'
-                  ? query(collection(db, 'support_tickets'), where('senderRole', '==', 'supervisor'))
-                  : senderIds.length > 0
-                  ? query(collection(db, 'support_tickets'), where('senderId', 'in', senderIds))
+                  ? query(
+                      collection(db, 'support_tickets'),
+                      where('senderRole', '==', 'supervisor'),
+                      limit(40)
+                    )
+                  : senderIds.length > 1
+                  ? query(
+                      collection(db, 'support_tickets'),
+                      where('senderId', 'in', senderIds),
+                      limit(40)
+                    )
+                  : senderIds.length === 1
+                  ? query(
+                      collection(db, 'support_tickets'),
+                      where('senderId', '==', senderIds[0]),
+                      limit(40)
+                    )
                   : null;
               if (!ticketsQuery) return;
               const snap = await getDocs(ticketsQuery);
@@ -2502,42 +2560,77 @@ class FirestoreConnectedRepository implements IRepository {
             }
           })();
 
-          await Promise.all([
-            ticketsTask,
-            ...targetKeys.map(async (targetKey) => {
-              try {
-                const snap = await getDocs(
-                  query(
-                    collection(db, 'support_messages'),
-                    where('targetKeys', 'array-contains', targetKey)
-                  )
-                );
-                snap.forEach((d) => {
-                  const msg = d.data() as SupportMessage;
-                  if (msg && msg.id && !deletedDocIds.has(msg.id)) {
-                    mergedMessages.set(msg.id, msg);
+          const messagesTask = (async () => {
+            if (targetKeys.length === 0) return;
+            try {
+              const snap = await getDocs(
+                query(
+                  collection(db, 'support_messages'),
+                  where('targetKeys', 'array-contains-any', targetKeys),
+                  limit(40)
+                )
+              );
+              snap.forEach((d) => {
+                const msg = d.data() as SupportMessage;
+                if (msg && msg.id && !deletedDocIds.has(msg.id)) {
+                  mergedMessages.set(msg.id, msg);
+                }
+              });
+            } catch (err: any) {
+              // Graceful fallback for any legacy account whose extra key needs per-key rule evaluation
+              console.warn('Support messages consolidated query fallback:', err?.message || err);
+              await Promise.all(
+                targetKeys.map(async (targetKey) => {
+                  try {
+                    const snap = await getDocs(
+                      query(
+                        collection(db, 'support_messages'),
+                        where('targetKeys', 'array-contains', targetKey),
+                        limit(25)
+                      )
+                    );
+                    snap.forEach((d) => {
+                      const msg = d.data() as SupportMessage;
+                      if (msg && msg.id && !deletedDocIds.has(msg.id)) {
+                        mergedMessages.set(msg.id, msg);
+                      }
+                    });
+                  } catch (innerErr: any) {
+                    console.warn(`Support messages fetch notice (${targetKey}):`, innerErr?.message || innerErr);
                   }
-                });
-              } catch (err: any) {
-                console.warn(`Support messages fetch notice (${targetKey}):`, err?.message || err);
-              }
-            }),
-            ...readUserIds.map(async (uidKey) => {
-              try {
-                const snap = await getDocs(
-                  query(collection(db, 'support_message_reads'), where('userId', '==', uidKey))
-                );
-                snap.forEach((d) => {
-                  const rec = d.data() as SupportMessageRead;
-                  if (rec && rec.id && !deletedDocIds.has(rec.id)) {
-                    mergedReads.set(rec.id, rec);
-                  }
-                });
-              } catch (err: any) {
-                console.warn(`Support reads fetch notice (${uidKey}):`, err?.message || err);
-              }
-            }),
-          ]);
+                })
+              );
+            }
+          })();
+
+          const readsTask = (async () => {
+            if (readUserIds.length === 0) return;
+            try {
+              const readsQuery =
+                readUserIds.length > 1
+                  ? query(
+                      collection(db, 'support_message_reads'),
+                      where('userId', 'in', readUserIds),
+                      limit(60)
+                    )
+                  : query(
+                      collection(db, 'support_message_reads'),
+                      where('userId', '==', readUserIds[0]),
+                      limit(60)
+                    );
+              const snap = await getDocs(readsQuery);
+              snap.forEach((d) => {
+                const rec = d.data() as SupportMessageRead;
+                if (rec && rec.id && !deletedDocIds.has(rec.id)) {
+                  mergedReads.set(rec.id, rec);
+                }
+              });
+            } catch (err: any) {
+              console.warn('Support reads fetch notice:', err?.message || err);
+            }
+          })();
+
+          await Promise.all([ticketsTask, messagesTask, readsTask]);
 
           if (this.activeUser?.id === user.id) {
             saveItem(STORAGE_KEYS.SUPPORT_TICKETS, Array.from(mergedTickets.values()));
@@ -2990,8 +3083,9 @@ class FirestoreConnectedRepository implements IRepository {
       return `student:${sId}:${(user.email || '').toLowerCase()}`;
     }
     if (user.role === 'teacher') {
-      const cId = normalizeCircleId(user.circleId || 'circle_othman');
-      return `teacher:${cId}:${user.id}:${(user.email || '').toLowerCase()}`;
+      // Listeners and cached ledger already span all of the teacher's circles,
+      // so omit active circleId here to avoid wiping local cache on circle switches.
+      return `teacher:${user.id}:${(user.email || '').toLowerCase()}`;
     }
     return `${user.role}:${user.id}`;
   }
@@ -5475,6 +5569,7 @@ class FirestoreConnectedRepository implements IRepository {
 
     const writePromises: Promise<FirestoreWriteResult>[] = [];
 
+    recentLocalEvalSaves.set(evalRecord.id, Date.now());
     saveItem(STORAGE_KEYS.EVALUATIONS, evals);
     writePromises.push(syncToFirestore('evaluations', evalRecord));
 
@@ -5632,6 +5727,7 @@ class FirestoreConnectedRepository implements IRepository {
     if (toDelete.length > 0) {
       saveItem(STORAGE_KEYS.EVALUATIONS, remainingEvals);
       toDelete.forEach((oldRec) => {
+        recentLocalEvalSaves.delete(oldRec.id);
         writePromises.push(deleteFromFirestore('evaluations', oldRec.id));
         deletedDocIds.add(oldRec.id);
       });
@@ -6879,11 +6975,12 @@ class FirestoreConnectedRepository implements IRepository {
       }
     }
 
-    const updated = logs.map((l) =>
+    const updated = this.getErrorLogs().map((l) =>
       l.id === logId
         ? {
             ...l,
             status,
+            ...(status === 'resolved' ? { seen: true } : {}),
             resolvedAt: status === 'resolved' ? nowIso : undefined,
             resolvedBy: status === 'resolved' ? actorLabel : undefined,
           }
@@ -6894,6 +6991,185 @@ class FirestoreConnectedRepository implements IRepository {
     return {
       success: true,
       message: status === 'resolved' ? 'تم تحديد الخطأ كـ «تم الحل».' : 'تمت إعادة فتح سجل الخطأ.',
+    };
+  }
+
+  async updateErrorLogGroupStatus(
+    sampleLog: ErrorLog,
+    status: ErrorLogStatus,
+    resolvedBy?: string,
+    explicitIds: string[] = []
+  ): Promise<{ success: boolean; updatedCount: number; message: string }> {
+    if (this.activeUser?.role !== 'admin') {
+      return {
+        success: false,
+        updatedCount: 0,
+        message: 'هذه العملية متاحة للدعم الفني فقط.',
+      };
+    }
+
+    const targetGroupKey = getErrorGroupKey(sampleLog);
+    const nowIso = new Date().toISOString();
+    const actorLabel = resolvedBy?.trim() || 'الدعم الفني';
+    const nextResolvedAt = status === 'resolved' ? nowIso : null;
+    const nextResolvedBy = status === 'resolved' ? actorLabel : null;
+
+    const previousLogs = this.getErrorLogs();
+    const targetIdSet = new Set<string>(explicitIds.filter(Boolean));
+    const unseenIds = new Set<string>();
+
+    previousLogs.forEach((l) => {
+      if (getErrorGroupKey(l) === targetGroupKey && l.status !== status) {
+        targetIdSet.add(l.id);
+      }
+    });
+    if (sampleLog.id && sampleLog.status !== status) {
+      targetIdSet.add(sampleLog.id);
+    }
+
+    previousLogs.forEach((l) => {
+      if (targetIdSet.has(l.id) && l.seen !== true) {
+        unseenIds.add(l.id);
+      }
+    });
+
+    if (targetIdSet.size === 0) {
+      return {
+        success: true,
+        updatedCount: 0,
+        message:
+          status === 'resolved'
+            ? 'جميع تكرارات هذا الخطأ محلولة بالفعل.'
+            : 'جميع تكرارات هذا الخطأ مفتوحة بالفعل.',
+      };
+    }
+
+    // Optimistic atomic local cache update so all occurrences update immediately with zero race condition
+    const applyLocalStatusUpdate = (idsToUpdate: Set<string>) => {
+      const current = this.getErrorLogs();
+      const nextLogs = current.map((l) =>
+        idsToUpdate.has(l.id)
+          ? {
+              ...l,
+              status,
+              ...(status === 'resolved' ? { seen: true } : {}),
+              resolvedAt: status === 'resolved' ? nowIso : undefined,
+              resolvedBy: status === 'resolved' ? actorLabel : undefined,
+            }
+          : l
+      );
+      saveItem(STORAGE_KEYS.ERROR_LOGS, nextLogs);
+      notifySubscribers();
+    };
+
+    applyLocalStatusUpdate(targetIdSet);
+
+    if (auth.currentUser && !auth.currentUser.isAnonymous) {
+      // Also find any older/unloaded recurring occurrences on Firestore (single-field equality index, no composite index needed)
+      if (sampleLog.message) {
+        try {
+          const matchingSnap = await getDocs(
+            query(
+              collection(db, 'error_logs'),
+              where('message', '==', sampleLog.message),
+              limit(250)
+            )
+          );
+          const extraMatchedIds = new Set<string>();
+          matchingSnap.forEach((d) => {
+            const raw = d.data() as ErrorLog;
+            const resolvedId = d.id || raw?.id;
+            if (!raw || !resolvedId || deletedDocIds.has(resolvedId)) return;
+            const normalized: ErrorLog = { ...raw, id: resolvedId };
+            if (getErrorGroupKey(normalized) === targetGroupKey && normalized.status !== status) {
+              if (!targetIdSet.has(resolvedId)) {
+                targetIdSet.add(resolvedId);
+                extraMatchedIds.add(resolvedId);
+              }
+              if (normalized.seen !== true) {
+                unseenIds.add(resolvedId);
+              }
+            }
+          });
+          if (extraMatchedIds.size > 0) {
+            applyLocalStatusUpdate(targetIdSet);
+          }
+        } catch (queryErr) {
+          console.warn('Recurring error server lookup skipped:', queryErr);
+        }
+      }
+
+      const allTargetIds = Array.from(targetIdSet);
+      const payload = {
+        status,
+        resolvedAt: nextResolvedAt,
+        resolvedBy: nextResolvedBy,
+      };
+
+      const BATCH_LIMIT = 400;
+      let succeededCount = 0;
+      let firstRealError: string | null = null;
+
+      for (let i = 0; i < allTargetIds.length; i += BATCH_LIMIT) {
+        const chunk = allTargetIds.slice(i, i + BATCH_LIMIT);
+        try {
+          const batch = writeBatch(db);
+          chunk.forEach((id) => {
+            batch.update(doc(db, 'error_logs', id), payload);
+          });
+          await batch.commit();
+          succeededCount += chunk.length;
+        } catch {
+          // Fallback to per-doc updates so a single missing/deleted doc doesn't abort the rest
+          await Promise.all(
+            chunk.map(async (id) => {
+              try {
+                await updateDoc(doc(db, 'error_logs', id), payload);
+                succeededCount++;
+              } catch (err: any) {
+                if (err?.code === 'not-found') {
+                  succeededCount++;
+                } else if (!firstRealError) {
+                  firstRealError = err?.message || 'تعذر تحديث حالة الخطأ في قاعدة البيانات.';
+                }
+              }
+            })
+          );
+        }
+      }
+
+      if (succeededCount === 0 && firstRealError) {
+        saveItem(STORAGE_KEYS.ERROR_LOGS, previousLogs);
+        notifySubscribers();
+        return {
+          success: false,
+          updatedCount: 0,
+          message: firstRealError,
+        };
+      }
+
+      if (status === 'resolved' && unseenIds.size > 0) {
+        const seenIds = Array.from(unseenIds);
+        await Promise.all(
+          seenIds.map((id) =>
+            updateDoc(doc(db, 'error_logs', id), { seen: true }).catch(() => {})
+          )
+        );
+      }
+    }
+
+    const totalUpdated = targetIdSet.size;
+    return {
+      success: true,
+      updatedCount: totalUpdated,
+      message:
+        status === 'resolved'
+          ? totalUpdated > 1
+            ? `تم تحويل جميع التكرارات (${totalUpdated}) إلى محلولة`
+            : 'تم تحديد الخطأ كمحلول'
+          : totalUpdated > 1
+          ? `تمت إعادة فتح جميع التكرارات (${totalUpdated})`
+          : 'تمت إعادة فتح الخطأ',
     };
   }
 

@@ -23,7 +23,9 @@ interface WeeklySummaryTableProps {
 
 type WeeklySortMode = 'default' | 'least_recorded';
 
-function getDayRecordingStatus(evalRec?: EvaluationRecord): 'complete' | 'partial' | 'unrecorded' {
+function getDayRecordingStatus(
+  evalRec?: EvaluationRecord
+): 'complete' | 'absent' | 'partial' | 'unrecorded' {
   if (!evalRec) return 'unrecorded';
 
   let recordedCriteria = 0;
@@ -33,12 +35,16 @@ function getDayRecordingStatus(evalRec?: EvaluationRecord): 'complete' | 'partia
   if (typeof evalRec.disciplineScore === 'number') recordedCriteria++;
   if (typeof evalRec.uniformScore === 'number') recordedCriteria++;
 
+  const pts =
+    typeof evalRec.totalPoints === 'number' ? evalRec.totalPoints : evalRec.pointsAwarded || 0;
+
+  if (evalRec.attendance === 'absent' && pts === 0 && recordedCriteria === 5) {
+    return 'absent';
+  }
   if (recordedCriteria === 5) return 'complete';
   if (recordedCriteria > 0) return 'partial';
 
   // Legacy evaluation records without individual criterion fields
-  const pts =
-    typeof evalRec.totalPoints === 'number' ? evalRec.totalPoints : evalRec.pointsAwarded || 0;
   return pts > 0 ? 'complete' : 'unrecorded';
 }
 
@@ -95,7 +101,22 @@ export const WeeklySummaryTable: React.FC<WeeklySummaryTableProps> = ({
   const processedRows = useMemo(() => {
     const evalByStudentDate = new Map<string, EvaluationRecord>();
     weeklyEvaluations.forEach((ev) => {
-      evalByStudentDate.set(`${ev.studentId}_${ev.date}`, ev);
+      const key = `${ev.studentId}_${ev.date}`;
+      const existing = evalByStudentDate.get(key);
+      if (!existing) {
+        evalByStudentDate.set(key, ev);
+        return;
+      }
+      const existingPts =
+        typeof existing.totalPoints === 'number' ? existing.totalPoints : existing.pointsAwarded || 0;
+      const nextPts =
+        typeof ev.totalPoints === 'number' ? ev.totalPoints : ev.pointsAwarded || 0;
+      if (
+        (ev.timestamp || '') > (existing.timestamp || '') ||
+        ((ev.timestamp || '') === (existing.timestamp || '') && nextPts > existingPts)
+      ) {
+        evalByStudentDate.set(key, ev);
+      }
     });
 
     const rows = students.map((student, originalIndex) => {
@@ -225,10 +246,14 @@ export const WeeklySummaryTable: React.FC<WeeklySummaryTableProps> = ({
               <p className="text-xs font-bold text-slate-500">
                 انقر على اليوم للرصد، أو على الاسم للتفاصيل
               </p>
-              <div className="flex items-center gap-2.5 text-[11px] font-bold text-slate-600">
+              <div className="flex items-center gap-2.5 text-[11px] font-bold text-slate-600 flex-wrap">
                 <span className="inline-flex items-center gap-1">
                   <span className="w-2 h-2 rounded-full bg-emerald-500 inline-block" />
                   مكتمل
+                </span>
+                <span className="inline-flex items-center gap-1">
+                  <span className="w-2 h-2 rounded-full bg-rose-500 inline-block" />
+                  غائب
                 </span>
                 <span className="inline-flex items-center gap-1">
                   <span className="w-2 h-2 rounded-full bg-amber-400 inline-block" />
@@ -376,7 +401,7 @@ interface DayScoreItem {
   dayShort: string;
   hijriDayNumber: number;
   pts: number;
-  status: 'complete' | 'partial' | 'unrecorded';
+  status: 'complete' | 'absent' | 'partial' | 'unrecorded';
   isToday: boolean;
   isFuture: boolean;
   isBeforeStart: boolean;
@@ -463,6 +488,8 @@ const StudentWeeklyRow = React.memo<StudentWeeklyRowProps>(({
           const dotClass =
             ds.status === 'complete'
               ? 'bg-emerald-500'
+              : ds.status === 'absent'
+              ? 'bg-rose-500'
               : ds.status === 'partial'
               ? 'bg-amber-400'
               : 'bg-slate-300';
@@ -473,6 +500,8 @@ const StudentWeeklyRow = React.memo<StudentWeeklyRowProps>(({
             ? 'bg-teal-50/50 border-2 border-teal-600 ring-1 ring-teal-500/20 text-slate-900 hover:bg-teal-50 cursor-pointer'
             : ds.status === 'complete'
             ? 'bg-emerald-50/60 border-emerald-200 text-emerald-950 hover:bg-emerald-50 cursor-pointer'
+            : ds.status === 'absent'
+            ? 'bg-rose-50/70 border-rose-200 text-rose-800 hover:bg-rose-50 cursor-pointer'
             : ds.status === 'partial'
             ? 'bg-amber-50/60 border-amber-200 text-amber-950 hover:bg-amber-50 cursor-pointer'
             : 'bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100 cursor-pointer';
@@ -493,6 +522,8 @@ const StudentWeeklyRow = React.memo<StudentWeeklyRowProps>(({
                   ? `${ds.dayName} — مغلق (يبدأ الرصد من الأحد 15 نوفمبر)`
                   : ds.isFuture
                   ? `${ds.dayName} — مغلق (يفتح في موعده)`
+                  : ds.status === 'absent'
+                  ? `${ds.dayName} ${ds.hijriDayNumber} هـ — غائب (0) — انقر للتعديل`
                   : `${ds.dayName} ${ds.hijriDayNumber} هـ — انقر للرصد`
               }
             >
@@ -508,7 +539,11 @@ const StudentWeeklyRow = React.memo<StudentWeeklyRowProps>(({
               </div>
               <div className="flex items-center justify-center gap-1 text-[11px] tabular-nums leading-tight">
                 <span className="font-black text-xs">
-                  {ds.status !== 'unrecorded' ? ds.pts : '—'}
+                  {ds.status === 'absent'
+                    ? 'غائب'
+                    : ds.status !== 'unrecorded'
+                    ? ds.pts
+                    : '—'}
                 </span>
                 <span className="text-[10px] text-slate-400 font-semibold">
                   ({ds.hijriDayNumber})

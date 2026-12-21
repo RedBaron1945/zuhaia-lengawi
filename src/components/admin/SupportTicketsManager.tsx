@@ -158,7 +158,7 @@ export const SupportTicketsManager: React.FC<SupportTicketsManagerProps> = ({
   useEffect(() => {
     if (section !== 'sent_messages') return;
     let active = true;
-    void repository.refreshAdminSupportMessages(true).then(() => {
+    void repository.refreshAdminSupportMessages(false).then(() => {
       if (!active) return;
       setSentMessages(repository.getSupportMessages());
     });

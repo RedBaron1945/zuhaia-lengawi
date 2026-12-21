@@ -340,6 +340,9 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'failed'>(() =>
     unsyncedQueueRef.current.size > 0 ? 'failed' : 'idle'
   );
+  // 2-step inline confirmation for «تسجيل غائب» to prevent accidental taps beside «الدرجة الكاملة»
+  const [confirmAbsentStudentId, setConfirmAbsentStudentId] = useState<string | null>(null);
+  const confirmAbsentTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const headerMenuRef = useRef<HTMLDivElement>(null);
   const undoIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -387,6 +390,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
     return () => {
       clearUndoTimer();
       if (autoAdvanceTimerRef.current) clearTimeout(autoAdvanceTimerRef.current);
+      if (confirmAbsentTimerRef.current) clearTimeout(confirmAbsentTimerRef.current);
     };
   }, [clearUndoTimer]);
 
@@ -569,8 +573,8 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
   const prevSelectionKey = useRef(`${activeCircleKey}_${selectedDate}`);
   const isLocalActionRef = useRef(false);
 
-  // Per-student 1200ms debounced sync buffer so 5 criterion taps flush as 1 Firestore cycle
-  const EVAL_SYNC_DEBOUNCE_MS = 1200;
+  // Per-student 600ms debounce for incomplete partial taps; completed (5/5), full-score, and absent flush immediately
+  const EVAL_SYNC_DEBOUNCE_MS = 600;
   const pendingSyncTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const pendingStudentSyncsRef = useRef<Map<string, PendingStudentSync>>(new Map());
 
@@ -589,6 +593,10 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
       }
 
       const syncKey = `${entry.circleId}::${entry.date}::${entry.studentId}`;
+      // Write-ahead persistence: record in unsynced queue BEFORE remote write so force-closing mobile tab never loses edits
+      unsyncedQueueRef.current.set(syncKey, entry);
+      saveUnsyncedQueue(unsyncedQueueRef.current);
+
       const d = entry.draft;
       const hasAny =
         (d.attendance !== null && d.attendance !== undefined) ||
@@ -653,8 +661,12 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
         }
       }
 
-      unsyncedQueueRef.current.delete(syncKey);
-      saveUnsyncedQueue(unsyncedQueueRef.current);
+      // Only remove from write-ahead queue if a newer tap for this same student didn't supersede this entry
+      const currentQueued = unsyncedQueueRef.current.get(syncKey);
+      if (currentQueued === entry) {
+        unsyncedQueueRef.current.delete(syncKey);
+        saveUnsyncedQueue(unsyncedQueueRef.current);
+      }
       return { ok: true };
     },
     [isBrowserOffline]
@@ -771,7 +783,11 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
     };
   }, [flushPendingSyncs, retryUnsyncedEntries]);
 
-  const scheduleStudentSync = (studentId: string, studentDraft: StudentCriterionDraft) => {
+  const scheduleStudentSync = (
+    studentId: string,
+    studentDraft: StudentCriterionDraft,
+    immediate = false
+  ) => {
     const studentCircleId =
       allCircleStudents.find((s) => s.id === studentId)?.circleId || selectedCircle.id;
     const targetCircleObj =
@@ -780,6 +796,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
     const existingTimer = pendingSyncTimersRef.current.get(syncKey);
     if (existingTimer) {
       clearTimeout(existingTimer);
+      pendingSyncTimersRef.current.delete(syncKey);
     }
 
     const entry: PendingStudentSync = {
@@ -790,6 +807,10 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
       teacherId: targetCircleObj.teacherId,
       draft: studentDraft,
     };
+
+    // Write-ahead persist immediately so even instant tab kill recovers on next open
+    unsyncedQueueRef.current.set(syncKey, entry);
+    saveUnsyncedQueue(unsyncedQueueRef.current);
 
     // Only bypass remote write when the device browser is actually offline
     if (isBrowserOffline()) {
@@ -802,16 +823,10 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
     }
 
     setSaveStatus('saving');
-    pendingStudentSyncsRef.current.set(syncKey, entry);
 
-    const timer = setTimeout(() => {
-      pendingSyncTimersRef.current.delete(syncKey);
-      const pending = pendingStudentSyncsRef.current.get(syncKey);
-      pendingStudentSyncsRef.current.delete(syncKey);
-      if (!pending) return;
-
+    const runSyncNow = (pendingEntry: PendingStudentSync) => {
       isLocalActionRef.current = true;
-      void persistSingleStudentDraft(pending).then((writeRes) => {
+      void persistSingleStudentDraft(pendingEntry).then((writeRes) => {
         // Ignore stale failure/success if user tapped this same student again while writing
         if (pendingStudentSyncsRef.current.has(syncKey)) {
           return;
@@ -823,12 +838,28 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
         }
         setTick((t) => t + 1);
       });
+    };
+
+    if (immediate) {
+      pendingStudentSyncsRef.current.delete(syncKey);
+      runSyncNow(entry);
+      return;
+    }
+
+    pendingStudentSyncsRef.current.set(syncKey, entry);
+
+    const timer = setTimeout(() => {
+      pendingSyncTimersRef.current.delete(syncKey);
+      const pending = pendingStudentSyncsRef.current.get(syncKey);
+      pendingStudentSyncsRef.current.delete(syncKey);
+      if (!pending) return;
+      runSyncNow(pending);
     }, EVAL_SYNC_DEBOUNCE_MS);
 
     pendingSyncTimersRef.current.set(syncKey, timer);
   };
 
-  // Flush any buffered taps if app is backgrounded, hidden, or unmounted
+  // Flush any buffered taps if app is backgrounded, hidden, or unmounted, and warn on abrupt close mid-write
   useEffect(() => {
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'hidden') {
@@ -838,11 +869,26 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
     const handlePageHide = () => {
       flushPendingSyncs();
     };
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (pendingStudentSyncsRef.current.size > 0) {
+        flushPendingSyncs();
+      }
+      if (
+        inFlightWritesRef.current > 0 ||
+        pendingStudentSyncsRef.current.size > 0 ||
+        unsyncedQueueRef.current.size > 0
+      ) {
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    };
     document.addEventListener('visibilitychange', handleVisibilityChange);
     window.addEventListener('pagehide', handlePageHide);
+    window.addEventListener('beforeunload', handleBeforeUnload);
     return () => {
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('pagehide', handlePageHide);
+      window.removeEventListener('beforeunload', handleBeforeUnload);
       flushPendingSyncs();
     };
   }, [flushPendingSyncs]);
@@ -883,6 +929,15 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
     }
     isLocalActionRef.current = false;
   }, [selectedDate, activeCircleKey, tick, dismissUndoBanner]);
+
+  // Clear pending absent confirmation whenever the expanded card changes
+  useEffect(() => {
+    setConfirmAbsentStudentId(null);
+    if (confirmAbsentTimerRef.current) {
+      clearTimeout(confirmAbsentTimerRef.current);
+      confirmAbsentTimerRef.current = null;
+    }
+  }, [expandedStudentId, selectedDate]);
 
   // Open expanded card directly onto the student's first missing criterion
   useEffect(() => {
@@ -1013,13 +1068,18 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
     });
   };
 
-  // Action to reset/clear evaluation for a student completely (debounced)
-  const handleClearStudentEvaluation = (studentId: string, _studentName: string) => {
+  // Action to reset/clear evaluation for a student completely (explicit with 8-second Undo & immediate sync)
+  const handleClearStudentEvaluation = (
+    studentId: string,
+    studentName: string,
+    withUndo = true
+  ) => {
     if (!isSelectedDateRecordable) {
       showToast(getLockedDateToastMessage(selectedDate, todayISO), 'error');
       return;
     }
 
+    const previousSnapshot = { ...draftEvaluations };
     const clearedDraft: StudentCriterionDraft = {
       attendance: null,
       memorization: null,
@@ -1033,7 +1093,10 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
       [studentId]: clearedDraft,
     };
     setDraftEvaluations(updated);
-    scheduleStudentSync(studentId, clearedDraft);
+    scheduleStudentSync(studentId, clearedDraft, true);
+    if (withUndo) {
+      startUndoBanner(`تم مسح رصد ${studentName}`, previousSnapshot, studentId);
+    }
   };
 
   // Start an 8-second undo banner with snapshot for bulk actions or single-student absence
@@ -1146,15 +1209,17 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
 
     const nextCount = getStudentRecordedCount(studentId, updated);
 
+    setConfirmAbsentStudentId(null);
     setDraftEvaluations(updated);
-    scheduleStudentSync(studentId, updatedStudent);
+    // Flush immediately when all 5 criteria are complete (or when cleared), debounce partial edits
+    scheduleStudentSync(studentId, updatedStudent, nextCount === 5 || nextCount === 0);
 
     if (prevCount < 5 && nextCount === 5 && expandedStudentId === studentId) {
       scheduleAutoAdvance(studentId);
     }
   };
 
-  // Mark student absent (sets all 5 criteria to absent/0) with 8-second Undo; second click clears
+  // Mark student absent with 2-step inline confirmation (prevents accidental mis-taps beside «الدرجة الكاملة»)
   const handleMarkStudentAbsent = (studentId: string, studentName: string) => {
     if (!isSelectedDateRecordable) {
       showToast(getLockedDateToastMessage(selectedDate, todayISO), 'error');
@@ -1163,9 +1228,28 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
 
     const current = draftEvaluations[studentId];
     if (isStudentAbsentDraft(current)) {
-      handleClearStudentEvaluation(studentId, studentName);
+      setConfirmAbsentStudentId(null);
+      handleClearStudentEvaluation(studentId, studentName, true);
       return;
     }
+
+    // Step 1: Ask for confirmation on the same button (auto-resets after 4s)
+    if (confirmAbsentStudentId !== studentId) {
+      if (confirmAbsentTimerRef.current) clearTimeout(confirmAbsentTimerRef.current);
+      setConfirmAbsentStudentId(studentId);
+      confirmAbsentTimerRef.current = setTimeout(() => {
+        setConfirmAbsentStudentId((prev) => (prev === studentId ? null : prev));
+        confirmAbsentTimerRef.current = null;
+      }, 4000);
+      return;
+    }
+
+    // Step 2: Confirmed — save immediately with 8-second Undo banner
+    if (confirmAbsentTimerRef.current) {
+      clearTimeout(confirmAbsentTimerRef.current);
+      confirmAbsentTimerRef.current = null;
+    }
+    setConfirmAbsentStudentId(null);
 
     const previousSnapshot = { ...draftEvaluations };
     const absentDraft: StudentCriterionDraft = {
@@ -1182,7 +1266,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
     };
 
     setDraftEvaluations(updated);
-    scheduleStudentSync(studentId, absentDraft);
+    scheduleStudentSync(studentId, absentDraft, true);
     startUndoBanner(`تم تسجيل ${studentName} غائباً`, previousSnapshot, studentId);
 
     if (expandedStudentId === studentId) {
@@ -1190,13 +1274,14 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
     }
   };
 
-  // Quick button inside card: set student full score (2 for all); second click undoes
-  const handleSetStudentAllTop = (studentId: string, studentName: string) => {
+  // Quick button inside card: idempotent full score 10/10 (NEVER deletes on double-tap!) + immediate sync
+  const handleSetStudentAllTop = (studentId: string, _studentName: string) => {
     if (!isSelectedDateRecordable) {
       showToast(getLockedDateToastMessage(selectedDate, todayISO), 'error');
       return;
     }
 
+    setConfirmAbsentStudentId(null);
     const current = draftEvaluations[studentId];
     const isAlreadyFull =
       current?.attendance === 'early' &&
@@ -1204,11 +1289,6 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
       current?.revision === 2 &&
       current?.discipline === 2 &&
       current?.uniform === 2;
-
-    if (isAlreadyFull) {
-      handleClearStudentEvaluation(studentId, studentName);
-      return;
-    }
 
     const fullDraft: StudentCriterionDraft = {
       attendance: 'early',
@@ -1218,13 +1298,15 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
       uniform: 2,
     };
 
-    const updated: Record<string, StudentCriterionDraft> = {
-      ...draftEvaluations,
-      [studentId]: fullDraft,
-    };
-
-    setDraftEvaluations(updated);
-    scheduleStudentSync(studentId, fullDraft);
+    // Even if already 10/10, keep it 10/10 (never wipe!) and advance smoothly
+    if (!isAlreadyFull) {
+      const updated: Record<string, StudentCriterionDraft> = {
+        ...draftEvaluations,
+        [studentId]: fullDraft,
+      };
+      setDraftEvaluations(updated);
+      scheduleStudentSync(studentId, fullDraft, true);
+    }
 
     if (expandedStudentId === studentId) {
       scheduleAutoAdvance(studentId);
@@ -1517,8 +1599,8 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
                 </span>
               </span>
 
-              {/* Show retry action only when sync fails */}
-              {saveStatus === 'failed' && (
+              {/* Save feedback: calm indicator while saving / saved, retry button on failure */}
+              {saveStatus === 'failed' ? (
                 <button
                   type="button"
                   onClick={() => void retryUnsyncedEntries(true)}
@@ -1528,7 +1610,17 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
                   <RefreshCw className="w-3 h-3 shrink-0" />
                   <span>لم يُحفظ · إعادة المحاولة</span>
                 </button>
-              )}
+              ) : saveStatus === 'saving' ? (
+                <span className="inline-flex items-center gap-1 text-[11px] font-bold text-slate-500 shrink-0">
+                  <Loader2 className="w-3 h-3 animate-spin text-teal-700 shrink-0" />
+                  <span>جارٍ الحفظ...</span>
+                </span>
+              ) : saveStatus === 'saved' ? (
+                <span className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-700 shrink-0">
+                  <Check className="w-3 h-3 stroke-[3] shrink-0" />
+                  <span>تم الحفظ</span>
+                </span>
+              ) : null}
             </div>
 
             {/* Row 2: Filter Chips (الكل / ناقص / غائب) */}
@@ -1780,33 +1872,58 @@ export const TeacherView: React.FC<TeacherViewProps> = ({ currentUser }) => {
                         })}
                       </div>
 
-                      {/* Action Hierarchy: Solid Green Primary «الدرجة الكاملة» + White/Red-Outlined «تسجيل غائب» */}
-                      <div className="grid grid-cols-2 gap-2 pt-2 border-t border-slate-200/80">
-                        <button
-                          type="button"
-                          onClick={() => handleSetStudentAllTop(student.id, student.name)}
-                          className={`h-[40px] px-3 rounded-xl text-xs font-black border flex items-center justify-center gap-1.5 cursor-pointer shadow-xs active:scale-95 transition-all ${
-                            isFullScore
-                              ? 'bg-emerald-700 hover:bg-emerald-800 text-white border-emerald-700 ring-2 ring-emerald-500/30'
-                              : 'bg-emerald-600 hover:bg-emerald-700 text-white border-emerald-600'
-                          }`}
-                        >
-                          <Check className="w-3.5 h-3.5 stroke-[2.5]" />
-                          <span>الدرجة الكاملة</span>
-                        </button>
+                      {/* Action Hierarchy: Idempotent Solid Green «الدرجة الكاملة» + 2-Step Confirm «تسجيل غائب» */}
+                      <div className="space-y-2 pt-2 border-t border-slate-200/80">
+                        <div className="grid grid-cols-2 gap-2">
+                          <button
+                            type="button"
+                            onClick={() => handleSetStudentAllTop(student.id, student.name)}
+                            className={`h-[40px] px-3 rounded-xl text-xs font-black border flex items-center justify-center gap-1.5 cursor-pointer shadow-xs active:scale-95 transition-all ${
+                              isFullScore
+                                ? 'bg-emerald-700 hover:bg-emerald-800 text-white border-emerald-700 ring-2 ring-emerald-500/30'
+                                : 'bg-emerald-600 hover:bg-emerald-700 text-white border-emerald-600'
+                            }`}
+                          >
+                            <Check className="w-3.5 h-3.5 stroke-[2.5]" />
+                            <span>{isFullScore ? 'الدرجة الكاملة ✓' : 'الدرجة الكاملة'}</span>
+                          </button>
 
-                        <button
-                          type="button"
-                          onClick={() => handleMarkStudentAbsent(student.id, student.name)}
-                          className={`h-[40px] px-3 rounded-xl text-xs font-black border flex items-center justify-center gap-1.5 cursor-pointer shadow-2xs active:scale-95 transition-all ${
-                            isAbsent
-                              ? 'bg-rose-50 hover:bg-rose-100 text-rose-800 border-rose-500 ring-2 ring-rose-300/40'
-                              : 'bg-white hover:bg-rose-50 text-rose-700 border-rose-400'
-                          }`}
-                        >
-                          <UserX className="w-3.5 h-3.5" />
-                          <span>تسجيل غائب</span>
-                        </button>
+                          <button
+                            type="button"
+                            onClick={() => handleMarkStudentAbsent(student.id, student.name)}
+                            className={`h-[40px] px-3 rounded-xl text-xs font-black border flex items-center justify-center gap-1.5 cursor-pointer shadow-2xs active:scale-95 transition-all ${
+                              confirmAbsentStudentId === student.id
+                                ? 'bg-rose-600 hover:bg-rose-700 text-white border-rose-600 ring-2 ring-rose-300/60'
+                                : isAbsent
+                                ? 'bg-rose-50 hover:bg-rose-100 text-rose-800 border-rose-500 ring-2 ring-rose-300/40'
+                                : 'bg-white hover:bg-rose-50 text-rose-700 border-rose-400'
+                            }`}
+                          >
+                            <UserX className="w-3.5 h-3.5" />
+                            <span>
+                              {confirmAbsentStudentId === student.id
+                                ? 'تأكيد الغياب؟'
+                                : isAbsent
+                                ? 'إلغاء الغياب'
+                                : 'تسجيل غائب'}
+                            </span>
+                          </button>
+                        </div>
+
+                        {recordedCount > 0 && (
+                          <div className="flex justify-end">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleClearStudentEvaluation(student.id, student.name, true)
+                              }
+                              className="text-[11px] font-bold text-slate-400 hover:text-rose-700 px-2 py-1 rounded-lg hover:bg-rose-50/70 inline-flex items-center gap-1 transition-colors cursor-pointer"
+                            >
+                              <RotateCcw className="w-3 h-3" />
+                              <span>مسح رصد اليوم</span>
+                            </button>
+                          </div>
+                        )}
                       </div>
                     </div>
                   )}

@@ -106,6 +106,7 @@ export const ErrorLogsView: React.FC<ErrorLogsViewProps> = ({
     | null
   >(null);
   const [isConfirmLoading, setIsConfirmLoading] = useState(false);
+  const [resolvingGroupKey, setResolvingGroupKey] = useState<string | null>(null);
 
   const { showToast } = useToast();
 
@@ -118,7 +119,7 @@ export const ErrorLogsView: React.FC<ErrorLogsViewProps> = ({
     });
     setIsRefreshing(true);
     void repository
-      .refreshErrorLogs(true)
+      .refreshErrorLogs(false)
       .finally(() => {
         if (!active) return;
         setLogs(repository.getErrorLogs());
@@ -283,24 +284,21 @@ export const ErrorLogsView: React.FC<ErrorLogsViewProps> = ({
   };
 
   const handleToggleResolveGroup = async (group: GroupedErrorItem) => {
+    if (resolvingGroupKey === group.groupKey) return;
     const nextStatus = group.resolved ? 'open' : 'resolved';
-    await Promise.all(
-      group.logs.map((item) =>
-        repository.updateErrorLogStatus(item.id, nextStatus, adminUser.name)
-      )
-    );
-    if (group.unseenIds.length > 0) {
-      await repository.markErrorLogsSeen(group.unseenIds);
+    setResolvingGroupKey(group.groupKey);
+    try {
+      const res = await repository.updateErrorLogGroupStatus(
+        group.latest,
+        nextStatus,
+        adminUser.name,
+        group.logs.map((item) => item.id)
+      );
+      setLogs(repository.getErrorLogs());
+      showToast(res.message, res.success ? 'success' : 'error');
+    } finally {
+      setResolvingGroupKey((prev) => (prev === group.groupKey ? null : prev));
     }
-    setLogs(repository.getErrorLogs());
-    showToast(
-      nextStatus === 'resolved'
-        ? group.count > 1
-          ? `تم تحديد ${group.count} تكرارات كمحلولة`
-          : 'تم تحديد الخطأ كمحلول'
-        : 'تمت إعادة فتح الخطأ',
-      'success'
-    );
   };
 
   const handleExecuteConfirm = async () => {
@@ -654,8 +652,9 @@ export const ErrorLogsView: React.FC<ErrorLogsViewProps> = ({
                   <div className="flex items-center gap-1.5 shrink-0">
                     <button
                       type="button"
+                      disabled={resolvingGroupKey === group.groupKey}
                       onClick={() => handleToggleResolveGroup(group)}
-                      className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap ${
+                      className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap disabled:opacity-60 disabled:cursor-wait ${
                         group.resolved
                           ? 'bg-white hover:bg-slate-100 text-slate-700 border border-slate-200'
                           : 'bg-indigo-900 hover:bg-indigo-950 text-white'

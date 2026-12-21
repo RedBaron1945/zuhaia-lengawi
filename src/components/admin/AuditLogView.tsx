@@ -258,7 +258,7 @@ export const AuditLogView: React.FC = () => {
     });
     setIsRefreshing(true);
     void repository
-      .refreshAuditLogs(true)
+      .refreshAuditLogs(false)
       .finally(() => {
         if (!active) return;
         setLogs(repository.getAuditLogs());

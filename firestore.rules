@@ -63,8 +63,8 @@ service cloud.firestore {
 
     function isTeacher() {
       return isAuthenticated() && (
-        teacherExists() ||
-        (userExists() && userData().role == 'teacher')
+        (userExists() && userData().role == 'teacher') ||
+        teacherExists()
       );
     }
 
@@ -72,23 +72,23 @@ service cloud.firestore {
       return isTeacher() && circleId is string && (
         (request.auth.uid == 'NSmjSrHJZ6Ozr23TgdRms2qvPI32' &&
           (circleId == 'circle_saeed' || circleId == 'circle_omar_abdulaziz')) ||
+        (userExists() && userData().role == 'teacher' && userData().circleId == circleId) ||
         (teacherExists() &&
           get(teacherPath()).data.circleIds is list &&
           circleId in get(teacherPath()).data.circleIds) ||
-        (userExists() && userData().role == 'teacher' && userData().circleId == circleId) ||
         (exists(/databases/$(database)/documents/circles/$(circleId)) &&
           get(/databases/$(database)/documents/circles/$(circleId)).data.teacherId == request.auth.uid)
       );
     }
 
     function isStudent() {
-      return isAuthenticated() &&
-        !isAdmin() &&
-        !isSupervisor() &&
-        !isTeacher() && (
-          exists(/databases/$(database)/documents/students/$(request.auth.uid)) ||
-          (userExists() && userData().role == 'student')
-        );
+      return isAuthenticated() && (
+        (userExists() && userData().role == 'student') ||
+        (!isAdmin() &&
+          !isSupervisor() &&
+          !isTeacher() &&
+          exists(/databases/$(database)/documents/students/$(request.auth.uid)))
+      );
     }
 
     function isSelfUid(id) {

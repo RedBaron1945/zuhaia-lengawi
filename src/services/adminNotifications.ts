@@ -75,6 +75,7 @@ export const getTicketLatestActivityIso = (ticket: SupportTicket): string => {
 };
 
 export const isErrorLogUnseen = (log: ErrorLog): boolean => {
+  if (log.status === 'resolved') return false;
   if (typeof log.seen === 'boolean') {
     return !log.seen;
   }
