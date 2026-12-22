@@ -1722,7 +1722,7 @@ export const INITIAL_STUDENTS: Student[] = [
   },
   {
     id: 'ZuwviTb5lZhb2qnXpVKf2Qij9Mw2',
-    name: 'عبدالرحمن محمد الشيخ',
+    name: 'عبدالرحمن محسن عثمان',
     email: '',
     circleId: 'circle_ali',
     currentPoints: 0,

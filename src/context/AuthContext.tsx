@@ -1,7 +1,7 @@
 import React, { createContext, useContext, useState, useEffect } from 'react';
 import { User, Role, Student, Teacher } from '../types';
 import { INITIAL_USERS, SUPERVISOR_UID, TECH_SUPPORT_UID } from '../data/mockData';
-import { repository } from '../services/storageService';
+import { repository, subscribeToDataChanges } from '../services/storageService';
 import { auth, db } from '../lib/firebase';
 import { reportAppError } from '../services/errorLogger';
 import { signInWithEmailAndPassword, signOut, onAuthStateChanged, User as FirebaseAuthUser } from 'firebase/auth';
@@ -86,40 +86,7 @@ async function resolveFirebaseUserProfile(
     return techSupport;
   }
 
-  const matchedTeacherUser = INITIAL_USERS.find((u) => u.id === uid && u.role === 'teacher');
-  if (matchedTeacherUser) {
-    const teacherUser: User = {
-      ...matchedTeacherUser,
-      email: effectiveEmail || matchedTeacherUser.email,
-    };
-    if (shouldSyncDoc) {
-      try {
-        await setDoc(doc(db, 'users', uid), { ...teacherUser, uid }, { merge: true });
-      } catch {
-        // Ignore
-      }
-    }
-    return teacherUser;
-  }
-
-  const matchedStudentUser = INITIAL_USERS.find((u) => u.id === uid && u.role === 'student');
-  if (matchedStudentUser) {
-    const studentUser: User = {
-      ...matchedStudentUser,
-      studentId: matchedStudentUser.studentId || uid,
-      email: effectiveEmail || matchedStudentUser.email,
-    };
-    if (shouldSyncDoc) {
-      try {
-        await setDoc(doc(db, 'users', uid), { ...studentUser, uid }, { merge: true });
-      } catch {
-        // Ignore
-      }
-    }
-    return studentUser;
-  }
-
-  // 1. Check users/{uid}
+  // 1. Always check Firestore users/{uid} first so admin edits to name/circle are authoritative
   try {
     const userDoc = await getDoc(doc(db, 'users', uid));
     if (userDoc.exists()) {
@@ -192,6 +159,40 @@ async function resolveFirebaseUserProfile(
     }
   }
 
+  // 4. Offline / legacy fallback: INITIAL_USERS seed (only when no Firestore profile doc exists)
+  const matchedTeacherUser = INITIAL_USERS.find((u) => u.id === uid && u.role === 'teacher');
+  if (matchedTeacherUser) {
+    const teacherUser: User = {
+      ...matchedTeacherUser,
+      email: effectiveEmail || matchedTeacherUser.email,
+    };
+    if (shouldSyncDoc) {
+      try {
+        await setDoc(doc(db, 'users', uid), { ...teacherUser, uid }, { merge: true });
+      } catch {
+        // Ignore
+      }
+    }
+    return teacherUser;
+  }
+
+  const matchedStudentUser = INITIAL_USERS.find((u) => u.id === uid && u.role === 'student');
+  if (matchedStudentUser) {
+    const studentUser: User = {
+      ...matchedStudentUser,
+      studentId: matchedStudentUser.studentId || uid,
+      email: effectiveEmail || matchedStudentUser.email,
+    };
+    if (shouldSyncDoc) {
+      try {
+        await setDoc(doc(db, 'users', uid), { ...studentUser, uid }, { merge: true });
+      } catch {
+        // Ignore
+      }
+    }
+    return studentUser;
+  }
+
   return null;
 }
 
@@ -240,6 +241,54 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       localStorage.removeItem(AUTH_STORAGE_KEY);
     }
     repository.setSessionUser(currentUser);
+  }, [currentUser]);
+
+  // Keep header & session user name/circle synced with live Firestore student/teacher record (0 extra reads)
+  useEffect(() => {
+    if (!currentUser || (currentUser.role !== 'student' && currentUser.role !== 'teacher')) {
+      return;
+    }
+
+    const syncFromLiveProfile = () => {
+      if (currentUser.role === 'student') {
+        const studentId = currentUser.studentId || currentUser.id;
+        const liveStudent = studentId ? repository.getStudentById(studentId) : undefined;
+        if (!liveStudent) return;
+        const nextName = liveStudent.name?.trim();
+        const nextCircleId = liveStudent.circleId || currentUser.circleId;
+        if (
+          (nextName && nextName !== currentUser.name) ||
+          (nextCircleId && nextCircleId !== currentUser.circleId)
+        ) {
+          const updatedUser: User = {
+            ...currentUser,
+            name: nextName || currentUser.name,
+            circleId: nextCircleId,
+          };
+          setCurrentUser(updatedUser);
+          const fbUid = auth.currentUser?.uid;
+          if (fbUid && !auth.currentUser?.isAnonymous && fbUid === updatedUser.id && nextName) {
+            void setDoc(
+              doc(db, 'users', fbUid),
+              {
+                name: nextName.slice(0, 200),
+                ...(nextCircleId ? { circleId: nextCircleId } : {}),
+              },
+              { merge: true }
+            ).catch(() => {});
+          }
+        }
+      } else if (currentUser.role === 'teacher') {
+        const liveTeacher = repository.getTeachers().find((t) => t.id === currentUser.id);
+        const nextName = liveTeacher?.name?.trim();
+        if (nextName && nextName !== currentUser.name) {
+          setCurrentUser({ ...currentUser, name: nextName });
+        }
+      }
+    };
+
+    syncFromLiveProfile();
+    return subscribeToDataChanges(syncFromLiveProfile);
   }, [currentUser]);
 
   const login = async (email: string, pass: string): Promise<{ success: boolean; message?: string }> => {
