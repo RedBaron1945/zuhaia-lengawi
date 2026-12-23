@@ -144,10 +144,10 @@ export const StudentPointsLogModal: React.FC<StudentPointsLogModalProps> = ({
     if (!liveStudent) return [];
     const transactions = repository.getTransactions({ studentId: liveStudent.id });
     const evaluations = repository.getEvaluationsHistory(liveStudent.id);
-    return groupTransactionsByDay(transactions, evaluations);
+    return groupTransactionsByDay(transactions, evaluations, liveStudent.currentPoints);
   }, [liveStudent, syncTick]);
 
-  const recordedDaysCount = dailyGroups.length;
+  const recordedDaysCount = dailyGroups.filter((g) => !g.isOpeningBalance).length;
   const ledgerBalance = liveStudent?.currentPoints ?? 0;
 
   const dayEntries = useMemo(() => {
@@ -480,21 +480,25 @@ export const StudentPointsLogModal: React.FC<StudentPointsLogModalProps> = ({
                   0
                 );
                 const previewParts: string[] = [];
-                if (criteriaList.length > 0 && evalScore !== null) {
-                  previewParts.push(`التقييم ${evalScore}/10`);
-                }
-                if (additionalTxs.length > 0) {
-                  previewParts.push(
-                    `عمليات إضافية ${additionalTotal >= 0 ? `+${additionalTotal}` : additionalTotal}`
-                  );
-                }
-                if (previewParts.length === 0) {
-                  previewParts.push(
-                    group.conciseSummary ||
-                      `${formatSignedPoints(group.totalPoints)} ${formatPointsArabicUnit(
-                        Math.abs(group.totalPoints)
-                      )}`
-                  );
+                if (group.isOpeningBalance) {
+                  previewParts.push(group.conciseSummary);
+                } else {
+                  if (criteriaList.length > 0 && evalScore !== null) {
+                    previewParts.push(`التقييم ${evalScore}/10`);
+                  }
+                  if (additionalTxs.length > 0) {
+                    previewParts.push(
+                      `عمليات إضافية ${additionalTotal >= 0 ? `+${additionalTotal}` : additionalTotal}`
+                    );
+                  }
+                  if (previewParts.length === 0) {
+                    previewParts.push(
+                      group.conciseSummary ||
+                        `${formatSignedPoints(group.totalPoints)} ${formatPointsArabicUnit(
+                          Math.abs(group.totalPoints)
+                        )}`
+                    );
+                  }
                 }
                 const summaryLine = previewParts.join(' · ');
 
@@ -537,8 +541,16 @@ export const StudentPointsLogModal: React.FC<StudentPointsLogModalProps> = ({
                               {formatPointsArabicUnit(Math.abs(group.totalPoints))}
                             </span>
                           </div>
-                          <div className="text-[11px] font-bold text-slate-500 tabular-nums mt-1">
-                            التراكمي: {group.cumulativePointsSoFar} ن
+                          <div
+                            className={`text-[11px] font-bold tabular-nums mt-1 ${
+                              group.cumulativePointsSoFar < 0 ? 'text-rose-600' : 'text-slate-500'
+                            }`}
+                          >
+                            التراكمي:{' '}
+                            <span dir="ltr" className="inline-block">
+                              {group.cumulativePointsSoFar}
+                            </span>{' '}
+                            ن
                           </div>
                         </div>
                         {isExpanded ? (

@@ -42,7 +42,7 @@ export const StudentView: React.FC<StudentViewProps> = ({ currentUser }) => {
   const circle = student?.circleId ? repository.getCircleById(student.circleId) : null;
   const allTransactions = student ? repository.getTransactions({ studentId: student.id }) : [];
   const allEvaluations = student ? repository.getEvaluationsHistory(student.id) : [];
-  const dailyGroups = groupTransactionsByDay(allTransactions, allEvaluations);
+  const dailyGroups = groupTransactionsByDay(allTransactions, allEvaluations, student?.currentPoints);
   const recentDays = dailyGroups.slice(0, 5);
 
   if (!student) {
@@ -257,8 +257,18 @@ export const StudentView: React.FC<StudentViewProps> = ({ currentUser }) => {
                         >
                           {day.totalPoints > 0 ? `+${day.totalPoints}` : day.totalPoints}
                         </span>
-                        <span className="text-[10px] font-bold text-teal-800 bg-teal-50 px-1.5 py-0.5 rounded-md border border-teal-200/80 tabular-nums mt-0.5">
-                          التراكمي: {day.cumulativePointsSoFar} ن
+                        <span
+                          className={`text-[10px] font-bold px-1.5 py-0.5 rounded-md border tabular-nums mt-0.5 ${
+                            day.cumulativePointsSoFar < 0
+                              ? 'text-rose-700 bg-rose-50 border-rose-200/80'
+                              : 'text-teal-800 bg-teal-50 border-teal-200/80'
+                          }`}
+                        >
+                          التراكمي:{' '}
+                          <span dir="ltr" className="inline-block">
+                            {day.cumulativePointsSoFar}
+                          </span>{' '}
+                          ن
                         </span>
                       </div>
                       <ChevronLeft className="w-3.5 h-3.5 text-slate-400" />

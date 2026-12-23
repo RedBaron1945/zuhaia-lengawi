@@ -23,8 +23,8 @@ export const StudentHistory: React.FC<StudentHistoryProps> = ({ studentId }) => 
   const transactions = repository.getTransactions({ studentId });
   const redemptionRequests = repository.getRedemptionRequests({ studentId });
   const evaluations = repository.getEvaluationsHistory(studentId);
-  const dailyGroups = groupTransactionsByDay(transactions, evaluations);
-  const recordedDaysCount = dailyGroups.length;
+  const dailyGroups = groupTransactionsByDay(transactions, evaluations, student?.currentPoints);
+  const recordedDaysCount = dailyGroups.filter((g) => !g.isOpeningBalance).length;
   const ledgerBalance = student?.currentPoints ?? (dailyGroups[0]?.cumulativePointsSoFar ?? 0);
   const isFullHistoryLoaded = repository.isFullLedgerLoaded();
 
@@ -198,19 +198,23 @@ export const StudentHistory: React.FC<StudentHistoryProps> = ({ studentId }) => 
 
               // Concise summary line under the header: «التقييم 5/10 · عمليات إضافية +10»
               const summaryParts: string[] = [];
-              if (criteriaList.length > 0 && evalScore !== null) {
-                summaryParts.push(`التقييم ${evalScore}/10`);
-              }
-              if (additionalTxs.length > 0) {
-                summaryParts.push(
-                  `عمليات إضافية ${additionalTotal >= 0 ? `+${additionalTotal}` : additionalTotal}`
-                );
-              }
-              if (summaryParts.length === 0) {
-                summaryParts.push(
-                  group.conciseSummary ||
-                    (group.totalPoints > 0 ? `+${group.totalPoints}` : `${group.totalPoints}`)
-                );
+              if (group.isOpeningBalance) {
+                summaryParts.push(group.conciseSummary);
+              } else {
+                if (criteriaList.length > 0 && evalScore !== null) {
+                  summaryParts.push(`التقييم ${evalScore}/10`);
+                }
+                if (additionalTxs.length > 0) {
+                  summaryParts.push(
+                    `عمليات إضافية ${additionalTotal >= 0 ? `+${additionalTotal}` : additionalTotal}`
+                  );
+                }
+                if (summaryParts.length === 0) {
+                  summaryParts.push(
+                    group.conciseSummary ||
+                      (group.totalPoints > 0 ? `+${group.totalPoints}` : `${group.totalPoints}`)
+                  );
+                }
               }
               const summaryLine = summaryParts.join(' · ');
 
@@ -254,8 +258,18 @@ export const StudentHistory: React.FC<StudentHistoryProps> = ({ studentId }) => 
                         >
                           {formatPoints(group.totalPoints)}
                         </span>
-                        <span className="text-[10px] font-bold text-teal-800 bg-teal-50 px-1.5 py-0.5 rounded-md border border-teal-200/80 tabular-nums mt-0.5">
-                          الرصيد التراكمي: {group.cumulativePointsSoFar} ن
+                        <span
+                          className={`text-[10px] font-bold px-1.5 py-0.5 rounded-md border tabular-nums mt-0.5 ${
+                            group.cumulativePointsSoFar < 0
+                              ? 'text-rose-700 bg-rose-50 border-rose-200/80'
+                              : 'text-teal-800 bg-teal-50 border-teal-200/80'
+                          }`}
+                        >
+                          الرصيد التراكمي:{' '}
+                          <span dir="ltr" className="inline-block">
+                            {group.cumulativePointsSoFar}
+                          </span>{' '}
+                          ن
                         </span>
                       </div>
                       {isExpanded ? (
@@ -275,13 +289,26 @@ export const StudentHistory: React.FC<StudentHistoryProps> = ({ studentId }) => 
                   {isExpanded && (
                     <div className="mt-3 pt-3 border-t border-slate-100">
                       {/* Checkpoint banner showing running cumulative balance */}
-                      <div className="flex items-center justify-between text-xs font-bold bg-teal-50/80 text-teal-950 px-3 py-1.5 rounded-xl border border-teal-200/80 mb-2.5">
+                      <div
+                        className={`flex items-center justify-between text-xs font-bold px-3 py-1.5 rounded-xl border mb-2.5 ${
+                          group.cumulativePointsSoFar < 0
+                            ? 'bg-rose-50/80 text-rose-900 border-rose-200/80'
+                            : 'bg-teal-50/80 text-teal-950 border-teal-200/80'
+                        }`}
+                      >
                         <span>
                           {group.isOpeningBalance
-                            ? 'الرصيد السابق المعتمد في ملف الطالب:'
+                            ? group.totalPoints < 0
+                              ? 'تسوية رصيد (فرق بين السجل والرصيد الحالي):'
+                              : 'رصيد سابق قبل الفترة المعروضة:'
                             : 'الرصيد التراكمي المحقق حتى هذا اليوم:'}
                         </span>
-                        <span className="font-black tabular-nums">{group.cumulativePointsSoFar} نقطة</span>
+                        <span className="font-black tabular-nums">
+                          <span dir="ltr" className="inline-block">
+                            {group.cumulativePointsSoFar}
+                          </span>{' '}
+                          نقطة
+                        </span>
                       </div>
 
                       {/* Section 1: Daily evaluation out of 10 with 5 criteria rows */}

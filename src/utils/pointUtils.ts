@@ -477,71 +477,91 @@ export function groupTransactionsByDay(
     });
   });
 
-  // 1. Sort chronologically (oldest first) to calculate running cumulative balance across days
+  // 1. Sort chronologically (oldest first)
   groups.sort((a, b) => a.dateKey.localeCompare(b.dateKey));
 
-  // Track true algebraic running balance across days (never clamp intermediate deficits to 0,
-  // otherwise an overspend on day 1 followed by a refund on day 2 would generate phantom points).
-  let ledgerOnlyRunning = 0;
-  groups.forEach((g) => {
-    ledgerOnlyRunning += g.totalPoints;
-  });
-  const clampedLedgerTotal = Math.max(0, ledgerOnlyRunning);
+  const hasAuthoritative =
+    typeof authoritativeBalance === 'number' && Number.isFinite(authoritativeBalance);
 
-  const openingBalance =
-    typeof authoritativeBalance === 'number' &&
-    Number.isFinite(authoritativeBalance) &&
-    authoritativeBalance > clampedLedgerTotal
-      ? authoritativeBalance - clampedLedgerTotal
-      : 0;
+  if (hasAuthoritative) {
+    // Compute running cumulative balance strictly from newest day to oldest day
+    // without clamping intermediate or negative values to 0.
+    let daysSum = 0;
+    groups.forEach((g) => {
+      daysSum += g.totalPoints;
+    });
 
-  let runningCumulative = openingBalance;
-  groups.forEach((g) => {
-    runningCumulative += g.totalPoints;
-    g.cumulativePointsSoFar = Math.max(0, runningCumulative);
-  });
+    if (groups.length > 0) {
+      groups[groups.length - 1].cumulativePointsSoFar = authoritativeBalance;
+      for (let i = groups.length - 2; i >= 0; i--) {
+        groups[i].cumulativePointsSoFar =
+          groups[i + 1].cumulativePointsSoFar - groups[i + 1].totalPoints;
+      }
+    }
 
-  if (openingBalance > 0) {
-    const carryoverTx: PointTransaction = {
-      id: 'tx_opening_balance',
-      studentId: groups[0]?.transactions[0]?.studentId || '',
-      studentName: groups[0]?.transactions[0]?.studentName || '',
-      amount: openingBalance,
-      type: 'admin_bonus',
-      reason: 'رصيد نقاط سابق مُرحَّل ومعتمد في ملف الطالب',
-      date: '0000-00-00',
-      createdBy: 'النظام',
-      createdByRole: 'admin',
-    };
-    groups.unshift({
-      dateKey: '0000-00-00',
-      dayLabel: 'رصيد سابق',
-      arabicDayName: 'رصيد سابق مُرحَّل',
-      hijriDate: 'نقاط سابقة معتمدة في ملف الطالب',
-      fullDisplayDate: 'رصيد سابق مُرحَّل · نقاط سابقة معتمدة في ملف الطالب',
-      isToday: false,
-      isYesterday: false,
-      totalPoints: openingBalance,
-      positivePoints: openingBalance,
-      negativePoints: 0,
-      transactions: [carryoverTx],
-      chips: [
-        {
-          label: 'رصيد سابق',
-          amount: openingBalance,
-          type: 'admin_bonus',
-          badgeClass: 'bg-teal-50 text-teal-800 border-teal-200',
-        },
-      ],
-      conciseSummary: 'رصيد نقاط سابق مُرحَّل ومعتمد في ملف الطالب',
-      teachers: ['النظام'],
-      additionalTransactions: [carryoverTx],
-      cumulativePointsSoFar: openingBalance,
-      isOpeningBalance: true,
+    const opening = authoritativeBalance - daysSum;
+
+    if (opening !== 0) {
+      const isPositive = opening > 0;
+      const title = isPositive ? 'رصيد سابق' : 'تسوية رصيد';
+      const subtitle = isPositive
+        ? 'نقاط مكتسبة قبل الفترة المعروضة'
+        : 'فرق بين السجل والرصيد الحالي';
+      const txType: PointTransaction['type'] = isPositive ? 'admin_bonus' : 'admin_correction';
+      const badgeClass = isPositive
+        ? 'bg-teal-50 text-teal-800 border-teal-200'
+        : 'bg-rose-50 text-rose-800 border-rose-200';
+
+      const carryoverTx: PointTransaction = {
+        id: 'tx_opening_balance',
+        studentId: groups[0]?.transactions[0]?.studentId || '',
+        studentName: groups[0]?.transactions[0]?.studentName || '',
+        amount: opening,
+        type: txType,
+        reason: subtitle,
+        date: '0000-00-00',
+        createdBy: 'النظام',
+        createdByRole: 'admin',
+      };
+
+      groups.unshift({
+        dateKey: '0000-00-00',
+        dayLabel: title,
+        arabicDayName: title,
+        hijriDate: subtitle,
+        fullDisplayDate: `${title} · ${subtitle}`,
+        isToday: false,
+        isYesterday: false,
+        totalPoints: opening,
+        positivePoints: isPositive ? opening : 0,
+        negativePoints: isPositive ? 0 : opening,
+        transactions: [carryoverTx],
+        chips: [
+          {
+            label: title,
+            amount: opening,
+            type: txType,
+            badgeClass,
+          },
+        ],
+        conciseSummary: subtitle,
+        teachers: ['النظام'],
+        additionalTransactions: [carryoverTx],
+        cumulativePointsSoFar: opening,
+        isOpeningBalance: true,
+      });
+    }
+  } else {
+    // Legacy pure-ledger behavior when authoritativeBalance is not supplied:
+    // accumulate oldest -> newest starting from 0.
+    let runningCumulative = 0;
+    groups.forEach((g) => {
+      runningCumulative += g.totalPoints;
+      g.cumulativePointsSoFar = Math.max(0, runningCumulative);
     });
   }
 
-  // 2. Sort newest day first for clean timeline display (opening balance naturally stays at the bottom)
+  // 2. Sort newest day first for clean timeline display (opening row '0000-00-00' always stays at the bottom)
   groups.sort((a, b) => b.dateKey.localeCompare(a.dateKey));
 
   return groups;

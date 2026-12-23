@@ -32,6 +32,28 @@ function clampString(value: unknown, maxLen: number): string | undefined {
   return trimmed.length > maxLen ? `${trimmed.slice(0, maxLen - 1)}…` : trimmed;
 }
 
+const CHUNK_LOAD_ERROR_PATTERNS = [
+  'failed to fetch dynamically imported module',
+  'importing a module script failed',
+  'error loading dynamically imported module',
+  'chunkloaderror',
+  'unable to preload css',
+];
+
+export function isChunkLoadError(error: unknown): boolean {
+  if (!error) return false;
+  const parts: string[] = [];
+  if (typeof error === 'string') {
+    parts.push(error);
+  } else if (typeof error === 'object') {
+    const errObj = error as { name?: unknown; message?: unknown };
+    if (typeof errObj.name === 'string') parts.push(errObj.name);
+    if (typeof errObj.message === 'string') parts.push(errObj.message);
+  }
+  const text = parts.join(' ').toLowerCase();
+  return CHUNK_LOAD_ERROR_PATTERNS.some((pattern) => text.includes(pattern));
+}
+
 function isIgnoredNoise(message: string, stack?: string, filename?: string): boolean {
   const combined = `${message} ${stack || ''} ${filename || ''}`.toLowerCase();
   if (
@@ -143,6 +165,10 @@ export function reportAppError(input: ReportAppErrorInput): void {
     }
     const combinedStack = rawStackParts.join('\n\n');
 
+    if (isChunkLoadError(input.error) || isChunkLoadError(rawMessage)) {
+      return;
+    }
+
     if (isIgnoredNoise(rawMessage, combinedStack)) {
       return;
     }
@@ -228,6 +254,7 @@ export function installGlobalErrorHandlers(): void {
   window.addEventListener('error', (event: ErrorEvent) => {
     const filename = event.filename || '';
     const message = event.message || (event.error instanceof Error ? event.error.message : '');
+    if (isChunkLoadError(event.error) || isChunkLoadError(message)) return;
     if (isIgnoredNoise(message, event.error?.stack, filename)) return;
 
     const locationInfo = filename
@@ -254,6 +281,7 @@ export function installGlobalErrorHandlers(): void {
         ? reason.message
         : 'وعد برمجي غير معالج (Unhandled Promise Rejection)';
 
+    if (isChunkLoadError(reason) || isChunkLoadError(message)) return;
     if (isIgnoredNoise(message, reason instanceof Error ? reason.stack : undefined)) return;
 
     reportAppError({
