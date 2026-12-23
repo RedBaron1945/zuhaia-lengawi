@@ -203,6 +203,7 @@ export const RewardsCatalog: React.FC<RewardsCatalogProps> = ({ student, onRedee
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
             {availableRewards.map((reward) => {
               const isOutOfStock = reward.remainingQuantity <= 0;
+              const isLowStock = !isOutOfStock && reward.remainingQuantity <= 2;
               const canAfford = !isOutOfStock && student.currentPoints >= reward.costPoints;
 
               return (
@@ -237,6 +238,23 @@ export const RewardsCatalog: React.FC<RewardsCatalogProps> = ({ student, onRedee
                         <p className="text-xs text-slate-500 leading-relaxed mt-1 line-clamp-2">
                           {reward.description}
                         </p>
+                      )}
+
+                      {/* Remaining stock indicator (never reveals total quantity) */}
+                      {!isOutOfStock && (
+                        <div className="mt-2.5 w-full flex justify-center">
+                          {isLowStock ? (
+                            <div className="w-full rounded-xl bg-red-50 border border-red-200 px-2.5 py-1.5 text-center">
+                              <p className="text-xs font-black text-red-600 tabular-nums leading-snug">
+                                🔥 متبقي {reward.remainingQuantity} — أسرع قبل نفاد الكمية!
+                              </p>
+                            </div>
+                          ) : (
+                            <span className="inline-flex items-center justify-center rounded-lg bg-slate-50 border border-slate-200/80 px-2.5 py-1 text-[11px] font-bold text-slate-600 tabular-nums">
+                              متبقي {reward.remainingQuantity}
+                            </span>
+                          )}
+                        </div>
                       )}
                     </div>
 
