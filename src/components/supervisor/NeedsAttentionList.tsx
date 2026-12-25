@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useMemo, useEffect, useCallback } from 'react';
 import { Student, Circle, getStudentIdFieldLabel } from '../../types';
 import { repository } from '../../services/storageService';
 import { useToast } from '../../context/ToastContext';
@@ -20,8 +20,6 @@ import {
   ArrowUp,
   ArrowDown,
   CalendarDays,
-  SlidersHorizontal,
-  Info,
   SearchX,
   Loader2,
 } from 'lucide-react';
@@ -268,11 +266,6 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({
     initial.selectedTiers
   );
   const [advanced, setAdvanced] = useState<AdvancedFilterState>(initial.advanced);
-  const [draftAdvanced, setDraftAdvanced] = useState<AdvancedFilterState>(
-    initial.advanced
-  );
-  const [filterPanelOpen, setFilterPanelOpen] = useState(false);
-  const [showDropoutTip, setShowDropoutTip] = useState(false);
   const [visibleCount, setVisibleCount] = useState<number>(PAGE_SIZE);
 
   const [selectedStudent, setSelectedStudent] = useState<Student | null>(null);
@@ -281,7 +274,6 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({
   const [showNationalId, setShowNationalId] = useState(false);
   const [editingNote, setEditingNote] = useState('');
   const [showClearConfirm, setShowClearConfirm] = useState(false);
-  const filterPopoverRef = useRef<HTMLDivElement>(null);
   const { showToast } = useToast();
 
   // Load full history on demand when opening a student card modal
@@ -345,31 +337,6 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({
       sortDir: worstFirst ? 'asc' : 'desc',
     }));
   }, [presetFilter, validCircleIds]);
-
-  // Close desktop filter dropdown on outside click or Escape
-  useEffect(() => {
-    if (!filterPanelOpen) return;
-    const handleOutside = (e: MouseEvent) => {
-      // Only auto-close desktop popover (mobile uses full-screen backdrop click)
-      if (
-        typeof window !== 'undefined' &&
-        window.innerWidth >= 768 &&
-        filterPopoverRef.current &&
-        !filterPopoverRef.current.contains(e.target as Node)
-      ) {
-        setFilterPanelOpen(false);
-      }
-    };
-    const handleKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setFilterPanelOpen(false);
-    };
-    document.addEventListener('mousedown', handleOutside);
-    document.addEventListener('keydown', handleKey);
-    return () => {
-      document.removeEventListener('mousedown', handleOutside);
-      document.removeEventListener('keydown', handleKey);
-    };
-  }, [filterPanelOpen]);
 
   // Sync filters & sort to URL (requirement 9)
   useEffect(() => {
@@ -841,23 +808,6 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({
     setCircleFilter('all');
     setSelectedTiers([]);
     setAdvanced(clean);
-    setDraftAdvanced(clean);
-    setFilterPanelOpen(false);
-  };
-
-  const handleOpenFilterPanel = () => {
-    setDraftAdvanced(advanced);
-    setShowDropoutTip(false);
-    setFilterPanelOpen((prev) => !prev);
-  };
-
-  const handleApplyDraftFilters = () => {
-    setAdvanced(draftAdvanced);
-    setFilterPanelOpen(false);
-  };
-
-  const handleClearDraftAndApply = () => {
-    clearAllFilters();
   };
 
   const handleSortColumn = (field: SortBy) => {
@@ -1101,297 +1051,6 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({
     return base.slice(0, prefixLen) + '****' + base.slice(-2);
   };
 
-  // Shared Filter Panel Body (used inside Mobile Bottom Sheet & Desktop Dropdown Panel)
-  const renderFilterPanelBody = () => (
-    <div className="space-y-4 text-right">
-      {/* 1. Absence Filters */}
-      <div className="space-y-2">
-        <h4 className="text-[11px] font-black text-slate-500">الغياب والانقطاع</h4>
-
-        {/* منقطع مؤخراً */}
-        <div className="rounded-xl border border-slate-200/90 bg-slate-50/70 p-2.5 space-y-2">
-          <div className="flex items-center justify-between gap-2">
-            <label className="flex items-center gap-2 cursor-pointer flex-1 min-w-0">
-              <input
-                type="checkbox"
-                checked={draftAdvanced.recentDropout}
-                onChange={(e) =>
-                  setDraftAdvanced((prev) => ({
-                    ...prev,
-                    recentDropout: e.target.checked,
-                  }))
-                }
-                className="w-4 h-4 rounded accent-teal-700 cursor-pointer shrink-0"
-              />
-              <span className="text-xs font-extrabold text-slate-800 truncate">
-                منقطع مؤخراً
-              </span>
-            </label>
-
-            <div className="flex items-center gap-1.5 shrink-0">
-              <button
-                type="button"
-                onClick={() => setShowDropoutTip((v) => !v)}
-                className="p-1 rounded-lg text-slate-400 hover:text-teal-700 hover:bg-white cursor-pointer"
-                title={`الطالب الذي غاب آخر ${draftAdvanced.recentDropoutMin} جلسات متتالية بغض النظر عن نسبته الكلية`}
-                aria-label="تعريف منقطع مؤخراً"
-              >
-                <Info className="w-3.5 h-3.5" />
-              </button>
-              <div className="flex items-center gap-1 text-[11px] font-bold text-slate-600">
-                <span>آخر</span>
-                <input
-                  type="number"
-                  min={2}
-                  max={15}
-                  value={draftAdvanced.recentDropoutMin}
-                  onChange={(e) =>
-                    setDraftAdvanced((prev) => ({
-                      ...prev,
-                      recentDropout: true,
-                      recentDropoutMin: Math.max(
-                        2,
-                        Math.min(15, Number(e.target.value) || 2)
-                      ),
-                    }))
-                  }
-                  aria-label="عدد الجلسات المتتالية للانقطاع"
-                  className="w-12 h-7 text-center rounded-lg border border-slate-200 bg-white text-xs font-black tabular-nums focus:border-teal-600 focus:outline-hidden"
-                />
-                <span>جلسات</span>
-              </div>
-            </div>
-          </div>
-
-          {showDropoutTip && (
-            <p className="text-[11px] text-slate-600 bg-white border border-slate-200/80 rounded-lg px-2.5 py-1.5 leading-relaxed">
-              الطالب الذي غاب آخر {draftAdvanced.recentDropoutMin} جلسات مرصودة متتالية بغض النظر عن نسبة حضوره الكلية.
-            </p>
-          )}
-        </div>
-
-        {/* غياب متكرر (≥ N مرات، قابل للتعديل) */}
-        <div className="rounded-xl border border-slate-200/90 bg-slate-50/70 p-2.5 flex items-center justify-between gap-2">
-          <label className="flex items-center gap-2 cursor-pointer flex-1 min-w-0">
-            <input
-              type="checkbox"
-              checked={draftAdvanced.frequentAbsence}
-              onChange={(e) =>
-                setDraftAdvanced((prev) => ({
-                  ...prev,
-                  frequentAbsence: e.target.checked,
-                }))
-              }
-              className="w-4 h-4 rounded accent-teal-700 cursor-pointer shrink-0"
-            />
-            <span className="text-xs font-extrabold text-slate-800 truncate">
-              غياب متكرر
-            </span>
-          </label>
-          <div className="flex items-center gap-1 text-[11px] font-bold text-slate-600 shrink-0">
-            <span>≥</span>
-            <input
-              type="number"
-              min={1}
-              max={30}
-              value={draftAdvanced.frequentAbsenceMin}
-              onChange={(e) =>
-                setDraftAdvanced((prev) => ({
-                  ...prev,
-                  frequentAbsence: true,
-                  frequentAbsenceMin: Math.max(
-                    1,
-                    Math.min(30, Number(e.target.value) || 1)
-                  ),
-                }))
-              }
-              aria-label="الحد الأدنى لمرات الغياب"
-              className="w-12 h-7 text-center rounded-lg border border-slate-200 bg-white text-xs font-black tabular-nums focus:border-teal-600 focus:outline-hidden"
-            />
-            <span>مرات</span>
-          </div>
-        </div>
-
-        {/* غياب متتالٍ + غاب هذا الأسبوع */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-          <label className="rounded-xl border border-slate-200/90 bg-slate-50/70 p-2.5 flex items-center gap-2 cursor-pointer hover:bg-slate-100/70 transition-colors">
-            <input
-              type="checkbox"
-              checked={draftAdvanced.consecutiveAbsence}
-              onChange={(e) =>
-                setDraftAdvanced((prev) => ({
-                  ...prev,
-                  consecutiveAbsence: e.target.checked,
-                }))
-              }
-              className="w-4 h-4 rounded accent-teal-700 cursor-pointer shrink-0"
-            />
-            <span className="text-xs font-bold text-slate-800 leading-snug">
-              غياب متتالٍ (آخر جلستين فأكثر)
-            </span>
-          </label>
-
-          <label className="rounded-xl border border-slate-200/90 bg-slate-50/70 p-2.5 flex items-center gap-2 cursor-pointer hover:bg-slate-100/70 transition-colors">
-            <input
-              type="checkbox"
-              checked={draftAdvanced.absentThisWeek}
-              onChange={(e) =>
-                setDraftAdvanced((prev) => ({
-                  ...prev,
-                  absentThisWeek: e.target.checked,
-                }))
-              }
-              className="w-4 h-4 rounded accent-teal-700 cursor-pointer shrink-0"
-            />
-            <span className="text-xs font-bold text-slate-800 leading-snug">
-              غاب هذا الأسبوع
-            </span>
-          </label>
-        </div>
-      </div>
-
-      {/* 2. Data Completeness Filter (الكل / بيانات مكتملة / بيانات ناقصة) */}
-      <div className="pt-3 border-t border-slate-100 space-y-2">
-        <span className="text-[11px] font-black text-slate-500 block">
-          اكتمال بيانات الطالب
-        </span>
-        <div className="grid grid-cols-3 gap-1.5 bg-slate-100 p-1 rounded-xl">
-          {(
-            [
-              { id: 'all', label: 'الكل' },
-              { id: 'complete', label: 'بيانات مكتملة' },
-              { id: 'incomplete', label: 'بيانات ناقصة' },
-            ] as const
-          ).map((opt) => {
-            const active = draftAdvanced.dataCompleteness === opt.id;
-            return (
-              <button
-                key={opt.id}
-                type="button"
-                onClick={() =>
-                  setDraftAdvanced((prev) => ({
-                    ...prev,
-                    dataCompleteness: opt.id,
-                  }))
-                }
-                className={`min-h-[36px] px-1.5 rounded-lg text-[11px] font-extrabold transition-colors cursor-pointer ${
-                  active
-                    ? 'bg-white text-teal-800 shadow-2xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                {opt.label}
-              </button>
-            );
-          })}
-        </div>
-      </div>
-
-      {/* 3. Period Selector (أسبوع / شهر / الكل) */}
-      <div className="pt-3 border-t border-slate-100 space-y-2">
-        <span className="text-[11px] font-black text-slate-500 block">
-          الفترة الزمنية
-        </span>
-        <div className="grid grid-cols-3 gap-1.5 bg-slate-100 p-1 rounded-xl">
-          {(['week', 'month', 'all'] as const).map((p) => {
-            const active = draftAdvanced.period === p;
-            return (
-              <button
-                key={p}
-                type="button"
-                onClick={() =>
-                  setDraftAdvanced((prev) => ({ ...prev, period: p }))
-                }
-                className={`min-h-[36px] rounded-lg text-xs font-extrabold transition-colors cursor-pointer ${
-                  active
-                    ? 'bg-white text-teal-800 shadow-2xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                {PERIOD_LABELS[p]}
-              </button>
-            );
-          })}
-        </div>
-      </div>
-
-      {/* 4. Sort Field & Direction */}
-      <div className="pt-3 border-t border-slate-100 space-y-2">
-        <span className="text-[11px] font-black text-slate-500 block">
-          الترتيب
-        </span>
-        <div className="flex items-center gap-2">
-          <select
-            value={draftAdvanced.sortBy}
-            onChange={(e) => {
-              const nextField = e.target.value as SortBy;
-              setDraftAdvanced((prev) => ({
-                ...prev,
-                sortBy: nextField,
-                sortDir: isAlphaSort(nextField) ? 'asc' : 'desc',
-              }));
-            }}
-            aria-label="ترتيب حسب"
-            className="flex-1 min-h-[38px] px-2.5 text-xs font-bold text-slate-800 bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:border-teal-600 focus:outline-hidden cursor-pointer"
-          >
-            {VALID_SORTS.map((field) => (
-              <option key={field} value={field}>
-                {SORT_LABELS[field]}
-              </option>
-            ))}
-          </select>
-
-          <div className="inline-flex bg-slate-100 p-1 rounded-xl shrink-0">
-            <button
-              type="button"
-              onClick={() =>
-                setDraftAdvanced((prev) => ({ ...prev, sortDir: 'desc' }))
-              }
-              className={`px-2.5 py-1.5 rounded-lg text-[11px] font-extrabold transition-colors cursor-pointer ${
-                draftAdvanced.sortDir === 'desc'
-                  ? 'bg-white text-teal-800 shadow-2xs'
-                  : 'text-slate-600'
-              }`}
-            >
-              تنازلي
-            </button>
-            <button
-              type="button"
-              onClick={() =>
-                setDraftAdvanced((prev) => ({ ...prev, sortDir: 'asc' }))
-              }
-              className={`px-2.5 py-1.5 rounded-lg text-[11px] font-extrabold transition-colors cursor-pointer ${
-                draftAdvanced.sortDir === 'asc'
-                  ? 'bg-white text-teal-800 shadow-2xs'
-                  : 'text-slate-600'
-              }`}
-            >
-              تصاعدي
-            </button>
-          </div>
-        </div>
-      </div>
-
-      {/* Footer Actions: تطبيق & مسح الكل */}
-      <div className="pt-3 border-t border-slate-100 flex items-center gap-2">
-        <button
-          type="button"
-          onClick={handleApplyDraftFilters}
-          className="flex-1 min-h-[42px] rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs font-extrabold transition-colors cursor-pointer shadow-2xs"
-        >
-          تطبيق
-        </button>
-        <button
-          type="button"
-          onClick={handleClearDraftAndApply}
-          className="min-h-[42px] px-4 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold transition-colors cursor-pointer"
-        >
-          مسح الكل
-        </button>
-      </div>
-    </div>
-  );
-
   // Format attendance display text «حضور X من Y» + optional separate «معتذر E»
   const renderAttendanceSummary = (
     stats: UnifiedStudentAttendance,
@@ -1469,53 +1128,6 @@ export const NeedsAttentionList: React.FC<NeedsAttentionListProps> = ({
               );
             })}
           </select>
-
-          {/* 3. Filter Button «تصفية (N)» + Desktop Dropdown Panel (hidden on mobile) */}
-          <div className="hidden md:block relative shrink-0" ref={filterPopoverRef}>
-            <button
-              type="button"
-              onClick={handleOpenFilterPanel}
-              aria-expanded={filterPanelOpen}
-              aria-haspopup="dialog"
-              className={`min-h-[40px] px-3 rounded-xl border text-xs font-extrabold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer ${
-                advancedFilterCount > 0 || filterPanelOpen
-                  ? 'bg-teal-700 text-white border-teal-800 shadow-2xs'
-                  : 'bg-white md:bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
-              }`}
-            >
-              <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
-              <span>تصفية</span>
-              {advancedFilterCount > 0 && (
-                <span className="tabular-nums font-black text-[11px] bg-white/20 px-1.5 py-0.5 rounded-md leading-none">
-                  {advancedFilterCount}
-                </span>
-              )}
-            </button>
-
-            {/* Desktop Dropdown Panel */}
-            {filterPanelOpen && (
-              <div
-                role="dialog"
-                aria-label="خيارات التصفية"
-                className="hidden md:block absolute left-0 mt-2 w-[380px] bg-white rounded-2xl border border-slate-200 shadow-2xl p-4 z-40 animate-fade-in"
-              >
-                <div className="flex items-center justify-between pb-2.5 mb-3 border-b border-slate-100">
-                  <span className="text-xs font-black text-slate-900">
-                    خيارات التصفية والترتيب
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setFilterPanelOpen(false)}
-                    className="p-1 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100 cursor-pointer"
-                    aria-label="إغلاق"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
-                </div>
-                {renderFilterPanelBody()}
-              </div>
-            )}
-          </div>
         </div>
 
         {/* Row 2: Single Non-Overlapping Status Bar (الكل · منتظمون · متابعة · تدخل · جدد) + Multi-Select Hint */}

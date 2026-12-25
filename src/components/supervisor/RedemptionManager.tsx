@@ -12,6 +12,7 @@ import {
   ChevronDown,
   Trash2,
   Ban,
+  Loader2,
 } from 'lucide-react';
 import { RewardVisual } from '../common/RewardVisual';
 import { formatHijriDateTime } from '../../utils/dateUtils';
@@ -46,11 +47,26 @@ export const RedemptionManager: React.FC<RedemptionManagerProps> = ({
   );
   const [refundPoints, setRefundPoints] = useState(true);
   const [deleteRefundPoints, setDeleteRefundPoints] = useState(true);
+  const [loadingArchive, setLoadingArchive] = useState(false);
   const { showToast } = useToast();
 
   useEffect(() => {
     void repository.refreshRewards(false);
   }, []);
+
+  const allRequests = repository.getRedemptionRequests();
+
+  useEffect(() => {
+    if (repository.isAllRedemptionsLoaded()) return;
+    let active = true;
+    setLoadingArchive(true);
+    void repository.loadAllRedemptions(false).finally(() => {
+      if (active) setLoadingArchive(false);
+    });
+    return () => {
+      active = false;
+    };
+  }, [allRequests.length]);
 
   useEffect(() => {
     if (!moreMenuOpen) return;
@@ -65,8 +81,6 @@ export const RedemptionManager: React.FC<RedemptionManagerProps> = ({
     document.addEventListener('mousedown', handleOutside);
     return () => document.removeEventListener('mousedown', handleOutside);
   }, [moreMenuOpen]);
-
-  const allRequests = repository.getRedemptionRequests();
 
   const statusCounts = useMemo(() => {
     const counts = {
@@ -335,6 +349,13 @@ export const RedemptionManager: React.FC<RedemptionManagerProps> = ({
           )}
         </div>
       </div>
+
+      {loadingArchive && (
+        <div className="flex items-center justify-center gap-2 py-2 px-3 rounded-xl bg-teal-50/70 border border-teal-200/70 text-teal-800 text-xs font-bold">
+          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+          <span>جاري تحميل باقي سجل المطالبات...</span>
+        </div>
+      )}
 
       {/* Requests List / Clean Single-Line Empty State */}
       {requests.length === 0 ? (

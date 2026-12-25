@@ -73,8 +73,11 @@ import {
   where,
   orderBy,
   limit,
+  startAfter,
   runTransaction,
   writeBatch,
+  type QueryDocumentSnapshot,
+  type QuerySnapshot,
 } from 'firebase/firestore';
 
 const STORAGE_KEYS = {
@@ -116,11 +119,15 @@ const FULL_LEDGER_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours (on-demand full histor
 const LEDGER_WINDOW_DAYS = 35;
 const STUDENT_RECENT_LEDGER_DAYS = 3; // days re-fetched when a student's balance changes remotely
 const TEACHER_LEDGER_WINDOW_DAYS = 14; // 2 weeks (current + previous week; older weeks load on-demand)
-const SUPERVISOR_LEDGER_WINDOW_DAYS = 14; // 2 weeks by default; month/older ranges load on-demand
+const SUPERVISOR_INCREMENTAL_OVERLAP_DAYS = 5; // Rolling 5-day overlap for incremental sync after initial full archive
+const SUPERVISOR_FULL_ARCHIVE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000; // Re-verify full archive once every 7 days
 const EXAM_NOMINATIONS_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
 const ADMIN_SUPPORT_MESSAGES_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const AUDIT_LOGS_PAGE_SIZE = 40;
 const ERROR_LOGS_PAGE_SIZE = 40;
+const REDEMPTIONS_LIVE_LIMIT = 50;
+const REDEMPTIONS_PAGE_SIZE = 200;
+const REDEMPTIONS_ARCHIVE_TTL_MS = 60 * 60 * 1000; // 60 minutes (on-demand full archive for Supervisor)
 
 const normalizeRecordDate = (dateStr?: string | null): string => {
   if (!dateStr || typeof dateStr !== 'string') return '';
@@ -1090,6 +1097,8 @@ export interface IRepository {
   toggleRewardAvailable(id: string, actor: { id: string; name: string; role: Role }): void;
 
   getRedemptionRequests(filter?: { studentId?: string; status?: string }): RedemptionRequest[];
+  isAllRedemptionsLoaded(): boolean;
+  loadAllRedemptions(force?: boolean): Promise<void>;
   createRedemptionRequest(
     studentId: string,
     rewardId: string
@@ -1246,6 +1255,10 @@ class FirestoreConnectedRepository implements IRepository {
   private ledgerScope: 'none' | 'student' | 'circle' | 'all' = 'none';
   private hasEvaluationsScope = false;
   private studentsSnapshotLoaded = false;
+  private redemptionsSnapshotLoaded = false;
+  private allRedemptionsLoaded = false;
+  private liveRedemptionsCount = 0;
+  private lastLiveRedemptionDoc: QueryDocumentSnapshot | null = null;
   private evalsSnapshotLoaded = false;
   private txsSnapshotLoaded = false;
   private fullLedgerLoaded = false;
@@ -1312,6 +1325,10 @@ class FirestoreConnectedRepository implements IRepository {
     this.unsubscribers = [];
     this.teardownTeacherTxListeners();
     this.studentsSnapshotLoaded = false;
+    this.redemptionsSnapshotLoaded = false;
+    this.allRedemptionsLoaded = false;
+    this.liveRedemptionsCount = 0;
+    this.lastLiveRedemptionDoc = null;
     this.evalsSnapshotLoaded = false;
     this.txsSnapshotLoaded = false;
     this.fullLedgerLoaded = false;
@@ -1337,6 +1354,9 @@ class FirestoreConnectedRepository implements IRepository {
       this.loadedEvalRanges.clear();
       this.fullLedgerLoaded = false;
       this.fullLedgerLoadedAt = 0;
+      this.allRedemptionsLoaded = false;
+      this.liveRedemptionsCount = 0;
+      this.lastLiveRedemptionDoc = null;
       const meta = this.getStaticCacheMeta();
       const keysToClear = [
         'students_roster',
@@ -1344,9 +1364,11 @@ class FirestoreConnectedRepository implements IRepository {
         'error_logs',
         'ledger_synced_at',
         'full_ledger_synced_at',
+        'supervisor_full_archive_at',
         'exam_nominations',
         'admin_support_messages',
         'support_inbox',
+        'redemptions_archive',
       ];
       let metaChanged = false;
       keysToClear.forEach((k) => {
@@ -1584,6 +1606,9 @@ class FirestoreConnectedRepository implements IRepository {
         tasks.push(this.refreshLedgerData(true));
         tasks.push(this.refreshSupportInbox(true));
         tasks.push(this.refreshExamNominations(true));
+        if (this.allRedemptionsLoaded) {
+          tasks.push(this.loadAllRedemptions(true));
+        }
       } else {
         tasks.push(this.refreshLedgerData(true));
         tasks.push(this.refreshSupportInbox(true));
@@ -1681,11 +1706,12 @@ class FirestoreConnectedRepository implements IRepository {
   }
 
   public getLedgerWindowCutoff(): string {
+    if (this.activeUser?.role === 'supervisor') {
+      return RECORDING_START_DATE;
+    }
     const days =
       this.activeUser?.role === 'teacher'
         ? TEACHER_LEDGER_WINDOW_DAYS
-        : this.activeUser?.role === 'supervisor'
-        ? SUPERVISOR_LEDGER_WINDOW_DAYS
         : LEDGER_WINDOW_DAYS;
     return getLedgerWindowCutoffDate(days);
   }
@@ -1696,6 +1722,16 @@ class FirestoreConnectedRepository implements IRepository {
     const lastFullAt = meta.full_ledger_synced_at || 0;
     const hasCachedEvals =
       typeof localStorage !== 'undefined' && Boolean(localStorage.getItem(STORAGE_KEYS.EVALUATIONS));
+    if (
+      this.activeUser?.role === 'supervisor' &&
+      hasCachedEvals &&
+      lastFullAt > 0 &&
+      (meta.supervisor_full_archive_at || 0) > 0
+    ) {
+      this.fullLedgerLoaded = true;
+      this.fullLedgerLoadedAt = lastFullAt;
+      return true;
+    }
     if (lastFullAt > 0 && hasCachedEvals && Date.now() - lastFullAt < FULL_LEDGER_TTL_MS) {
       this.fullLedgerLoaded = true;
       this.fullLedgerLoadedAt = lastFullAt;
@@ -1706,7 +1742,9 @@ class FirestoreConnectedRepository implements IRepository {
 
   public isStudentFullLedgerLoaded(studentId: string): boolean {
     if (!studentId) return false;
-    if (this.fullLedgerLoaded) return true;
+    // Supervisor full-ledger loads evaluations-only (zero bulk transactions reads),
+    // so per-student modals still fetch that student's transactions on demand.
+    if (this.fullLedgerLoaded && this.activeUser?.role !== 'supervisor') return true;
     if (this.ledgerScope === 'student' && this.scopedStudentId === studentId) {
       return this.evalsSnapshotLoaded && this.txsSnapshotLoaded;
     }
@@ -1930,20 +1968,32 @@ class FirestoreConnectedRepository implements IRepository {
       const meta = this.getStaticCacheMeta();
       const lastFetchedAt = meta.ledger_synced_at || 0;
       const lastFullAt = meta.full_ledger_synced_at || 0;
+      const lastArchiveAt = meta.supervisor_full_archive_at || 0;
       const hasCachedEvals =
         typeof localStorage !== 'undefined' && Boolean(localStorage.getItem(STORAGE_KEYS.EVALUATIONS));
       const hasCachedTxs =
         typeof localStorage !== 'undefined' && Boolean(localStorage.getItem(STORAGE_KEYS.TRANSACTIONS));
 
+      const supervisorHasArchive =
+        hasCachedEvals &&
+        lastFullAt > 0 &&
+        lastArchiveAt > 0 &&
+        Date.now() - lastArchiveAt < SUPERVISOR_FULL_ARCHIVE_MAX_AGE_MS;
+
       const hasRequiredCache =
-        user.role === 'teacher' || user.role === 'supervisor'
+        user.role === 'teacher'
           ? hasCachedEvals
+          : user.role === 'supervisor'
+          ? supervisorHasArchive
           : hasCachedEvals && hasCachedTxs;
 
       if (!force && hasRequiredCache && Date.now() - lastFetchedAt < ttlMs) {
         this.evalsSnapshotLoaded = true;
         this.txsSnapshotLoaded = true;
-        if (lastFullAt > 0 && Date.now() - lastFullAt < FULL_LEDGER_TTL_MS) {
+        if (
+          user.role === 'supervisor' ||
+          (lastFullAt > 0 && Date.now() - lastFullAt < FULL_LEDGER_TTL_MS)
+        ) {
           this.fullLedgerLoaded = true;
           this.fullLedgerLoadedAt = lastFullAt;
         }
@@ -1956,16 +2006,13 @@ class FirestoreConnectedRepository implements IRepository {
       }
 
       const cutoff = getLedgerWindowCutoffDate(
-        user.role === 'teacher'
-          ? TEACHER_LEDGER_WINDOW_DAYS
-          : user.role === 'supervisor'
-          ? SUPERVISOR_LEDGER_WINDOW_DAYS
-          : LEDGER_WINDOW_DAYS
+        user.role === 'teacher' ? TEACHER_LEDGER_WINDOW_DAYS : LEDGER_WINDOW_DAYS
       );
 
       let fetchPromise: Promise<void> | undefined;
       fetchPromise = (async () => {
         try {
+          let supervisorDidFullArchive = false;
           if (user.role === 'student') {
             const studentId = user.studentId || user.id;
             let evalWindowed = true;
@@ -2062,10 +2109,25 @@ class FirestoreConnectedRepository implements IRepository {
             this.evalsSnapshotLoaded = true;
             this.txsSnapshotLoaded = true;
           } else {
-            // Supervisor: 14-day rolling evaluations-only fetch (zero bulk transaction reads;
-            // student points come from students/{id}, and individual ledgers load on demand via refreshStudentLedger)
+            // Supervisor incremental sync:
+            // - First load on device (or once every 7 days): full evaluations from RECORDING_START_DATE (zero transactions reads).
+            // - Subsequent refreshes: fetch only from (lastSyncedAt - 5 days) and merge into the cached full archive.
+            let queryStartDate = RECORDING_START_DATE;
+            let isIncremental = false;
+
+            if (supervisorHasArchive) {
+              const baseRefMs = Math.min(lastFetchedAt || lastFullAt, Date.now());
+              const overlapDate = new Date(baseRefMs);
+              overlapDate.setDate(overlapDate.getDate() - SUPERVISOR_INCREMENTAL_OVERLAP_DAYS);
+              const candidateCutoff = formatISODate(overlapDate);
+              if (candidateCutoff > RECORDING_START_DATE) {
+                queryStartDate = candidateCutoff;
+                isIncremental = true;
+              }
+            }
+
             const evalSnap = await getDocs(
-              query(collection(db, 'evaluations'), where('date', '>=', cutoff))
+              query(collection(db, 'evaluations'), where('date', '>=', queryStartDate))
             );
             if (this.activeSessionKey !== sessionKeyAtStart) return;
 
@@ -2079,13 +2141,27 @@ class FirestoreConnectedRepository implements IRepository {
               }
             });
 
-            this.mergeWindowedEvaluations(evalList, cutoff);
+            if (isIncremental) {
+              this.mergeWindowedEvaluations(evalList, queryStartDate);
+            } else {
+              saveItem(STORAGE_KEYS.EVALUATIONS, evalList);
+              supervisorDidFullArchive = true;
+            }
             this.evalsSnapshotLoaded = true;
             this.txsSnapshotLoaded = true;
+            this.fullLedgerLoaded = true;
+            this.fullLedgerLoadedAt = Date.now();
           }
 
+          const now = Date.now();
           const nextMeta = this.getStaticCacheMeta();
-          nextMeta.ledger_synced_at = Date.now();
+          nextMeta.ledger_synced_at = now;
+          if (user.role === 'supervisor') {
+            nextMeta.full_ledger_synced_at = now;
+            if (supervisorDidFullArchive) {
+              nextMeta.supervisor_full_archive_at = now;
+            }
+          }
           saveItem(STORAGE_KEYS.STATIC_CACHE_META, nextMeta);
 
           this.reconcileStudentPointsFromTransactions();
@@ -2195,8 +2271,10 @@ class FirestoreConnectedRepository implements IRepository {
           this.evalsSnapshotLoaded = true;
           this.txsSnapshotLoaded = true;
         } else if (user.role === 'supervisor') {
-          // Supervisor stats, ranking & CSV export only require full evaluations; per-student transactions load on demand
-          const evalSnap = await getDocs(collection(db, 'evaluations'));
+          // Supervisor stats, ranking & CSV export only require full evaluations from RECORDING_START_DATE; per-student transactions load on demand
+          const evalSnap = await getDocs(
+            query(collection(db, 'evaluations'), where('date', '>=', RECORDING_START_DATE))
+          );
           if (this.activeSessionKey !== sessionKeyAtStart) return;
 
           const evalList: EvaluationRecord[] = [];
@@ -2251,6 +2329,9 @@ class FirestoreConnectedRepository implements IRepository {
         const nextMeta = this.getStaticCacheMeta();
         nextMeta.ledger_synced_at = now;
         nextMeta.full_ledger_synced_at = now;
+        if (user.role === 'supervisor') {
+          nextMeta.supervisor_full_archive_at = now;
+        }
         saveItem(STORAGE_KEYS.STATIC_CACHE_META, nextMeta);
 
         this.reconcileStudentPointsFromTransactions();
@@ -3589,14 +3670,31 @@ class FirestoreConnectedRepository implements IRepository {
         // 1. All Students via TTL-cached fetch (15-min TTL — avoids 200 reads on every refresh)
         void this.refreshStudentsRosterCached(false);
 
-        // 2. Redemptions: latest 50 live + every pending request (so an older pending order never drops out of the queue)
+        // 2. Redemptions: latest 50 live + every pending request (so an older pending order never
+        //    drops out of the queue); older archived requests loaded on demand are preserved.
         const recentRedemptions = new Map<string, RedemptionRequest>();
         const pendingRedemptions = new Map<string, RedemptionRequest>();
+        let pendingSnapshotLoaded = false;
         const publishRedemptions = () => {
           const merged = new Map<string, RedemptionRequest>(recentRedemptions);
           pendingRedemptions.forEach((req, id) => {
             if (!merged.has(id)) merged.set(id, req);
           });
+          if (this.liveRedemptionsCount >= REDEMPTIONS_LIVE_LIMIT) {
+            // Keep older cached/archived requests that fall below the live top-50
+            const recentList = Array.from(recentRedemptions.values());
+            const oldestLiveDate = recentList.reduce(
+              (min, r) => (!min || (r.requestDate || '') < min ? r.requestDate || '' : min),
+              ''
+            );
+            loadItem<RedemptionRequest[]>(STORAGE_KEYS.REDEMPTIONS, []).forEach((r) => {
+              if (!r || !r.id || merged.has(r.id) || deletedDocIds.has(r.id)) return;
+              if (oldestLiveDate && (r.requestDate || '') > oldestLiveDate) return;
+              // A cached "pending" request missing from the live pending set is no longer pending
+              if (pendingSnapshotLoaded && r.status === 'pending') return;
+              merged.set(r.id, r);
+            });
+          }
           const list = Array.from(merged.values()).sort((a, b) =>
             (b.requestDate || '').localeCompare(a.requestDate || '')
           );
@@ -3605,7 +3703,8 @@ class FirestoreConnectedRepository implements IRepository {
         };
         const subscribeRedemptions = (
           q: ReturnType<typeof query>,
-          target: Map<string, RedemptionRequest>
+          target: Map<string, RedemptionRequest>,
+          onSnapshotMeta: (snapshot: QuerySnapshot) => void
         ) =>
           onSnapshot(
             q,
@@ -3621,20 +3720,36 @@ class FirestoreConnectedRepository implements IRepository {
                   target.set(resolvedId, { ...raw, id: resolvedId });
                 }
               });
+              onSnapshotMeta(snapshot as QuerySnapshot);
               publishRedemptions();
             },
             handleSnapshotError('redemptions')
           );
         this.unsubscribers.push(
           subscribeRedemptions(
-            query(collection(db, 'redemptions'), orderBy('requestDate', 'desc'), limit(50)),
-            recentRedemptions
+            query(
+              collection(db, 'redemptions'),
+              orderBy('requestDate', 'desc'),
+              limit(REDEMPTIONS_LIVE_LIMIT)
+            ),
+            recentRedemptions,
+            (snapshot) => {
+              this.redemptionsSnapshotLoaded = true;
+              this.liveRedemptionsCount = snapshot.size;
+              this.lastLiveRedemptionDoc = snapshot.docs[snapshot.docs.length - 1] ?? null;
+              if (snapshot.size < REDEMPTIONS_LIVE_LIMIT) {
+                this.allRedemptionsLoaded = true;
+              }
+            }
           )
         );
         this.unsubscribers.push(
           subscribeRedemptions(
             query(collection(db, 'redemptions'), where('status', '==', 'pending')),
-            pendingRedemptions
+            pendingRedemptions,
+            () => {
+              pendingSnapshotLoaded = true;
+            }
           )
         );
 
@@ -6061,6 +6176,137 @@ class FirestoreConnectedRepository implements IRepository {
       requests = requests.filter((r) => r.status === filter.status);
     }
     return requests;
+  }
+
+  isAllRedemptionsLoaded(): boolean {
+    if (this.allRedemptionsLoaded) return true;
+    const meta = this.getStaticCacheMeta();
+    const hasCached =
+      typeof localStorage !== 'undefined' && Boolean(localStorage.getItem(STORAGE_KEYS.REDEMPTIONS));
+    return Boolean(
+      hasCached &&
+        meta.redemptions_archive &&
+        Date.now() - meta.redemptions_archive < REDEMPTIONS_ARCHIVE_TTL_MS
+    );
+  }
+
+  async loadAllRedemptions(force = false): Promise<void> {
+    const user = this.activeUser;
+    if (!user || (user.role !== 'supervisor' && user.role !== 'admin')) return;
+    if (!auth.currentUser && typeof auth.authStateReady === 'function') {
+      try {
+        await auth.authStateReady();
+      } catch {
+        // Ignore auth readiness errors
+      }
+    }
+    if (!auth.currentUser || auth.currentUser.isAnonymous) return;
+
+    // If the live top-50 snapshot already returned fewer than 50 docs, all redemptions are already loaded
+    if (!force && this.redemptionsSnapshotLoaded && this.liveRedemptionsCount < REDEMPTIONS_LIVE_LIMIT) {
+      this.allRedemptionsLoaded = true;
+      return;
+    }
+
+    const meta = this.getStaticCacheMeta();
+    const hasCached =
+      typeof localStorage !== 'undefined' && Boolean(localStorage.getItem(STORAGE_KEYS.REDEMPTIONS));
+    const isFresh =
+      hasCached &&
+      Boolean(meta.redemptions_archive) &&
+      Date.now() - (meta.redemptions_archive || 0) < REDEMPTIONS_ARCHIVE_TTL_MS;
+
+    if (!force && (this.allRedemptionsLoaded || isFresh)) {
+      this.allRedemptionsLoaded = true;
+      return;
+    }
+
+    const existingPromise = this.staticInFlight.get('redemptions_archive');
+    if (existingPromise && !force) {
+      return existingPromise;
+    }
+
+    const sessionKeyAtStart = this.activeSessionKey;
+    const incrementalFromLive =
+      !force && this.liveRedemptionsCount >= REDEMPTIONS_LIVE_LIMIT && Boolean(this.lastLiveRedemptionDoc);
+
+    let fetchPromise: Promise<void> | undefined;
+    fetchPromise = (async () => {
+      try {
+        let cursor: QueryDocumentSnapshot | null = incrementalFromLive
+          ? this.lastLiveRedemptionDoc
+          : null;
+        const fetchedDocs: RedemptionRequest[] = [];
+
+        while (true) {
+          const q = cursor
+            ? query(
+                collection(db, 'redemptions'),
+                orderBy('requestDate', 'desc'),
+                startAfter(cursor),
+                limit(REDEMPTIONS_PAGE_SIZE)
+              )
+            : query(
+                collection(db, 'redemptions'),
+                orderBy('requestDate', 'desc'),
+                limit(REDEMPTIONS_PAGE_SIZE)
+              );
+
+          const snap = await getDocs(q);
+          if (this.activeSessionKey !== sessionKeyAtStart) return;
+
+          snap.forEach((d) => {
+            const raw = d.data() as RedemptionRequest;
+            const resolvedId = d.id || raw?.id;
+            if (raw && resolvedId && !deletedDocIds.has(resolvedId)) {
+              fetchedDocs.push({ ...raw, id: resolvedId });
+            }
+          });
+
+          if (snap.size < REDEMPTIONS_PAGE_SIZE) break;
+          cursor = snap.docs[snap.docs.length - 1] ?? null;
+          if (!cursor) break;
+        }
+
+        if (this.activeSessionKey !== sessionKeyAtStart) return;
+
+        let merged: RedemptionRequest[];
+        if (incrementalFromLive) {
+          const byId = new Map<string, RedemptionRequest>();
+          fetchedDocs.forEach((r) => byId.set(r.id, r));
+          // Keep current top-50 live docs authoritative over any boundary overlap
+          const existing = loadItem<RedemptionRequest[]>(STORAGE_KEYS.REDEMPTIONS, []);
+          const liveTop = existing.slice(0, REDEMPTIONS_LIVE_LIMIT);
+          liveTop.forEach((r) => {
+            if (r && r.id && !deletedDocIds.has(r.id)) {
+              byId.set(r.id, r);
+            }
+          });
+          merged = Array.from(byId.values());
+        } else {
+          const byId = new Map<string, RedemptionRequest>();
+          fetchedDocs.forEach((r) => byId.set(r.id, r));
+          merged = Array.from(byId.values());
+        }
+
+        merged.sort((a, b) => (b.requestDate || '').localeCompare(a.requestDate || ''));
+        saveItem(STORAGE_KEYS.REDEMPTIONS, merged);
+        this.allRedemptionsLoaded = true;
+        const nextMeta = this.getStaticCacheMeta();
+        nextMeta.redemptions_archive = Date.now();
+        saveItem(STORAGE_KEYS.STATIC_CACHE_META, nextMeta);
+        debouncedNotifySubscribers();
+      } catch (err: any) {
+        console.warn('Full redemptions archive load notice:', err?.message || err);
+      } finally {
+        if (this.staticInFlight.get('redemptions_archive') === fetchPromise) {
+          this.staticInFlight.delete('redemptions_archive');
+        }
+      }
+    })();
+
+    this.staticInFlight.set('redemptions_archive', fetchPromise);
+    await fetchPromise;
   }
 
   async createRedemptionRequest(
