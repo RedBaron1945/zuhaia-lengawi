@@ -460,14 +460,16 @@ export const SupervisorView: React.FC<SupervisorViewProps> = ({ currentUser }) =
           </div>
         )}
 
-        {/* Page Title + Subtitle Line («N حلقات · N طالباً») */}
+        {/* Page Title + Subtitle Line («N حلقات · N طالباً» — hidden on Redemptions tab) */}
         <div className="mb-3.5 px-0.5">
           <h1 className="text-lg sm:text-xl font-black text-slate-900 leading-tight">
             {TAB_META[activeTab].title}
           </h1>
-          <p className="text-xs font-semibold text-slate-500 mt-0.5 tabular-nums">
-            {formatArabicCircles(circles.length)} · {formatArabicStudents(activeStudentsCount)}
-          </p>
+          {activeTab !== 'redemptions' && (
+            <p className="text-xs font-semibold text-slate-500 mt-0.5 tabular-nums">
+              {formatArabicCircles(circles.length)} · {formatArabicStudents(activeStudentsCount)}
+            </p>
+          )}
         </div>
 
         {/* Active Tab View */}

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { repository } from '../../services/storageService';
 import {
   Clock,
@@ -18,6 +18,10 @@ export const StudentHistory: React.FC<StudentHistoryProps> = ({ studentId }) => 
   const [activeTab, setActiveTab] = useState<'points' | 'rewards'>('points');
   const [expandedDays, setExpandedDays] = useState<Record<string, boolean>>({});
   const [isLoadingOlder, setIsLoadingOlder] = useState(false);
+
+  useEffect(() => {
+    void repository.refreshStudentRedemptions(false);
+  }, [studentId]);
 
   const student = repository.getStudentById(studentId);
   const transactions = repository.getTransactions({ studentId });

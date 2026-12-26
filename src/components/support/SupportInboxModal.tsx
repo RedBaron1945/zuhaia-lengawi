@@ -79,7 +79,7 @@ export const SupportInboxModal: React.FC<SupportInboxModalProps> = ({
 
   useEffect(() => {
     if (!isOpen) return;
-    void repository.refreshSupportInbox(false, 10 * 60 * 1000);
+    void repository.refreshSupportInbox(false, 30 * 60 * 1000);
     const unsub = subscribeToDataChanges(() => {
       setTick((t) => t + 1);
     });

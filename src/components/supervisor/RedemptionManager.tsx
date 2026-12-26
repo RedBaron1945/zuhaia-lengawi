@@ -13,6 +13,7 @@ import {
   Trash2,
   Ban,
   Loader2,
+  Package,
 } from 'lucide-react';
 import { RewardVisual } from '../common/RewardVisual';
 import { formatHijriDateTime } from '../../utils/dateUtils';
@@ -55,6 +56,39 @@ export const RedemptionManager: React.FC<RedemptionManagerProps> = ({
   }, []);
 
   const allRequests = repository.getRedemptionRequests();
+  const rawRewards = repository.getRewards();
+  const rewards = useMemo(() => {
+    const demandByReward = new Map<string, number>();
+    allRequests.forEach((req) => {
+      if (req.status === 'rejected') return;
+      demandByReward.set(req.rewardId, (demandByReward.get(req.rewardId) || 0) + 1);
+    });
+
+    return [...rawRewards].sort((a, b) => {
+      const remA = Math.max(0, Number(a.remainingQuantity) || 0);
+      const remB = Math.max(0, Number(b.remainingQuantity) || 0);
+      if (remA !== remB) return remA - remB;
+
+      const demandA = demandByReward.get(a.id) || 0;
+      const demandB = demandByReward.get(b.id) || 0;
+      if (demandA !== demandB) return demandB - demandA;
+
+      const usedA = Math.max(0, (Number(a.totalQuantity) || 0) - remA);
+      const usedB = Math.max(0, (Number(b.totalQuantity) || 0) - remB);
+      return usedB - usedA;
+    });
+  }, [rawRewards, allRequests]);
+
+  const stockSummary = useMemo(() => {
+    let totalRemaining = 0;
+    let outOfStockCount = 0;
+    rewards.forEach((r) => {
+      const rem = Math.max(0, Number(r.remainingQuantity) || 0);
+      totalRemaining += rem;
+      if (rem <= 0) outOfStockCount++;
+    });
+    return { totalRemaining, outOfStockCount };
+  }, [rewards]);
 
   useEffect(() => {
     if (repository.isAllRedemptionsLoaded()) return;
@@ -530,6 +564,222 @@ export const RedemptionManager: React.FC<RedemptionManagerProps> = ({
           })}
         </div>
       )}
+
+      {/* Store Products & Available Stock */}
+      <div className="bg-white rounded-2xl border border-slate-200/90 shadow-2xs overflow-hidden mt-4">
+        <div className="px-3.5 sm:px-4 py-3 border-b border-slate-100 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-9 h-9 rounded-xl bg-teal-50 border border-teal-200/80 text-teal-700 flex items-center justify-center shrink-0">
+              <Package className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <h3 className="text-xs sm:text-sm font-black text-slate-900 leading-tight">
+                المنتجات والمخزون المتوفر
+              </h3>
+              <p className="text-[11px] text-slate-500 font-semibold tabular-nums mt-0.5 flex items-center gap-1.5 flex-wrap">
+                <span>{rewards.length} منتج</span>
+                <span className="text-slate-300">·</span>
+                <span>المتوفر {stockSummary.totalRemaining} قطعة</span>
+                {stockSummary.outOfStockCount > 0 && (
+                  <>
+                    <span className="text-slate-300">·</span>
+                    <span className="text-rose-600 font-bold">
+                      {stockSummary.outOfStockCount} نفد
+                    </span>
+                  </>
+                )}
+              </p>
+            </div>
+          </div>
+        </div>
+
+        {rewards.length === 0 ? (
+          <div className="py-8 px-4 text-center text-xs font-bold text-slate-400">
+            لا توجد منتجات مسجلة في المتجر حالياً
+          </div>
+        ) : (
+          <>
+            {/* Mobile-First Stacked List (zero horizontal scroll, full product names) */}
+            <div className="sm:hidden divide-y divide-slate-100">
+              {rewards.map((reward) => {
+                const remaining = Math.max(0, Number(reward.remainingQuantity) || 0);
+                const total = Math.max(0, Number(reward.totalQuantity) || 0);
+                const ratio = total > 0 ? Math.min(100, Math.round((remaining / total) * 100)) : 0;
+                const isOutOfStock = remaining <= 0;
+                const isLowStock = !isOutOfStock && remaining <= 2;
+
+                const statusLabel = !reward.available
+                  ? 'غير متاح'
+                  : isOutOfStock
+                  ? 'نفد المخزون'
+                  : isLowStock
+                  ? 'كمية محدودة'
+                  : 'متوفر';
+
+                const statusTextClass = !reward.available
+                  ? 'text-slate-500'
+                  : isOutOfStock
+                  ? 'text-rose-600'
+                  : isLowStock
+                  ? 'text-amber-600'
+                  : 'text-emerald-700';
+
+                const barColorClass = !reward.available
+                  ? 'bg-slate-300'
+                  : isOutOfStock
+                  ? 'bg-rose-400'
+                  : isLowStock
+                  ? 'bg-amber-500'
+                  : 'bg-teal-600';
+
+                return (
+                  <div key={reward.id} className="px-3.5 py-3 space-y-2">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                        <RewardVisual
+                          imageUrl={reward.imageUrl}
+                          emoji={reward.emoji}
+                          alt={reward.title}
+                          className="w-11 h-11 rounded-xl shrink-0"
+                          emojiClassName="text-xl"
+                        />
+                        <div className="min-w-0 flex-1">
+                          <h4 className="text-[13px] font-black text-slate-900 leading-snug line-clamp-2">
+                            {reward.title}
+                          </h4>
+                          <div className="flex items-center gap-1.5 flex-wrap text-[11px] mt-0.5 tabular-nums">
+                            <span className="font-bold text-teal-800">
+                              {reward.costPoints} نقطة
+                            </span>
+                            <span className="text-slate-300">·</span>
+                            <span className={`font-extrabold ${statusTextClass}`}>
+                              {statusLabel}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="text-left shrink-0 pl-0.5 tabular-nums">
+                        <div className="leading-none">
+                          <span
+                            className={`text-base font-black ${
+                              isOutOfStock
+                                ? 'text-rose-600'
+                                : isLowStock
+                                ? 'text-amber-600'
+                                : 'text-slate-900'
+                            }`}
+                          >
+                            {remaining}
+                          </span>
+                          <span className="text-[11px] font-bold text-slate-400">
+                            {' '}
+                            / {total}
+                          </span>
+                        </div>
+                        <span className="block text-[10px] font-semibold text-slate-400 mt-0.5">
+                          متبقي
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* Subtle visual stock bar */}
+                    <div className="h-1.5 w-full rounded-full bg-slate-100 overflow-hidden">
+                      <div
+                        className={`h-full rounded-full transition-all ${barColorClass}`}
+                        style={{ width: `${ratio}%` }}
+                      />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* Desktop & Tablet Table */}
+            <div className="hidden sm:block overflow-x-auto">
+              <table className="w-full text-right text-xs border-collapse">
+                <thead>
+                  <tr className="bg-slate-50/90 border-b border-slate-200/80 text-[11px] font-extrabold text-slate-500">
+                    <th className="py-2.5 px-4">المنتج</th>
+                    <th className="py-2.5 px-3 text-center whitespace-nowrap">النقاط</th>
+                    <th className="py-2.5 px-3 text-center whitespace-nowrap">المتوفر</th>
+                    <th className="py-2.5 px-4 text-center whitespace-nowrap">الحالة</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {rewards.map((reward) => {
+                    const remaining = Math.max(0, Number(reward.remainingQuantity) || 0);
+                    const total = Math.max(0, Number(reward.totalQuantity) || 0);
+                    const isOutOfStock = remaining <= 0;
+                    const isLowStock = !isOutOfStock && remaining <= 2;
+
+                    return (
+                      <tr
+                        key={reward.id}
+                        className="hover:bg-slate-50/60 transition-colors"
+                      >
+                        <td className="py-2.5 px-4">
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <RewardVisual
+                              imageUrl={reward.imageUrl}
+                              emoji={reward.emoji}
+                              alt={reward.title}
+                              className="w-9 h-9 rounded-xl shrink-0"
+                              emojiClassName="text-lg"
+                            />
+                            <span className="font-extrabold text-slate-800 truncate">
+                              {reward.title}
+                            </span>
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-3 text-center whitespace-nowrap font-bold text-teal-800 tabular-nums">
+                          {reward.costPoints} نقطة
+                        </td>
+                        <td className="py-2.5 px-3 text-center whitespace-nowrap tabular-nums">
+                          <span
+                            className={`font-black ${
+                              isOutOfStock
+                                ? 'text-rose-600'
+                                : isLowStock
+                                ? 'text-amber-600'
+                                : 'text-slate-800'
+                            }`}
+                          >
+                            {remaining}
+                          </span>
+                          <span className="text-slate-400 font-semibold text-[11px]">
+                            {' '}
+                            / {total}
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-4 text-center whitespace-nowrap">
+                          {!reward.available ? (
+                            <span className="inline-flex items-center px-2 py-0.5 rounded-lg text-[11px] font-extrabold bg-slate-100 text-slate-600">
+                              غير متاح
+                            </span>
+                          ) : isOutOfStock ? (
+                            <span className="inline-flex items-center px-2 py-0.5 rounded-lg text-[11px] font-extrabold bg-rose-50 text-rose-700 border border-rose-200/70">
+                              نفد المخزون
+                            </span>
+                          ) : isLowStock ? (
+                            <span className="inline-flex items-center px-2 py-0.5 rounded-lg text-[11px] font-extrabold bg-amber-50 text-amber-700 border border-amber-200/70">
+                              كمية محدودة
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center px-2 py-0.5 rounded-lg text-[11px] font-extrabold bg-emerald-50 text-emerald-700 border border-emerald-200/70">
+                              متوفر
+                            </span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </>
+        )}
+      </div>
 
       {/* Reject with Refund points Modal */}
       {selectedReq && rejectModalOpen && (

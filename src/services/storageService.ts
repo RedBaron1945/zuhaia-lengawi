@@ -57,6 +57,7 @@ import {
   isDateOpenForRecording,
   getRecordingDateLockReason,
 } from '../utils/dateUtils';
+import { groupTransactionsByDay } from '../utils/pointUtils';
 import { db, auth } from '../lib/firebase';
 import {
   collection,
@@ -102,32 +103,47 @@ const STORAGE_KEYS = {
   SESSION_OWNER: 'tartil_session_owner_v1',
   DELETED_STUDENTS: 'tartil_deleted_students_v1',
   ERROR_LOGS: 'tartil_error_logs_v1',
+  STUDENT_SYNC_SIG: 'tartil_student_sync_sig_v1',
 };
 
-const CIRCLES_CACHE_TTL_MS = 60 * 60 * 1000; // 60 minutes
-const TEACHERS_CACHE_TTL_MS = 60 * 60 * 1000; // 60 minutes
-const REWARDS_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
-const STUDENTS_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes (Supervisor / Admin roster cache)
+const buildStudentSyncSig = (s: Student): string =>
+  `${s.id}|${s.currentPoints ?? 0}|${s.lastActivityDate || ''}|${s.attendanceRate ?? 0}|${s.consecutiveAbsences ?? 0}`;
+
+const parsePointsFromStudentSyncSig = (sig: string | null, studentId: string): number | null => {
+  if (!sig) return null;
+  const parts = sig.split('|');
+  if (parts.length < 2 || parts[0] !== studentId) return null;
+  const pts = Number(parts[1]);
+  return Number.isFinite(pts) ? pts : null;
+};
+
+const CIRCLES_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours (rarely changes)
+const TEACHERS_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours (rarely changes)
+const REWARDS_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours (local stock updates immediately on redeem)
+const STUDENTS_CACHE_TTL_MS = 3 * 60 * 60 * 1000; // 3 hours (Supervisor / Admin roster cache)
 const AUDIT_LOGS_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const ERROR_LOGS_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
-const SUPPORT_INBOX_CACHE_TTL_MS = 60 * 60 * 1000; // 60 minutes
+const SUPPORT_INBOX_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes (keeps the inbox unread badge current)
 const STUDENT_LEDGER_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes (per-student modal inspection)
-const STUDENT_OWN_LEDGER_TTL_MS = 60 * 60 * 1000; // 60 minutes (live balance comes from 1-doc students/{id})
-const STAFF_LEDGER_TTL_MS = 60 * 60 * 1000; // 60 minutes (Teacher)
-const SUPERVISOR_LEDGER_TTL_MS = 3 * 60 * 60 * 1000; // 3 hours (Supervisor evaluations window)
+const STUDENT_OWN_LEDGER_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours (smart-invalidated immediately whenever students/{id} changes)
+const STUDENT_INCREMENTAL_OVERLAP_DAYS = 7; // Rolling 7-day delta when student points/activity changes
+const STUDENT_REDEMPTIONS_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours when no active redemption
+const STUDENT_ACTIVE_REDEMPTIONS_TTL_MS = 15 * 60 * 1000; // 15 minutes when student has pending/approved/ready request
+const STAFF_LEDGER_TTL_MS = 3 * 60 * 60 * 1000; // 3 hours (Teacher)
+const TEACHER_INCREMENTAL_OVERLAP_DAYS = 5; // Rolling 5-day overlap for Teacher incremental sync
+const SUPERVISOR_LEDGER_TTL_MS = 3 * 60 * 60 * 1000; // 3 hours (Supervisor incremental evaluations sync)
 const FULL_LEDGER_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours (on-demand full history load)
 const LEDGER_WINDOW_DAYS = 35;
-const STUDENT_RECENT_LEDGER_DAYS = 3; // days re-fetched when a student's balance changes remotely
-const TEACHER_LEDGER_WINDOW_DAYS = 14; // 2 weeks (current + previous week; older weeks load on-demand)
+const TEACHER_LEDGER_WINDOW_DAYS = 14; // 2 weeks initial window; subsequent refreshes use 5-day incremental sync
 const SUPERVISOR_INCREMENTAL_OVERLAP_DAYS = 5; // Rolling 5-day overlap for incremental sync after initial full archive
 const SUPERVISOR_FULL_ARCHIVE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000; // Re-verify full archive once every 7 days
-const EXAM_NOMINATIONS_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
+const EXAM_NOMINATIONS_CACHE_TTL_MS = 3 * 60 * 60 * 1000; // 3 hours
 const ADMIN_SUPPORT_MESSAGES_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const AUDIT_LOGS_PAGE_SIZE = 40;
 const ERROR_LOGS_PAGE_SIZE = 40;
 const REDEMPTIONS_LIVE_LIMIT = 50;
 const REDEMPTIONS_PAGE_SIZE = 200;
-const REDEMPTIONS_ARCHIVE_TTL_MS = 60 * 60 * 1000; // 60 minutes (on-demand full archive for Supervisor)
+const REDEMPTIONS_ARCHIVE_TTL_MS = 3 * 60 * 60 * 1000; // 3 hours (on-demand full archive for Supervisor)
 
 const normalizeRecordDate = (dateStr?: string | null): string => {
   if (!dateStr || typeof dateStr !== 'string') return '';
@@ -1099,6 +1115,7 @@ export interface IRepository {
   getRedemptionRequests(filter?: { studentId?: string; status?: string }): RedemptionRequest[];
   isAllRedemptionsLoaded(): boolean;
   loadAllRedemptions(force?: boolean): Promise<void>;
+  refreshStudentRedemptions(force?: boolean): Promise<void>;
   createRedemptionRequest(
     studentId: string,
     rewardId: string
@@ -1231,7 +1248,7 @@ export interface IRepository {
   setSessionUser(user: User | null): void;
   getActiveUser(): User | null;
   refreshStaticCaches(force?: boolean): Promise<void>;
-  refreshLedgerData(force?: boolean): Promise<void>;
+  refreshLedgerData(force?: boolean, options?: { incremental?: boolean }): Promise<void>;
   refreshSupportInbox(force?: boolean, ttlMs?: number): Promise<void>;
   refreshAdminSupportMessages(force?: boolean): Promise<void>;
   refreshStudentLedger(studentId: string, force?: boolean): Promise<void>;
@@ -1311,10 +1328,6 @@ class FirestoreConnectedRepository implements IRepository {
   }
 
   private teardownListeners() {
-    if (this.studentRecentLedgerTimer) {
-      clearTimeout(this.studentRecentLedgerTimer);
-      this.studentRecentLedgerTimer = null;
-    }
     this.unsubscribers.forEach((unsub) => {
       try {
         unsub();
@@ -1349,6 +1362,7 @@ class FirestoreConnectedRepository implements IRepository {
       removeItem(STORAGE_KEYS.SUPPORT_MESSAGE_READS);
       removeItem(STORAGE_KEYS.AUDIT_LOGS);
       removeItem(STORAGE_KEYS.ERROR_LOGS);
+      removeItem(STORAGE_KEYS.STUDENT_SYNC_SIG);
       this.studentLedgerFetchedAt.clear();
       this.studentFullLedgerFetchedAt.clear();
       this.loadedEvalRanges.clear();
@@ -1365,10 +1379,12 @@ class FirestoreConnectedRepository implements IRepository {
         'ledger_synced_at',
         'full_ledger_synced_at',
         'supervisor_full_archive_at',
+        'teacher_window_seeded_at',
         'exam_nominations',
         'admin_support_messages',
         'support_inbox',
         'redemptions_archive',
+        'student_redemptions',
       ];
       let metaChanged = false;
       keysToClear.forEach((k) => {
@@ -1583,7 +1599,9 @@ class FirestoreConnectedRepository implements IRepository {
       );
     }
 
-    if (role === 'student' || role === 'supervisor' || role === 'admin') {
+    // Students fetch rewards lazily when opening the Store tab (RewardsCatalog);
+    // only Supervisor & Admin prefetch rewards in static caches.
+    if (role === 'supervisor' || role === 'admin') {
       tasks.push(
         this.fetchStaticCollectionCached<Reward>({
           colName: 'rewards',
@@ -1885,69 +1903,10 @@ class FirestoreConnectedRepository implements IRepository {
     return { docs: evalList, windowed };
   }
 
-  private studentRecentLedgerTimer: ReturnType<typeof setTimeout> | null = null;
-
-  private scheduleStudentRecentLedgerRefresh(studentId: string): void {
-    // Coalesce bursts of balance updates (a teacher tapping several scores) into one small fetch
-    if (this.studentRecentLedgerTimer) clearTimeout(this.studentRecentLedgerTimer);
-    this.studentRecentLedgerTimer = setTimeout(() => {
-      this.studentRecentLedgerTimer = null;
-      void this.refreshStudentRecentLedger(studentId);
-    }, 4000);
-  }
-
-  private async refreshStudentRecentLedger(studentId: string): Promise<void> {
-    const user = this.activeUser;
-    if (!user || user.role !== 'student' || (user.studentId || user.id) !== studentId) return;
-    if (!auth.currentUser || auth.currentUser.isAnonymous) return;
-
-    const sessionKeyAtStart = this.activeSessionKey;
-    const since = getLedgerWindowCutoffDate(STUDENT_RECENT_LEDGER_DAYS);
-    try {
-      const [evalSnap, txSnap] = await Promise.all([
-        getDocs(
-          query(collection(db, 'evaluations'), where('studentId', '==', studentId), where('date', '>=', since))
-        ),
-        getDocs(
-          query(collection(db, 'transactions'), where('studentId', '==', studentId), where('date', '>=', since))
-        ),
-      ]);
-      if (this.activeSessionKey !== sessionKeyAtStart) return;
-
-      const evalList: EvaluationRecord[] = [];
-      evalSnap.forEach((d) => {
-        const raw = d.data() as EvaluationRecord;
-        const resolvedId = d.id || raw?.id;
-        if (raw && resolvedId && !deletedDocIds.has(resolvedId)) {
-          const rec: EvaluationRecord = { ...raw, id: resolvedId };
-          if (!isEvaluationBeforeStart(rec)) evalList.push(rec);
-        }
-      });
-      const txList: PointTransaction[] = [];
-      txSnap.forEach((d) => {
-        const raw = d.data() as PointTransaction;
-        const resolvedId = d.id || raw?.id;
-        if (raw && resolvedId && !deletedDocIds.has(resolvedId)) {
-          const tx: PointTransaction = { ...raw, id: resolvedId };
-          if (!isTransactionBeforeStart(tx)) txList.push(tx);
-        }
-      });
-
-      this.mergeWindowedEvaluations(evalList, since, (e) => e.studentId === studentId);
-      this.mergeWindowedTransactions(txList, since, (tx) => tx.studentId === studentId);
-      this.reconcileStudentPointsFromTransactions();
-      debouncedNotifySubscribers();
-    } catch (err: any) {
-      if (isMissingIndexError(err)) {
-        // Index not created yet: fall back to the normal own-ledger fetch
-        await this.refreshLedgerData(true);
-        return;
-      }
-      console.warn('Student recent ledger refresh notice:', err?.message || err);
-    }
-  }
-
-  public async refreshLedgerData(force = false): Promise<void> {
+  public async refreshLedgerData(
+    force = false,
+    options?: { incremental?: boolean }
+  ): Promise<void> {
     const user = this.activeUser;
     if (!user || !auth.currentUser || auth.currentUser.isAnonymous) return;
 
@@ -2013,17 +1972,63 @@ class FirestoreConnectedRepository implements IRepository {
       fetchPromise = (async () => {
         try {
           let supervisorDidFullArchive = false;
+          let teacherSeededWindow = false;
           if (user.role === 'student') {
             const studentId = user.studentId || user.id;
             let evalWindowed = true;
             let txWindowed = true;
+
+            const studentAtStart = this.getStudentById(studentId);
+            const sigAtStart = studentAtStart ? buildStudentSyncSig(studentAtStart) : null;
+            const prevSig =
+              typeof localStorage !== 'undefined'
+                ? localStorage.getItem(STORAGE_KEYS.STUDENT_SYNC_SIG)
+                : null;
+            const prevSigPoints = parsePointsFromStudentSyncSig(prevSig, studentId);
+
+            // Allow 7-day incremental delta only when we have a verified prior baseline and this is not a manual full-window sync
+            const allowIncremental = options?.incremental === true || !force;
+            let studentCutoff = cutoff;
+            let usedIncremental = false;
+            if (
+              allowIncremental &&
+              hasCachedEvals &&
+              hasCachedTxs &&
+              lastFetchedAt > 0 &&
+              prevSigPoints !== null
+            ) {
+              const baseRefMs = Math.min(lastFetchedAt, Date.now());
+              const overlapDate = new Date(baseRefMs);
+              overlapDate.setDate(overlapDate.getDate() - STUDENT_INCREMENTAL_OVERLAP_DAYS);
+              const candidateCutoff = formatISODate(overlapDate);
+              if (candidateCutoff > studentCutoff) {
+                studentCutoff = candidateCutoff;
+                usedIncremental = true;
+              }
+            }
+
+            const computeWindowSignedSum = (windowStart: string): number => {
+              const wEvals = loadItem<EvaluationRecord[]>(STORAGE_KEYS.EVALUATIONS, []).filter((e) => {
+                if (!e || e.studentId !== studentId || isEvaluationBeforeStart(e)) return false;
+                const d = normalizeRecordDate(e.date);
+                return Boolean(d && d >= windowStart);
+              });
+              const wTxs = loadItem<PointTransaction[]>(STORAGE_KEYS.TRANSACTIONS, []).filter((tx) => {
+                if (!tx || tx.studentId !== studentId || isTransactionBeforeStart(tx)) return false;
+                const d = normalizeRecordDate(tx.date);
+                return Boolean(d && d >= windowStart);
+              });
+              return groupTransactionsByDay(wTxs, wEvals).reduce((sum, g) => sum + g.totalPoints, 0);
+            };
+
+            const oldWindowSum = usedIncremental ? computeWindowSignedSum(studentCutoff) : 0;
 
             const [evalSnap, txSnap] = await Promise.all([
               getDocs(
                 query(
                   collection(db, 'evaluations'),
                   where('studentId', '==', studentId),
-                  where('date', '>=', cutoff)
+                  where('date', '>=', studentCutoff)
                 )
               ).catch((err: any) => {
                 if (isMissingIndexError(err)) {
@@ -2038,7 +2043,7 @@ class FirestoreConnectedRepository implements IRepository {
                 query(
                   collection(db, 'transactions'),
                   where('studentId', '==', studentId),
-                  where('date', '>=', cutoff)
+                  where('date', '>=', studentCutoff)
                 )
               ).catch((err: any) => {
                 if (isMissingIndexError(err)) {
@@ -2050,7 +2055,12 @@ class FirestoreConnectedRepository implements IRepository {
                 throw err;
               }),
             ]);
-            if (this.activeSessionKey !== sessionKeyAtStart) return;
+            if (
+              this.activeSessionKey !== sessionKeyAtStart ||
+              this.staticInFlight.get('ledger_data') !== fetchPromise
+            ) {
+              return;
+            }
 
             const evalList: EvaluationRecord[] = [];
             evalSnap.forEach((d) => {
@@ -2073,17 +2083,74 @@ class FirestoreConnectedRepository implements IRepository {
             });
 
             if (evalWindowed) {
-              this.mergeWindowedEvaluations(evalList, cutoff, (e) => e.studentId === studentId);
+              this.mergeWindowedEvaluations(evalList, studentCutoff, (e) => e.studentId === studentId);
             } else {
               saveItem(STORAGE_KEYS.EVALUATIONS, evalList);
             }
             if (txWindowed) {
-              this.mergeWindowedTransactions(txList, cutoff, (tx) => tx.studentId === studentId);
+              this.mergeWindowedTransactions(txList, studentCutoff, (tx) => tx.studentId === studentId);
             } else {
               saveItem(STORAGE_KEYS.TRANSACTIONS, txList);
             }
+
+            // Self-healing delta check: if an older record (> 7 days) was edited/deleted or points were reset,
+            // the 7-day window delta won't match currentPoints change — auto-reconcile the full student ledger once.
+            if (usedIncremental && evalWindowed && txWindowed && studentAtStart && prevSigPoints !== null) {
+              const newWindowSum = computeWindowSignedSum(studentCutoff);
+              const expectedDelta = (studentAtStart.currentPoints ?? 0) - prevSigPoints;
+              const actualWindowDelta = newWindowSum - oldWindowSum;
+              const hasCachedOlderLedger =
+                (studentAtStart.currentPoints ?? 0) === 0 &&
+                (loadItem<EvaluationRecord[]>(STORAGE_KEYS.EVALUATIONS, []).some((e) => {
+                  const d = normalizeRecordDate(e?.date);
+                  return e?.studentId === studentId && Boolean(d && d < studentCutoff);
+                }) ||
+                  loadItem<PointTransaction[]>(STORAGE_KEYS.TRANSACTIONS, []).some((tx) => {
+                    const d = normalizeRecordDate(tx?.date);
+                    return tx?.studentId === studentId && Boolean(d && d < studentCutoff);
+                  }));
+
+              if (expectedDelta !== actualWindowDelta || hasCachedOlderLedger) {
+                const [fullEvalSnap, fullTxSnap] = await Promise.all([
+                  getDocs(query(collection(db, 'evaluations'), where('studentId', '==', studentId))),
+                  getDocs(query(collection(db, 'transactions'), where('studentId', '==', studentId))),
+                ]);
+                if (
+                  this.activeSessionKey !== sessionKeyAtStart ||
+                  this.staticInFlight.get('ledger_data') !== fetchPromise
+                ) {
+                  return;
+                }
+                const fullEvals: EvaluationRecord[] = [];
+                fullEvalSnap.forEach((d) => {
+                  const raw = d.data() as EvaluationRecord;
+                  const resolvedId = d.id || raw?.id;
+                  if (raw && resolvedId && !deletedDocIds.has(resolvedId)) {
+                    const rec: EvaluationRecord = { ...raw, id: resolvedId };
+                    if (!isEvaluationBeforeStart(rec)) fullEvals.push(rec);
+                  }
+                });
+                const fullTxs: PointTransaction[] = [];
+                fullTxSnap.forEach((d) => {
+                  const raw = d.data() as PointTransaction;
+                  const resolvedId = d.id || raw?.id;
+                  if (raw && resolvedId && !deletedDocIds.has(resolvedId)) {
+                    const tx: PointTransaction = { ...raw, id: resolvedId };
+                    if (!isTransactionBeforeStart(tx)) fullTxs.push(tx);
+                  }
+                });
+                saveItem(STORAGE_KEYS.EVALUATIONS, fullEvals);
+                saveItem(STORAGE_KEYS.TRANSACTIONS, fullTxs);
+                evalWindowed = false;
+                txWindowed = false;
+              }
+            }
+
             this.evalsSnapshotLoaded = true;
             this.txsSnapshotLoaded = true;
+            if (typeof localStorage !== 'undefined' && sigAtStart) {
+              localStorage.setItem(STORAGE_KEYS.STUDENT_SYNC_SIG, sigAtStart);
+            }
             if (!evalWindowed && !txWindowed) {
               this.fullLedgerLoaded = true;
               this.fullLedgerLoadedAt = Date.now();
@@ -2092,15 +2159,39 @@ class FirestoreConnectedRepository implements IRepository {
               saveItem(STORAGE_KEYS.STATIC_CACHE_META, fullMeta);
             }
           } else if (user.role === 'teacher') {
-            // Teachers only need their circle evaluations (last 14 days by default); zero transaction reads needed
+            // Teachers: initial 14-day circle evaluations window, then 5-day incremental sync (zero transaction reads)
             const teacherCircleIds = this.getTeacherCircleIds(user).slice(0, 10);
             const teacherCircleSet = new Set(teacherCircleIds);
 
-            const evalResult = await this.fetchTeacherEvaluationsWindowed(teacherCircleIds, cutoff);
-            if (this.activeSessionKey !== sessionKeyAtStart) return;
+            const allowIncremental = options?.incremental === true || !force;
+            let teacherCutoff = cutoff;
+            if (
+              allowIncremental &&
+              hasCachedEvals &&
+              (meta.teacher_window_seeded_at || 0) > 0 &&
+              lastFetchedAt > 0
+            ) {
+              const baseRefMs = Math.min(lastFetchedAt, Date.now());
+              const overlapDate = new Date(baseRefMs);
+              overlapDate.setDate(overlapDate.getDate() - TEACHER_INCREMENTAL_OVERLAP_DAYS);
+              const candidateCutoff = formatISODate(overlapDate);
+              if (candidateCutoff > teacherCutoff) {
+                teacherCutoff = candidateCutoff;
+              }
+            } else {
+              teacherSeededWindow = true;
+            }
+
+            const evalResult = await this.fetchTeacherEvaluationsWindowed(teacherCircleIds, teacherCutoff);
+            if (
+              this.activeSessionKey !== sessionKeyAtStart ||
+              this.staticInFlight.get('ledger_data') !== fetchPromise
+            ) {
+              return;
+            }
 
             if (evalResult.windowed) {
-              this.mergeWindowedEvaluations(evalResult.docs, cutoff, (e) =>
+              this.mergeWindowedEvaluations(evalResult.docs, teacherCutoff, (e) =>
                 teacherCircleSet.has(normalizeCircleId(e.circleId || ''))
               );
             } else {
@@ -2156,6 +2247,9 @@ class FirestoreConnectedRepository implements IRepository {
           const now = Date.now();
           const nextMeta = this.getStaticCacheMeta();
           nextMeta.ledger_synced_at = now;
+          if (user.role === 'teacher' && teacherSeededWindow) {
+            nextMeta.teacher_window_seeded_at = now;
+          }
           if (user.role === 'supervisor') {
             nextMeta.full_ledger_synced_at = now;
             if (supervisorDidFullArchive) {
@@ -2248,6 +2342,12 @@ class FirestoreConnectedRepository implements IRepository {
           saveItem(STORAGE_KEYS.TRANSACTIONS, txList);
           this.evalsSnapshotLoaded = true;
           this.txsSnapshotLoaded = true;
+          if (typeof localStorage !== 'undefined') {
+            const localStudent = this.getStudentById(studentId);
+            if (localStudent) {
+              localStorage.setItem(STORAGE_KEYS.STUDENT_SYNC_SIG, buildStudentSyncSig(localStudent));
+            }
+          }
         } else if (user.role === 'teacher') {
           const teacherCircleIds = this.getTeacherCircleIds(user).slice(0, 10);
           const evalsQuery =
@@ -2746,7 +2846,14 @@ class FirestoreConnectedRepository implements IRepository {
     }
 
     const lastStudentFullAt = this.studentFullLedgerFetchedAt.get(studentId) || 0;
-    const lastFullAllAt = this.fullLedgerLoaded ? this.fullLedgerLoadedAt : 0;
+    // Supervisor and teacher full-ledger loads only cover evaluations (not transactions),
+    // so never skip per-student ledger fetches based on fullLedgerLoadedAt for those roles.
+    const lastFullAllAt =
+      this.fullLedgerLoaded &&
+      this.activeUser.role !== 'supervisor' &&
+      this.activeUser.role !== 'teacher'
+        ? this.fullLedgerLoadedAt
+        : 0;
     const lastFetched = Math.max(lastStudentFullAt, lastFullAllAt);
     if (!force && lastFetched > 0 && Date.now() - lastFetched < STUDENT_LEDGER_CACHE_TTL_MS) {
       return;
@@ -2760,10 +2867,28 @@ class FirestoreConnectedRepository implements IRepository {
 
     const fetchPromise = (async () => {
       try {
-        const [txSnap, evalSnap] = await Promise.all([
+        const [studentDocSnap, txSnap, evalSnap] = await Promise.all([
+          getDoc(doc(db, 'students', studentId)),
           getDocs(query(collection(db, 'transactions'), where('studentId', '==', studentId))),
           getDocs(query(collection(db, 'evaluations'), where('studentId', '==', studentId))),
         ]);
+
+        // Refresh the single student doc (1 read) so authoritative currentPoints always matches the fetched ledger
+        if (studentDocSnap.exists()) {
+          const rawStudent = studentDocSnap.data() as Student;
+          const resolvedStudentId = studentDocSnap.id || rawStudent?.id;
+          if (rawStudent && resolvedStudentId && !deletedDocIds.has(resolvedStudentId)) {
+            const freshStudent: Student = { ...rawStudent, id: resolvedStudentId };
+            const currentStudents = loadItem<Student[]>(STORAGE_KEYS.STUDENTS, INITIAL_STUDENTS);
+            const sIdx = currentStudents.findIndex((st) => st.id === resolvedStudentId);
+            if (sIdx >= 0) {
+              currentStudents[sIdx] = freshStudent;
+            } else {
+              currentStudents.push(freshStudent);
+            }
+            saveItem(STORAGE_KEYS.STUDENTS, currentStudents);
+          }
+        }
 
         const fetchedTxs: PointTransaction[] = [];
         txSnap.forEach((d) => {
@@ -3524,7 +3649,9 @@ class FirestoreConnectedRepository implements IRepository {
       if (user.role === 'student') {
         const studentId = user.studentId || user.id;
 
-        // 1. Single student document listener (1 doc — delivers live currentPoints immediately)
+        // 1. Single student document listener (1 doc — delivers live currentPoints immediately
+        //    and smart-invalidates evaluations/transactions ONLY when points/activity actually change).
+        //    Rewards, redemptions, and support inbox load lazily when the student opens those tabs.
         const unsubStudent = onSnapshot(
           doc(db, 'students', studentId),
           { includeMetadataChanges: false },
@@ -3538,13 +3665,6 @@ class FirestoreConnectedRepository implements IRepository {
                 const s: Student = { ...raw, id: resolvedId };
                 const existing = loadItem<Student[]>(STORAGE_KEYS.STUDENTS, INITIAL_STUDENTS);
                 const idx = existing.findIndex((item) => item.id === resolvedId);
-                const prevStudent = idx >= 0 ? existing[idx] : null;
-                const remoteBalanceChanged =
-                  this.studentsSnapshotLoaded &&
-                  !docSnap.metadata.fromCache &&
-                  Boolean(prevStudent) &&
-                  (prevStudent!.currentPoints !== s.currentPoints ||
-                    prevStudent!.lastActivityDate !== s.lastActivityDate);
                 if (idx >= 0) {
                   existing[idx] = s;
                 } else {
@@ -3555,9 +3675,26 @@ class FirestoreConnectedRepository implements IRepository {
                 this.reconcileStudentPointsFromTransactions();
                 debouncedNotifySubscribers();
 
-                // Balance changed on the server (teacher grading, refund...): pull only the last few days of the log
-                if (remoteBalanceChanged) {
-                  this.scheduleStudentRecentLedgerRefresh(resolvedId);
+                // Smart Cache Invalidation: skip reading evaluations & transactions completely
+                // when cached ledger exists and the student's points/activity signature has not changed.
+                const hasCachedLedger =
+                  typeof localStorage !== 'undefined' &&
+                  Boolean(localStorage.getItem(STORAGE_KEYS.EVALUATIONS)) &&
+                  Boolean(localStorage.getItem(STORAGE_KEYS.TRANSACTIONS));
+                const nextSig = buildStudentSyncSig(s);
+                const prevSig =
+                  typeof localStorage !== 'undefined'
+                    ? localStorage.getItem(STORAGE_KEYS.STUDENT_SYNC_SIG)
+                    : null;
+
+                if (!hasCachedLedger) {
+                  void this.refreshLedgerData(false);
+                } else if (prevSig !== nextSig) {
+                  // Points or attendance changed — pull a lightweight 7-day incremental delta with delta self-healing
+                  void this.refreshLedgerData(true, { incremental: true });
+                } else {
+                  this.evalsSnapshotLoaded = true;
+                  this.txsSnapshotLoaded = true;
                 }
               }
             }
@@ -3566,35 +3703,7 @@ class FirestoreConnectedRepository implements IRepository {
         );
         this.unsubscribers.push(unsubStudent);
 
-        // 2. Own redemptions only (bounded live status tracker)
-        const unsubRedemptions = onSnapshot(
-          query(collection(db, 'redemptions'), where('studentId', '==', studentId), limit(30)),
-          { includeMetadataChanges: false },
-          (snapshot) => {
-            if (snapshot.metadata.hasPendingWrites) return;
-            recordSnapshotReceived(snapshot.metadata.fromCache);
-            const list: RedemptionRequest[] = [];
-            if (!snapshot.empty) {
-              snapshot.forEach((d) => {
-                const raw = d.data() as RedemptionRequest;
-                const resolvedId = d.id || raw?.id;
-                if (raw && resolvedId && !deletedDocIds.has(resolvedId)) {
-                  list.push({ ...raw, id: resolvedId });
-                }
-              });
-            }
-            list.sort((a, b) => (b.requestDate || '').localeCompare(a.requestDate || ''));
-            saveItem(STORAGE_KEYS.REDEMPTIONS, list);
-            debouncedNotifySubscribers();
-          },
-          handleSnapshotError('redemptions')
-        );
-        this.unsubscribers.push(unsubRedemptions);
-
-        // 3. Own evaluations & transactions via TTL-cached windowed fetch (35 days, 60-min TTL)
-        void this.refreshLedgerData(false);
-
-        // 4. Support tickets, messages & read receipts via TTL-cached query (30-min TTL)
+        // 2. Support tickets & messages (TTL-cached) so the inbox unread badge shows new replies
         void this.refreshSupportInbox(false);
         return;
       }
@@ -6309,6 +6418,78 @@ class FirestoreConnectedRepository implements IRepository {
     await fetchPromise;
   }
 
+  async refreshStudentRedemptions(force = false): Promise<void> {
+    const user = this.activeUser;
+    if (!user || user.role !== 'student') return;
+    if (!auth.currentUser && typeof auth.authStateReady === 'function') {
+      try {
+        await auth.authStateReady();
+      } catch {
+        // Ignore auth readiness errors
+      }
+    }
+    if (!auth.currentUser || auth.currentUser.isAnonymous) return;
+
+    const studentId = user.studentId || user.id;
+    const meta = this.getStaticCacheMeta();
+    const lastFetchedAt = meta.student_redemptions || 0;
+    const hasCached =
+      typeof localStorage !== 'undefined' && Boolean(localStorage.getItem(STORAGE_KEYS.REDEMPTIONS));
+    const localReqs = hasCached ? this.getRedemptionRequests({ studentId }) : [];
+    const hasActivePending = localReqs.some(
+      (r) => r.status === 'pending' || r.status === 'approved' || r.status === 'ready'
+    );
+    const effectiveTtl = hasActivePending
+      ? STUDENT_ACTIVE_REDEMPTIONS_TTL_MS
+      : STUDENT_REDEMPTIONS_TTL_MS;
+
+    if (!force && hasCached && lastFetchedAt > 0 && Date.now() - lastFetchedAt < effectiveTtl) {
+      this.redemptionsSnapshotLoaded = true;
+      return;
+    }
+
+    const existingPromise = this.staticInFlight.get('student_redemptions');
+    if (existingPromise && !force) {
+      return existingPromise;
+    }
+
+    const sessionKeyAtStart = this.activeSessionKey;
+    let fetchPromise: Promise<void> | undefined;
+    fetchPromise = (async () => {
+      try {
+        const snapshot = await getDocs(
+          query(collection(db, 'redemptions'), where('studentId', '==', studentId), limit(30))
+        );
+        if (this.activeSessionKey !== sessionKeyAtStart) return;
+
+        const list: RedemptionRequest[] = [];
+        snapshot.forEach((d) => {
+          const raw = d.data() as RedemptionRequest;
+          const resolvedId = d.id || raw?.id;
+          if (raw && resolvedId && !deletedDocIds.has(resolvedId)) {
+            list.push({ ...raw, id: resolvedId });
+          }
+        });
+        list.sort((a, b) => (b.requestDate || '').localeCompare(a.requestDate || ''));
+        this.redemptionsSnapshotLoaded = true;
+        saveItem(STORAGE_KEYS.REDEMPTIONS, list);
+        const nextMeta = this.getStaticCacheMeta();
+        nextMeta.student_redemptions = Date.now();
+        saveItem(STORAGE_KEYS.STATIC_CACHE_META, nextMeta);
+        debouncedNotifySubscribers();
+      } catch (err: any) {
+        console.warn('Student redemptions refresh notice:', err?.message || err);
+      } finally {
+        if (this.staticInFlight.get('student_redemptions') === fetchPromise) {
+          this.staticInFlight.delete('student_redemptions');
+        }
+      }
+    })();
+
+    this.staticInFlight.set('student_redemptions', fetchPromise);
+    await fetchPromise;
+  }
+
   async createRedemptionRequest(
     studentId: string,
     rewardId: string
@@ -6520,6 +6701,21 @@ class FirestoreConnectedRepository implements IRepository {
           `transactions_${committed.newTx.id}`,
           JSON.stringify(sanitizeForFirestore(committed.newTx))
         );
+      }
+
+      // Keep student smart-sync signature in lockstep with this atomic local+server redemption
+      // when the pre-redemption cache was already up to date (prevents redundant read & false delta mismatch).
+      if (
+        this.activeUser?.role === 'student' &&
+        sIdx >= 0 &&
+        typeof localStorage !== 'undefined'
+      ) {
+        const prevSig = localStorage.getItem(STORAGE_KEYS.STUDENT_SYNC_SIG);
+        const prevPts = parsePointsFromStudentSyncSig(prevSig, studentId);
+        const expectedPreBalance = committed.nextBalance + committed.liveCost;
+        if (prevPts !== null && prevPts === expectedPreBalance) {
+          localStorage.setItem(STORAGE_KEYS.STUDENT_SYNC_SIG, buildStudentSyncSig(freshStudents[sIdx]));
+        }
       }
 
       const freshRequests = this.getRedemptionRequests();

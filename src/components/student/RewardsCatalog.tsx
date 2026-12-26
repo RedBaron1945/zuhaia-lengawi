@@ -40,6 +40,7 @@ export const RewardsCatalog: React.FC<RewardsCatalogProps> = ({ student, onRedee
 
   useEffect(() => {
     void repository.refreshRewards(false);
+    void repository.refreshStudentRedemptions(false);
   }, []);
 
   // Read live values on render (parent StudentView subscribes to repository updates)
